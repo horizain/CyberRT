@@ -43,10 +43,12 @@ union ArenaSegmentState {
     std::atomic<uint64_t> message_size_;
     std::atomic<uint64_t> block_num_;
     std::atomic<uint64_t> message_seq_;
-    std::mutex mutex_;
+    uint64_t reserved_padding_;
   } struct_;
   uint8_t bytes_[128];
 };
+static_assert(sizeof(ArenaSegmentState) == 128,
+              "ArenaSegmentState must remain 128 bytes in shared memory");
 
 union ArenaSegmentBlockDescriptor {
   struct {
@@ -200,6 +202,9 @@ class ProtobufArenaManager : public message::ArenaManagerBase {
       auto non_arena_buffer_ptr = new apollo::cyber::base::ArenaQueue<T>();
       non_arena_buffer_ptr->Init(size);
       non_arena_buffers_[channel_id] = non_arena_buffer_ptr;
+      non_arena_buffer_deleters_[channel_id] = [non_arena_buffer_ptr]() {
+        delete non_arena_buffer_ptr;
+      };
       arena_buffer_callbacks_[channel_id] = [this, channel_id, size]() {
         auto segment = this->GetSegment(channel_id);
         if (!segment) {
@@ -288,6 +293,8 @@ class ProtobufArenaManager : public message::ArenaManagerBase {
   bool init_;
   std::unordered_map<uint64_t, std::shared_ptr<ArenaSegment>> segments_;
   std::unordered_map<uint64_t, void*> non_arena_buffers_;
+  std::unordered_map<uint64_t, std::function<void()>>
+      non_arena_buffer_deleters_;
   std::unordered_map<uint64_t, std::function<void()>> arena_buffer_callbacks_;
   std::mutex segments_mutex_;
 
