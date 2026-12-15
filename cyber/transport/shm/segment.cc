@@ -262,9 +262,15 @@ bool Segment::Destroy() {
   init_ = false;
 
   try {
-    state_->DecreaseReferenceCounts();
-    uint32_t reference_counts = state_->reference_counts();
-    if (reference_counts == 0) {
+    bool need_remove = false;
+    if (state_ != nullptr) {
+      state_->DecreaseReferenceCounts();
+      if (state_->reference_counts() == 0) {
+        need_remove = true;
+      }
+    }
+    Reset();
+    if (need_remove) {
       return Remove();
     }
   } catch (...) {

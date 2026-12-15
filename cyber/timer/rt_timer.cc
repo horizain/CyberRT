@@ -38,64 +38,7 @@ RtTimer::RtTimer(uint64_t period_us, std::function<void()> callback,
 
 RtTimer::~RtTimer() { Stop(); }
 
-bool RtTimer::Start() {
-  if (period_us_ == 0 || !callback_) {
-    return false;
-  }
-  if (running_.exchange(true, std::memory_order_acq_rel)) {
-    return true;
-  }
-
-  timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-  if (timer_fd_ < 0) {
-    AERROR << "timerfd_create failed: " << strerror(errno);
-    running_.store(false, std::memory_order_release);
-    return false;
-  }
-
-  stop_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  if (stop_fd_ < 0) {
-    AERROR << "eventfd failed: " << strerror(errno);
-    close(timer_fd_);
-    timer_fd_ = -1;
-    running_.store(false, std::memory_order_release);
-    return false;
-  }
-
-  struct itimerspec spec {};
-  const uint64_t ns = period_us_ * 1000ULL;
-  spec.it_value.tv_sec = static_cast<time_t>(ns / 1000000000ULL);
-  spec.it_value.tv_nsec = static_cast<long>(ns % 1000000000ULL);
-  if (!oneshot_) {
-    spec.it_interval = spec.it_value;
-  }
-
-  if (timerfd_settime(timer_fd_, 0, &spec, nullptr) < 0) {
-    AERROR << "timerfd_settime failed: " << strerror(errno);
-    close(stop_fd_);
-    close(timer_fd_);
-    stop_fd_ = -1;
-    timer_fd_ = -1;
-    running_.store(false, std::memory_order_release);
-    return false;
-  }
-
-  worker_ = std::thread(&RtTimer::RunLoop, this);
-  return true;
-}
-
-void RtTimer::Stop() {
-  if (!running_.exchange(false, std::memory_order_acq_rel)) {
-    return;
-  }
-  if (stop_fd_ >= 0) {
-    uint64_t val = 1;
-    ssize_t unused = write(stop_fd_, &val, sizeof(val));
-    (void)unused;
-  }
-  if (worker_.joinable()) {
-    worker_.join();
-  }
+void RtTimer::CloseFdsLocked() {
   if (timer_fd_ >= 0) {
     close(timer_fd_);
     timer_fd_ = -1;
@@ -104,6 +47,79 @@ void RtTimer::Stop() {
     close(stop_fd_);
     stop_fd_ = -1;
   }
+}
+
+bool RtTimer::Start() {
+  if (period_us_ == 0 || !callback_) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lg(lifecycle_mtx_);
+  if (running_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  // Reap any completed oneshot worker before restarting.
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  CloseFdsLocked();
+
+  timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+  if (timer_fd_ < 0) {
+    AERROR << "timerfd_create failed: " << strerror(errno);
+    return false;
+  }
+
+  stop_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (stop_fd_ < 0) {
+    AERROR << "eventfd failed: " << strerror(errno);
+    CloseFdsLocked();
+    return false;
+  }
+
+  struct itimerspec spec {};
+  spec.it_value.tv_sec = static_cast<time_t>(period_us_ / 1000000ULL);
+  spec.it_value.tv_nsec =
+      static_cast<long>((period_us_ % 1000000ULL) * 1000ULL);
+  if (!oneshot_) {
+    spec.it_interval = spec.it_value;
+  }
+
+  if (timerfd_settime(timer_fd_, 0, &spec, nullptr) < 0) {
+    AERROR << "timerfd_settime failed: " << strerror(errno);
+    CloseFdsLocked();
+    return false;
+  }
+
+  running_.store(true, std::memory_order_release);
+  worker_ = std::thread(&RtTimer::RunLoop, this);
+  return true;
+}
+
+void RtTimer::Stop() {
+  running_.store(false, std::memory_order_release);
+
+  // If Stop() is called from inside callback_(), signal stop_fd_ without
+  // attempting to self-join (destructor or external Stop() will join/close).
+  if (worker_.get_id() == std::this_thread::get_id()) {
+    if (stop_fd_ >= 0) {
+      uint64_t val = 1;
+      ssize_t unused = write(stop_fd_, &val, sizeof(val));
+      (void)unused;
+    }
+    return;
+  }
+
+  std::lock_guard<std::mutex> lg(lifecycle_mtx_);
+  if (stop_fd_ >= 0) {
+    uint64_t val = 1;
+    ssize_t unused = write(stop_fd_, &val, sizeof(val));
+    (void)unused;
+  }
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  CloseFdsLocked();
 }
 
 void RtTimer::RunLoop() {
@@ -121,7 +137,8 @@ void RtTimer::RunLoop() {
       }
       break;
     }
-    if (fds[1].revents & POLLIN) {
+    if ((fds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) ||
+        (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
       break;
     }
     if (fds[0].revents & POLLIN) {
@@ -134,6 +151,7 @@ void RtTimer::RunLoop() {
         }
         callback_();
         if (oneshot_) {
+          running_.store(false, std::memory_order_release);
           break;
         }
       }

@@ -39,6 +39,7 @@ class PosixSegment : public Segment {
   bool OpenOrCreate() override;
 
   std::string shm_name_;
+  size_t mapped_size_ = 0;
 };
 
 }  // namespace transport

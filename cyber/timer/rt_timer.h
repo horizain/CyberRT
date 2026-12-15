@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <thread>
 
 namespace apollo {
@@ -45,6 +46,7 @@ class RtTimer {
 
  private:
   void RunLoop();
+  void CloseFdsLocked();
 
   uint64_t period_us_ = 0;
   std::function<void()> callback_;
@@ -54,6 +56,7 @@ class RtTimer {
   std::atomic<bool> running_{false};
   std::atomic<uint64_t> ticks_{0};
   std::atomic<uint64_t> overruns_{0};
+  std::mutex lifecycle_mtx_;
   std::thread worker_;
 };
 
