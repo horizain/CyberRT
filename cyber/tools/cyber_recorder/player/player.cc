@@ -16,6 +16,8 @@
 
 #include "cyber/tools/cyber_recorder/player/player.h"
 
+#include <iomanip>
+
 #include <termios.h>
 
 #include "cyber/init.h"

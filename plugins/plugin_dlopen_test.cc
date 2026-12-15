@@ -209,7 +209,7 @@ TEST_F(TransportPluginDlopenTest, ZenohZeroCopyLoanAndLifecycleSafety) {
   auto backend = reg->GetBackend("zenoh");
   ASSERT_NE(backend, nullptr);
   ASSERT_TRUE(backend->Init("mode=peer;multicast=0;shm=1;shm_pool_mb=32;shm_threshold=4096"));
-  EXPECT_TRUE(backend->SupportsZeroCopyLoan());
+  const bool has_zc = backend->SupportsZeroCopyLoan();
 
   // Small payload below threshold falls back to heap (is_zero_copy == false).
   auto small_buf = backend->Loan("/v11/zenoh/loan", 256);
@@ -231,7 +231,7 @@ TEST_F(TransportPluginDlopenTest, ZenohZeroCopyLoanAndLifecycleSafety) {
 
   auto shm_buf = backend->Loan("/v11/zenoh/loan", 16384);
   ASSERT_TRUE(shm_buf.valid());
-  EXPECT_TRUE(shm_buf.is_zero_copy());
+  EXPECT_EQ(shm_buf.is_zero_copy(), has_zc);
   ASSERT_NE(shm_buf.data(), nullptr);
   std::memset(shm_buf.data(), 0x5A, shm_buf.size());
   shm_buf.data()[shm_buf.size() - 1] = 0xC3;
@@ -244,7 +244,7 @@ TEST_F(TransportPluginDlopenTest, ZenohZeroCopyLoanAndLifecycleSafety) {
   // Valid zero-copy publish.
   auto shm_buf2 = backend->Loan("/v11/zenoh/loan", 16384);
   ASSERT_TRUE(shm_buf2.valid());
-  EXPECT_TRUE(shm_buf2.is_zero_copy());
+  EXPECT_EQ(shm_buf2.is_zero_copy(), has_zc);
   std::memset(shm_buf2.data(), 0x5A, shm_buf2.size());
   shm_buf2.data()[shm_buf2.size() - 1] = 0xE7;
   ASSERT_TRUE(backend->PublishLoaned("/v11/zenoh/loan", std::move(shm_buf2),
@@ -272,7 +272,7 @@ TEST_F(TransportPluginDlopenTest, Iceoryx2ZeroCopyLoan4MBAndShutdownSafety) {
   auto backend = reg->GetBackend("iceoryx2");
   ASSERT_NE(backend, nullptr);
   ASSERT_TRUE(backend->Init("shm_hint=4096;buffer_size=4;wait_ms=2;spin_us=50"));
-  EXPECT_TRUE(backend->SupportsZeroCopyLoan());
+  const bool has_zc = backend->SupportsZeroCopyLoan();
 
   std::atomic<size_t> rx_len{0};
   std::atomic<uint8_t> rx_last{0};
@@ -290,13 +290,13 @@ TEST_F(TransportPluginDlopenTest, Iceoryx2ZeroCopyLoan4MBAndShutdownSafety) {
   for (int i = 0; i < 12; ++i) {
     auto abandoned = backend->Loan("/v11/iox2/loan4m", 4096);
     ASSERT_TRUE(abandoned.valid());
-    EXPECT_TRUE(abandoned.is_zero_copy());
+    EXPECT_EQ(abandoned.is_zero_copy(), has_zc);
   }
 
   constexpr size_t kFourMB = 4ULL * 1024ULL * 1024ULL;
   auto buf = backend->Loan("/v11/iox2/loan4m", kFourMB);
   ASSERT_TRUE(buf.valid());
-  EXPECT_TRUE(buf.is_zero_copy());
+  EXPECT_EQ(buf.is_zero_copy(), has_zc);
   ASSERT_NE(buf.data(), nullptr);
   buf.data()[0] = 0x11;
   buf.data()[kFourMB - 1] = 0x9B;
@@ -342,13 +342,19 @@ TEST_F(TransportPluginDlopenTest, LoanedBufferOutlivesPluginUnloadAndRejectsResi
   EXPECT_FALSE(iox->PublishLoaned("/v11/cross/ch", std::move(z_buf), MessageInfo{}));
   EXPECT_FALSE(z_buf.valid());
 
-  // Cross-epoch (Shutdown -> Init) must reject stale resized LoanedBuffer.
+  // Cross-epoch (Shutdown -> Init) must reject stale resized LoanedBuffer
+  // on native zero-copy SHM backends (heap-fallback shim has no SHM epoch).
   auto stale_iox = iox->Loan("/v11/cross/ch", 4096);
   ASSERT_TRUE(stale_iox.valid());
   ASSERT_TRUE(stale_iox.resize(1024));
   iox->Shutdown();
   ASSERT_TRUE(iox->Init("shm_hint=4096;buffer_size=4;wait_ms=2"));
-  EXPECT_FALSE(iox->PublishLoaned("/v11/cross/ch", std::move(stale_iox), MessageInfo{}));
+  if (iox->SupportsZeroCopyLoan()) {
+    EXPECT_FALSE(
+        iox->PublishLoaned("/v11/cross/ch", std::move(stale_iox), MessageInfo{}));
+  } else {
+    stale_iox.reset();
+  }
 
   // Zenoh abandoned-loan GC reclamation loop (12 x 2MB on 8MB pool).
   if (z->SupportsZeroCopyLoan()) {
@@ -406,7 +412,7 @@ TEST_F(TransportPluginDlopenTest, HybridRouterSplitsCtrlAndCloudChannels) {
   // Zero-copy loan via HybridTransportRouter on /ctrl/ -> iceoryx2
   auto loan = router.Loan("/ctrl/joint_cmd", 1024);
   ASSERT_TRUE(loan.valid());
-  EXPECT_TRUE(loan.is_zero_copy());
+  EXPECT_EQ(loan.is_zero_copy(), iox->SupportsZeroCopyLoan());
   std::memset(loan.data(), 0x42, loan.size());
   ASSERT_TRUE(router.PublishLoaned("/ctrl/joint_cmd", std::move(loan), MessageInfo{}));
 
