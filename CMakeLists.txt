@@ -71,6 +71,8 @@ find_package(Eigen3 REQUIRED)
 
 pkg_check_modules(Uuid REQUIRED IMPORTED_TARGET uuid)
 pkg_check_modules(TinyXML2 REQUIRED IMPORTED_TARGET tinyxml2)
+pkg_check_modules(Zstd REQUIRED IMPORTED_TARGET libzstd)
+pkg_check_modules(Lz4 REQUIRED IMPORTED_TARGET liblz4)
 pkg_check_modules(Gflags REQUIRED IMPORTED_TARGET gflags)
 
 find_package(nlohmann_json QUIET)
@@ -222,6 +224,8 @@ target_link_libraries(${TARGET_NAME}
     ${CYBER_JSON_TARGET}
     PkgConfig::Uuid
     PkgConfig::TinyXML2
+    PkgConfig::Zstd
+    PkgConfig::Lz4
     Eigen3::Eigen
     atomic
     ${CMAKE_DL_LIBS}
@@ -317,6 +321,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_timer_rt_test cyber/timer/rt_timer_test.cc)
   cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
   cyber_add_gtest(cyber_transport_loaned_message_test cyber/transport/shm/loaned_message_test.cc)
+  cyber_add_gtest(cyber_record_mcap_test cyber/record/mcap_writer_test.cc)
   cyber_add_gtest(cyber_transport_plugin_dlopen_test plugins/plugin_dlopen_test.cc)
   add_dependencies(cyber_transport_plugin_dlopen_test cyber_transport_zenoh cyber_transport_iceoryx2)
   target_compile_definitions(cyber_transport_plugin_dlopen_test PRIVATE

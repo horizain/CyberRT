@@ -27,6 +27,7 @@
 #include "cyber/common/file.h"
 #include "cyber/common/time_conversion.h"
 #include "cyber/init.h"
+#include "cyber/record/mcap_writer.h"
 #include "cyber/tools/cyber_recorder/info.h"
 #include "cyber/tools/cyber_recorder/player/player.h"
 #include "cyber/tools/cyber_recorder/recorder.h"
@@ -74,6 +75,7 @@ void DisplayUsage(const std::string& binary) {
             << "\trecord\tRecord same topic.\n"
             << "\tsplit\tSplit an exist record.\n"
             << "\trecover\tRecover an exist record.\n"
+            << "\tconvert\tConvert an exist record to MCAP v0 (-f in.record -o out.mcap [-z zstd|lz4|none]).\n"
             << std::endl;
 }
 
@@ -185,6 +187,55 @@ int main(int argc, char** argv) {
     return -1;
   }
   const std::string command(argv[1]);
+  if (command == "convert") {
+    std::string input_file;
+    std::string output_file;
+    std::string codec = "zstd";
+    for (int i = 2; i < argc; ++i) {
+      std::string arg = argv[i];
+      if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
+        input_file = argv[++i];
+      } else if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
+        output_file = argv[++i];
+      } else if ((arg == "-z" || arg == "--compression") && i + 1 < argc) {
+        codec = argv[++i];
+      } else if (arg == "--to-mcap") {
+        // Explicit MCAP target flag accepted for CLI compatibility.
+      } else if (arg == "-h" || arg == "--help") {
+        std::cout << "usage: " << binary
+                  << " convert -f <input.record> [-o <output.mcap>] [-z zstd|lz4|none]"
+                  << std::endl;
+        return 0;
+      }
+    }
+    if (input_file.empty()) {
+      std::cout << "Must specify input record file (-f)." << std::endl;
+      return -1;
+    }
+    if (output_file.empty()) {
+      output_file = input_file + ".mcap";
+    }
+    apollo::cyber::record::McapWriterOptions opts;
+    if (codec == "none") {
+      opts.compression = apollo::cyber::record::McapCompression::kNone;
+    } else if (codec == "lz4") {
+      opts.compression = apollo::cyber::record::McapCompression::kLz4;
+    } else if (codec == "zstd") {
+      opts.compression = apollo::cyber::record::McapCompression::kZstd;
+    } else {
+      std::cout << "Unsupported MCAP compression codec: " << codec << std::endl;
+      return -1;
+    }
+    std::string err;
+    if (!apollo::cyber::record::ConvertRecordToMcap(input_file, output_file,
+                                                    opts, &err)) {
+      std::cout << "Convert to MCAP failed: " << err << std::endl;
+      return -1;
+    }
+    std::cout << "Converted " << input_file << " -> " << output_file
+              << " (codec=" << codec << ")" << std::endl;
+    return 0;
+  }
   std::string file_path;
   if (argc >= 3) {
     file_path = std::string(argv[2]);
