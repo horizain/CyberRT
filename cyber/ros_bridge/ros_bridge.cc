@@ -26,9 +26,11 @@
 #include "cyber/ros_bridge/common/utils.h"
 #include "cyber/ros_bridge/converter_base/message_converter.h"
 
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
 #include "gperftools/heap-profiler.h"
 #include "gperftools/malloc_extension.h"
 #include "gperftools/profiler.h"
+#endif
 
 #if __has_include("rclcpp/rclcpp.hpp")
 #include "rclcpp/rclcpp.hpp"
@@ -71,6 +73,7 @@ int main(int argc, char** argv) {
     converter_list_.push_back(converter);
   }
 
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
   if (bridge_args.GetEnableCpuprofile()) {
     auto profile_filename = bridge_args.GetProfileFilename();
     ProfilerStart(profile_filename.c_str());
@@ -80,12 +83,14 @@ int main(int argc, char** argv) {
     auto profile_filename = bridge_args.GetHeapProfileFilename();
     HeapProfilerStart(profile_filename.c_str());
   }
+#endif
 
   apollo::cyber::WaitForShutdown();
 #ifdef RCLCPP__RCLCPP_HPP_
   rclcpp::shutdown();
 #endif
 
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
   if (bridge_args.GetEnableCpuprofile()) {
     ProfilerStop();
   }
@@ -94,6 +99,7 @@ int main(int argc, char** argv) {
     HeapProfilerDump("Befor shutdown");
     HeapProfilerStop();
   }
+#endif
 
   return 0;
 }

@@ -98,6 +98,10 @@ void DisplayUsage(const std::string& binary, const std::string& command) {
     DisplayUsage(binary, command, SPLIT_OPTIONS);
   } else if (command == "recover") {
     DisplayUsage(binary, command, RECOVER_OPTIONS);
+  } else if (command == "convert") {
+    std::cout << "usage: " << binary
+              << " convert -f <input.record> [-o <output.mcap>] [-z zstd|lz4|none] [--to-mcap]"
+              << std::endl;
   } else {
     std::cout << "Unknown command: " << command << std::endl;
     DisplayUsage(binary);
@@ -193,19 +197,34 @@ int main(int argc, char** argv) {
     std::string codec = "zstd";
     for (int i = 2; i < argc; ++i) {
       std::string arg = argv[i];
-      if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
+      if (arg == "-f" || arg == "--file") {
+        if (i + 1 >= argc) {
+          std::cout << "Missing value for option: " << arg << std::endl;
+          return -1;
+        }
         input_file = argv[++i];
-      } else if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
+      } else if (arg == "-o" || arg == "--output") {
+        if (i + 1 >= argc) {
+          std::cout << "Missing value for option: " << arg << std::endl;
+          return -1;
+        }
         output_file = argv[++i];
-      } else if ((arg == "-z" || arg == "--compression") && i + 1 < argc) {
+      } else if (arg == "-z" || arg == "--compression") {
+        if (i + 1 >= argc) {
+          std::cout << "Missing value for option: " << arg << std::endl;
+          return -1;
+        }
         codec = argv[++i];
       } else if (arg == "--to-mcap") {
         // Explicit MCAP target flag accepted for CLI compatibility.
       } else if (arg == "-h" || arg == "--help") {
         std::cout << "usage: " << binary
-                  << " convert -f <input.record> [-o <output.mcap>] [-z zstd|lz4|none]"
+                  << " convert -f <input.record> [-o <output.mcap>] [-z zstd|lz4|none] [--to-mcap]"
                   << std::endl;
         return 0;
+      } else {
+        std::cout << "Unknown convert option: " << arg << std::endl;
+        return -1;
       }
     }
     if (input_file.empty()) {
@@ -214,6 +233,14 @@ int main(int argc, char** argv) {
     }
     if (output_file.empty()) {
       output_file = input_file + ".mcap";
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(input_file, ec) &&
+        std::filesystem::exists(output_file, ec) &&
+        std::filesystem::equivalent(input_file, output_file, ec)) {
+      std::cout << "Refusing to overwrite input record file with output MCAP."
+                << std::endl;
+      return -1;
     }
     apollo::cyber::record::McapWriterOptions opts;
     if (codec == "none") {
