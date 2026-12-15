@@ -17,6 +17,7 @@
 #ifndef CYBER_TRANSPORT_BACKEND_TRANSPORT_BACKEND_H_
 #define CYBER_TRANSPORT_BACKEND_TRANSPORT_BACKEND_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cyber/transport/message/message_info.h"
@@ -35,10 +37,129 @@ namespace transport {
 using RawMessageCallback =
     std::function<void(const void* data, size_t size, const MessageInfo& info)>;
 
+class ITransportBackend;
+
+// Move-only RAII buffer returned by ITransportBackend::Loan().
+// When backed by shared memory (iceoryx2 / Zenoh SHM), writing directly into
+// data() and passing the buffer to PublishLoaned() eliminates publish-side
+// memcpy. Dropping an unpublished LoanedBuffer automatically releases its
+// underlying SHM slot or heap allocation.
+class LoanedBuffer {
+ public:
+  class Passkey {
+   private:
+    Passkey() = default;
+    friend class ITransportBackend;
+  };
+
+  LoanedBuffer() = default;
+  LoanedBuffer(Passkey, uint8_t* data, size_t size, size_t capacity,
+               bool is_zero_copy, std::shared_ptr<void> owner,
+               uint64_t backend_id, std::string channel_key)
+      : data_(data),
+        size_(size),
+        capacity_(capacity),
+        is_zero_copy_(is_zero_copy),
+        owner_(std::move(owner)),
+        backend_id_(backend_id),
+        channel_key_(std::move(channel_key)) {}
+
+  LoanedBuffer(const LoanedBuffer&) = delete;
+  LoanedBuffer& operator=(const LoanedBuffer&) = delete;
+
+  LoanedBuffer(LoanedBuffer&& other) noexcept
+      : data_(other.data_),
+        size_(other.size_),
+        capacity_(other.capacity_),
+        is_zero_copy_(other.is_zero_copy_),
+        owner_(std::move(other.owner_)),
+        backend_id_(other.backend_id_),
+        channel_key_(std::move(other.channel_key_)) {
+    other.data_ = nullptr;
+    other.size_ = 0;
+    other.capacity_ = 0;
+    other.is_zero_copy_ = false;
+    other.backend_id_ = 0;
+    other.channel_key_.clear();
+  }
+
+  LoanedBuffer& operator=(LoanedBuffer&& other) noexcept {
+    if (this != &other) {
+      data_ = other.data_;
+      size_ = other.size_;
+      capacity_ = other.capacity_;
+      is_zero_copy_ = other.is_zero_copy_;
+      owner_ = std::move(other.owner_);
+      backend_id_ = other.backend_id_;
+      channel_key_ = std::move(other.channel_key_);
+      other.data_ = nullptr;
+      other.size_ = 0;
+      other.capacity_ = 0;
+      other.is_zero_copy_ = false;
+      other.backend_id_ = 0;
+      other.channel_key_.clear();
+    }
+    return *this;
+  }
+
+  ~LoanedBuffer() = default;
+
+  uint8_t* data() const noexcept { return data_; }
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return capacity_; }
+  bool is_zero_copy() const noexcept { return is_zero_copy_; }
+  bool valid() const noexcept { return owner_ != nullptr; }
+  explicit operator bool() const noexcept { return valid(); }
+
+  uint64_t backend_id() const noexcept { return backend_id_; }
+  const std::string& channel_key() const noexcept { return channel_key_; }
+
+  bool resize(size_t new_size) noexcept {
+    if (!valid() || new_size > capacity_) {
+      return false;
+    }
+    size_ = new_size;
+    return true;
+  }
+
+  void reset() noexcept {
+    owner_.reset();
+    data_ = nullptr;
+    size_ = 0;
+    capacity_ = 0;
+    is_zero_copy_ = false;
+    backend_id_ = 0;
+    channel_key_.clear();
+  }
+
+  // Transfers ownership of the backend-private loan handle out of this buffer.
+  std::shared_ptr<void> take_owner(Passkey) noexcept {
+    data_ = nullptr;
+    size_ = 0;
+    capacity_ = 0;
+    is_zero_copy_ = false;
+    backend_id_ = 0;
+    channel_key_.clear();
+    return std::move(owner_);
+  }
+
+ private:
+  uint8_t* data_ = nullptr;
+  size_t size_ = 0;
+  size_t capacity_ = 0;
+  bool is_zero_copy_ = false;
+  std::shared_ptr<void> owner_;
+  uint64_t backend_id_ = 0;
+  std::string channel_key_;
+};
+
 // Pluggable V11 transport backend interface (pure C++20, zero DDS dependency).
 class ITransportBackend {
  public:
+  ITransportBackend() : backend_id_(NextBackendId()) {}
   virtual ~ITransportBackend() = default;
+
+  uint64_t backend_id() const noexcept { return backend_id_; }
 
   virtual std::string Name() const = 0;
   virtual bool Init(const std::string& config = "") = 0;
@@ -49,11 +170,62 @@ class ITransportBackend {
   virtual bool Subscribe(const std::string& channel,
                          RawMessageCallback callback) = 0;
   virtual void Unsubscribe(const std::string& channel) = 0;
+
+  // Optional zero-copy publish loan API (ABI v2). Defined inline so hidden-
+  // visibility plugins that do not override these methods never hit missing
+  // host symbols under dlopen(RTLD_NOW | RTLD_LOCAL).
+  virtual bool SupportsZeroCopyLoan() const { return false; }
+
+  virtual LoanedBuffer Loan(const std::string& channel, size_t size) {
+    if (channel.empty()) {
+      return LoanedBuffer{};
+    }
+    auto buf = std::make_shared<std::vector<uint8_t>>(size);
+    uint8_t* ptr = buf->empty() ? nullptr : buf->data();
+    return MakeLoanedBuffer(ptr, size, size, /*is_zero_copy=*/false,
+                            std::move(buf), channel);
+  }
+
+  virtual bool PublishLoaned(const std::string& channel, LoanedBuffer&& buffer,
+                             const MessageInfo& info) {
+    if (!buffer.valid()) {
+      return false;
+    }
+    if (channel.empty() || buffer.backend_id() != backend_id_ ||
+        buffer.channel_key() != channel) {
+      buffer.reset();
+      return false;
+    }
+    const bool ok = Publish(channel, buffer.data(), buffer.size(), info);
+    buffer.reset();
+    return ok;
+  }
+
+ protected:
+  LoanedBuffer MakeLoanedBuffer(uint8_t* data, size_t size, size_t capacity,
+                                bool is_zero_copy, std::shared_ptr<void> owner,
+                                std::string channel_key) const {
+    return LoanedBuffer(LoanedBuffer::Passkey{}, data, size, capacity,
+                        is_zero_copy, std::move(owner), backend_id_,
+                        std::move(channel_key));
+  }
+
+  static std::shared_ptr<void> TakeLoanOwner(LoanedBuffer& buffer) noexcept {
+    return buffer.take_owner(LoanedBuffer::Passkey{});
+  }
+
+ private:
+  static uint64_t NextBackendId() noexcept {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  uint64_t backend_id_ = 0;
 };
 
 using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 
-inline constexpr uint32_t kTransportPluginAbiVersion = 1;
+inline constexpr uint32_t kTransportPluginAbiVersion = 2;
 
 // C-ABI factory symbols exported by optional dynamic transport plugins (.so):
 //   extern "C" uint32_t cyber_transport_plugin_abi_version();
@@ -100,8 +272,8 @@ class TransportRegistry {
   // and optional `cyber_destroy_transport_backend`.
   bool LoadPlugin(const std::string& so_path, std::string* loaded_name = nullptr);
   // Unload all plugin-backed backends while keeping built-in/native backends
-  // (such as "local") intact. Actual dlclose() is deferred until the last
-  // shared_ptr reference to each plugin backend is destroyed.
+  // (such as "local") intact. Plugin DSOs are loaded with RTLD_NODELETE so any
+  // outliving LoanedBuffer handles or runtime TLS destructors stay mapped.
   void UnloadAllPlugins();
 
  private:
@@ -115,6 +287,41 @@ class TransportRegistry {
 
   mutable std::mutex mtx_;
   std::unordered_map<std::string, Entry> backends_;
+};
+
+
+// Per-channel hybrid transport router supporting longest-prefix matching across
+// registered backends (e.g. "/ctrl/" -> "iceoryx2", "/cloud/" -> "zenoh",
+// default -> "local"). Zero DDS dependency.
+class HybridTransportRouter {
+ public:
+  explicit HybridTransportRouter(
+      std::string default_backend = "local",
+      TransportRegistry* registry = TransportRegistry::Instance());
+
+  void SetDefaultBackend(const std::string& backend_name);
+  // Add or update a prefix rule (e.g. "/ctrl/" or exact "/robot/odom").
+  void AddRoute(const std::string& channel_prefix,
+                const std::string& backend_name);
+  void RemoveRoute(const std::string& channel_prefix);
+  void ClearRoutes();
+
+  std::string ResolveBackendName(const std::string& channel) const;
+  TransportBackendPtr ResolveBackend(const std::string& channel) const;
+
+  LoanedBuffer Loan(const std::string& channel, size_t size) const;
+  bool PublishLoaned(const std::string& channel, LoanedBuffer&& buffer,
+                     const MessageInfo& info) const;
+  bool Publish(const std::string& channel, const void* data, size_t size,
+               const MessageInfo& info) const;
+  bool Subscribe(const std::string& channel, RawMessageCallback callback) const;
+  void Unsubscribe(const std::string& channel) const;
+
+ private:
+  TransportRegistry* registry_ = nullptr;
+  mutable std::mutex mtx_;
+  std::string default_backend_;
+  std::unordered_map<std::string, std::string> routes_;
 };
 
 }  // namespace transport

@@ -200,6 +200,233 @@ TEST_F(TransportPluginDlopenTest, Iceoryx2ReentrantUnsubscribeDoesNotDeadlock) {
 }
 #endif
 
+
+#ifdef CYBER_ZENOH_PLUGIN_PATH
+TEST_F(TransportPluginDlopenTest, ZenohZeroCopyLoanAndLifecycleSafety) {
+  auto* reg = TransportRegistry::Instance();
+  std::string name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &name));
+  auto backend = reg->GetBackend("zenoh");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->Init("mode=peer;multicast=0;shm=1;shm_pool_mb=32;shm_threshold=4096"));
+  EXPECT_TRUE(backend->SupportsZeroCopyLoan());
+
+  // Small payload below threshold falls back to heap (is_zero_copy == false).
+  auto small_buf = backend->Loan("/v11/zenoh/loan", 256);
+  ASSERT_TRUE(small_buf.valid());
+  EXPECT_FALSE(small_buf.is_zero_copy());
+
+  // Large payload >= threshold uses Zenoh SHM (is_zero_copy == true).
+  std::atomic<size_t> rx_len{0};
+  std::atomic<uint8_t> rx_last{0};
+  ASSERT_TRUE(backend->Subscribe(
+      "/v11/zenoh/loan",
+      [&](const void* data, size_t size, const MessageInfo&) {
+        if (data && size > 0) {
+          rx_last.store(static_cast<const uint8_t*>(data)[size - 1],
+                        std::memory_order_release);
+        }
+        rx_len.store(size, std::memory_order_release);
+      }));
+
+  auto shm_buf = backend->Loan("/v11/zenoh/loan", 16384);
+  ASSERT_TRUE(shm_buf.valid());
+  EXPECT_TRUE(shm_buf.is_zero_copy());
+  ASSERT_NE(shm_buf.data(), nullptr);
+  std::memset(shm_buf.data(), 0x5A, shm_buf.size());
+  shm_buf.data()[shm_buf.size() - 1] = 0xC3;
+
+  // Channel mismatch must safely fail without crashing.
+  EXPECT_FALSE(backend->PublishLoaned("/v11/zenoh/other", std::move(shm_buf),
+                                      MessageInfo{}));
+  EXPECT_FALSE(shm_buf.valid());
+
+  // Valid zero-copy publish.
+  auto shm_buf2 = backend->Loan("/v11/zenoh/loan", 16384);
+  ASSERT_TRUE(shm_buf2.valid());
+  EXPECT_TRUE(shm_buf2.is_zero_copy());
+  std::memset(shm_buf2.data(), 0x5A, shm_buf2.size());
+  shm_buf2.data()[shm_buf2.size() - 1] = 0xE7;
+  ASSERT_TRUE(backend->PublishLoaned("/v11/zenoh/loan", std::move(shm_buf2),
+                                     MessageInfo{}));
+  for (int i = 0; i < 100 && rx_len.load(std::memory_order_acquire) == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(rx_len.load(std::memory_order_acquire), 16384u);
+  EXPECT_EQ(rx_last.load(std::memory_order_acquire), 0xE7u);
+
+  // Holding an unpublished LoanedBuffer across Shutdown() must not crash or UAF.
+  auto dangling = backend->Loan("/v11/zenoh/loan", 8192);
+  ASSERT_TRUE(dangling.valid());
+  backend->Shutdown();
+  EXPECT_FALSE(backend->PublishLoaned("/v11/zenoh/loan", std::move(dangling),
+                                      MessageInfo{}));
+}
+#endif
+
+#ifdef CYBER_ICEORYX2_PLUGIN_PATH
+TEST_F(TransportPluginDlopenTest, Iceoryx2ZeroCopyLoan4MBAndShutdownSafety) {
+  auto* reg = TransportRegistry::Instance();
+  std::string name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &name));
+  auto backend = reg->GetBackend("iceoryx2");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->Init("shm_hint=4096;buffer_size=4;wait_ms=2;spin_us=50"));
+  EXPECT_TRUE(backend->SupportsZeroCopyLoan());
+
+  std::atomic<size_t> rx_len{0};
+  std::atomic<uint8_t> rx_last{0};
+  ASSERT_TRUE(backend->Subscribe(
+      "/v11/iox2/loan4m",
+      [&](const void* data, size_t size, const MessageInfo&) {
+        if (data && size > 0) {
+          rx_last.store(static_cast<const uint8_t*>(data)[size - 1],
+                        std::memory_order_release);
+        }
+        rx_len.store(size, std::memory_order_release);
+      }));
+
+  // Repeated abandoned loans must return slots without exhausting pool.
+  for (int i = 0; i < 12; ++i) {
+    auto abandoned = backend->Loan("/v11/iox2/loan4m", 4096);
+    ASSERT_TRUE(abandoned.valid());
+    EXPECT_TRUE(abandoned.is_zero_copy());
+  }
+
+  constexpr size_t kFourMB = 4ULL * 1024ULL * 1024ULL;
+  auto buf = backend->Loan("/v11/iox2/loan4m", kFourMB);
+  ASSERT_TRUE(buf.valid());
+  EXPECT_TRUE(buf.is_zero_copy());
+  ASSERT_NE(buf.data(), nullptr);
+  buf.data()[0] = 0x11;
+  buf.data()[kFourMB - 1] = 0x9B;
+
+  MessageInfo info;
+  info.set_seq_num(77);
+  ASSERT_TRUE(backend->PublishLoaned("/v11/iox2/loan4m", std::move(buf), info));
+  EXPECT_FALSE(buf.valid());
+
+  for (int i = 0; i < 100 && rx_len.load(std::memory_order_acquire) == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(rx_len.load(std::memory_order_acquire), kFourMB);
+  EXPECT_EQ(rx_last.load(std::memory_order_acquire), 0x9Bu);
+
+  // Holding a loaned buffer across Shutdown() must safely drop without UAF.
+  auto dangling = backend->Loan("/v11/iox2/loan4m", 4096);
+  ASSERT_TRUE(dangling.valid());
+  backend->Shutdown();
+  EXPECT_FALSE(backend->PublishLoaned("/v11/iox2/loan4m", std::move(dangling),
+                                      MessageInfo{}));
+}
+#endif
+
+
+#if defined(CYBER_ZENOH_PLUGIN_PATH) && defined(CYBER_ICEORYX2_PLUGIN_PATH)
+TEST_F(TransportPluginDlopenTest, LoanedBufferOutlivesPluginUnloadAndRejectsResizeCrossEpoch) {
+  auto* reg = TransportRegistry::Instance();
+  std::string zname, iname;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &zname));
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &iname));
+  auto z = reg->GetBackend("zenoh");
+  auto iox = reg->GetBackend("iceoryx2");
+  ASSERT_NE(z, nullptr);
+  ASSERT_NE(iox, nullptr);
+  ASSERT_TRUE(z->Init("mode=peer;multicast=0;shm=1;shm_pool_mb=8;shm_threshold=4096"));
+  ASSERT_TRUE(iox->Init("shm_hint=4096;buffer_size=4;wait_ms=2;spin_us=50"));
+
+  // Cross-backend PublishLoaned must be rejected even after resize().
+  auto z_buf = z->Loan("/v11/cross/ch", 8192);
+  ASSERT_TRUE(z_buf.valid());
+  ASSERT_TRUE(z_buf.resize(4096));
+  EXPECT_FALSE(iox->PublishLoaned("/v11/cross/ch", std::move(z_buf), MessageInfo{}));
+  EXPECT_FALSE(z_buf.valid());
+
+  // Cross-epoch (Shutdown -> Init) must reject stale resized LoanedBuffer.
+  auto stale_iox = iox->Loan("/v11/cross/ch", 4096);
+  ASSERT_TRUE(stale_iox.valid());
+  ASSERT_TRUE(stale_iox.resize(1024));
+  iox->Shutdown();
+  ASSERT_TRUE(iox->Init("shm_hint=4096;buffer_size=4;wait_ms=2"));
+  EXPECT_FALSE(iox->PublishLoaned("/v11/cross/ch", std::move(stale_iox), MessageInfo{}));
+
+  // Zenoh abandoned-loan GC reclamation loop (12 x 2MB on 8MB pool).
+  if (z->SupportsZeroCopyLoan()) {
+    for (int i = 0; i < 12; ++i) {
+      auto tmp = z->Loan("/v11/cross/ch", 2ULL * 1024ULL * 1024ULL);
+      ASSERT_TRUE(tmp.valid());
+      EXPECT_TRUE(tmp.is_zero_copy());
+    }
+  }
+
+  // Outliving LoanedBuffer across UnloadAllPlugins() + backend.reset() must not UAF.
+  auto z_outlive = z->Loan("/v11/cross/ch", 8192);
+  auto i_outlive = iox->Loan("/v11/cross/ch", 4096);
+  ASSERT_TRUE(z_outlive.valid());
+  ASSERT_TRUE(i_outlive.valid());
+  z->Shutdown();
+  iox->Shutdown();
+  z.reset();
+  iox.reset();
+  reg->UnloadAllPlugins();
+  z_outlive.reset();
+  i_outlive.reset();
+}
+#endif
+
+
+#if defined(CYBER_ZENOH_PLUGIN_PATH) && defined(CYBER_ICEORYX2_PLUGIN_PATH)
+TEST_F(TransportPluginDlopenTest, HybridRouterSplitsCtrlAndCloudChannels) {
+  auto* reg = TransportRegistry::Instance();
+  std::string zname, iname;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &zname));
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &iname));
+  auto z = reg->GetBackend("zenoh");
+  auto iox = reg->GetBackend("iceoryx2");
+  ASSERT_TRUE(z->Init("mode=peer;multicast=0;shm=0"));
+  ASSERT_TRUE(iox->Init("shm_hint=4096;buffer_size=4;wait_ms=2;spin_us=50"));
+
+  HybridTransportRouter router("local", reg);
+  router.AddRoute("/ctrl/", "iceoryx2");
+  router.AddRoute("/cloud/", "zenoh");
+
+  EXPECT_EQ(router.ResolveBackendName("/ctrl/joint_cmd"), "iceoryx2");
+  EXPECT_EQ(router.ResolveBackendName("/cloud/telemetry"), "zenoh");
+  EXPECT_EQ(router.ResolveBackendName("/debug/status"), "local");
+
+  std::atomic<size_t> ctrl_rx{0};
+  std::atomic<size_t> cloud_rx{0};
+  ASSERT_TRUE(router.Subscribe(
+      "/ctrl/joint_cmd",
+      [&](const void*, size_t sz, const MessageInfo&) { ctrl_rx.store(sz); }));
+  ASSERT_TRUE(router.Subscribe(
+      "/cloud/telemetry",
+      [&](const void*, size_t sz, const MessageInfo&) { cloud_rx.store(sz); }));
+
+  // Zero-copy loan via HybridTransportRouter on /ctrl/ -> iceoryx2
+  auto loan = router.Loan("/ctrl/joint_cmd", 1024);
+  ASSERT_TRUE(loan.valid());
+  EXPECT_TRUE(loan.is_zero_copy());
+  std::memset(loan.data(), 0x42, loan.size());
+  ASSERT_TRUE(router.PublishLoaned("/ctrl/joint_cmd", std::move(loan), MessageInfo{}));
+
+  // Standard publish on /cloud/ -> zenoh
+  const char tele[] = "battery=98%";
+  ASSERT_TRUE(router.Publish("/cloud/telemetry", tele, sizeof(tele), MessageInfo{}));
+
+  for (int i = 0; i < 100 && (ctrl_rx.load() == 0 || cloud_rx.load() == 0); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(ctrl_rx.load(), 1024u);
+  EXPECT_EQ(cloud_rx.load(), sizeof(tele));
+
+  router.Unsubscribe("/ctrl/joint_cmd");
+  router.Unsubscribe("/cloud/telemetry");
+  z->Shutdown();
+  iox->Shutdown();
+}
+#endif
+
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo

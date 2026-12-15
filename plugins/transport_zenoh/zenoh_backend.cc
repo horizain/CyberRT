@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <sys/resource.h>
+
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -171,7 +173,6 @@ class ZenohTransportBackend final : public ITransportBackend {
   ZenohTransportBackend() {
     z_internal_null(&session_);
 #if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
-    z_internal_null(&shm_provider_);
 #endif
   }
 #endif
@@ -188,10 +189,14 @@ class ZenohTransportBackend final : public ITransportBackend {
       return true;
     }
 
+    static std::once_flag log_once;
+    std::call_once(log_once, []() { zc_init_log_from_env_or("error"); });
     z_owned_config_t zcfg;
     const std::string trimmed = Trim(config);
     bool use_shm = true;
     size_t shm_mb = 64;
+    bool explicit_shm_mb = false;
+    shm_threshold_.store(4096, std::memory_order_release);
     express_ = true;
     congestion_ = Z_CONGESTION_CONTROL_DROP;
 
@@ -234,12 +239,20 @@ class ZenohTransportBackend final : public ITransportBackend {
           listens.push_back(v);
         } else if (k == "multicast") {
           multicast = (v == "0" || v == "false") ? 0 : 1;
-        } else if (k == "shm") {
+        } else if (k == "shm" || k == "enable_shm") {
           use_shm = !(v == "0" || v == "false");
-        } else if (k == "shm_mb") {
+        } else if (k == "shm_mb" || k == "shm_pool_mb") {
           size_t parsed = 64;
           if (ParseUnsignedSize(v, &parsed)) {
-            shm_mb = std::max<size_t>(4, std::min<size_t>(1024, parsed));
+            shm_mb = std::max<size_t>(1, std::min<size_t>(1024, parsed));
+            explicit_shm_mb = true;
+          }
+        } else if (k == "shm_threshold") {
+          size_t parsed = 4096;
+          if (ParseUnsignedSize(v, &parsed)) {
+            shm_threshold_.store(
+                std::max<size_t>(64, std::min<size_t>(16ULL << 20, parsed)),
+                std::memory_order_release);
           }
         } else if (k == "express") {
           express_ = !(v == "0" || v == "false");
@@ -300,18 +313,49 @@ class ZenohTransportBackend final : public ITransportBackend {
 #if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
     {
       std::lock_guard<std::mutex> shm_lk(shm_mtx_);
-      shm_pool_bytes_ = shm_mb * 1024ULL * 1024ULL;
-      if (use_shm &&
-          z_posix_shm_provider_new(&shm_provider_, shm_pool_bytes_) == Z_OK) {
-        has_shm_provider_.store(true, std::memory_order_release);
-      } else {
-        z_internal_null(&shm_provider_);
-        has_shm_provider_.store(false, std::memory_order_release);
+      shm_provider_.reset();
+      has_shm_provider_.store(false, std::memory_order_release);
+      shm_pool_bytes_.store(0, std::memory_order_release);
+      if (use_shm) {
+        // Zenoh POSIX SHM locks pages (RLIMIT_MEMLOCK); cap initial attempt to
+        // RLIMIT_MEMLOCK and gracefully step down by half (page-aligned).
+        size_t try_bytes = shm_mb * 1024ULL * 1024ULL;
+        constexpr size_t kMinShmBytes = 1ULL * 1024ULL * 1024ULL;
+        struct rlimit rl {};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+          // Cross-process Zenoh SHM also allocates internal watchdog + peer
+          // mappings; if RLIMIT_MEMLOCK is below 32 MiB and the user did not
+          // explicitly size shm_mb, skip SHM to avoid ENOMEM frame-drop thrash.
+          constexpr size_t kMinCrossProcMemlock = 32ULL * 1024ULL * 1024ULL;
+          if (!explicit_shm_mb && rl.rlim_cur < kMinCrossProcMemlock) {
+            try_bytes = 0;
+          } else {
+            const size_t safe_budget = static_cast<size_t>(rl.rlim_cur) / 2;
+            if (safe_budget < kMinShmBytes) {
+              try_bytes = 0;
+            } else if (try_bytes > safe_budget) {
+              try_bytes = safe_budget & ~static_cast<size_t>(4095);
+            }
+          }
+        }
+        while (try_bytes >= kMinShmBytes) {
+          auto holder = std::make_shared<ShmProviderHolder>();
+          if (z_posix_shm_provider_new(&holder->provider, try_bytes) == Z_OK) {
+            holder->valid = true;
+            shm_provider_ = std::move(holder);
+            shm_pool_bytes_.store(try_bytes, std::memory_order_release);
+            has_shm_provider_.store(true, std::memory_order_release);
+            break;
+          }
+          if (try_bytes == kMinShmBytes) break;
+          try_bytes = std::max(kMinShmBytes, (try_bytes / 2) & ~static_cast<size_t>(4095));
+        }
       }
     }
 #endif
 
     config_ = config;
+    lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
     state_ = LifecycleState::kRunning;
     initialized_.store(true, std::memory_order_release);
     return true;
@@ -321,7 +365,6 @@ class ZenohTransportBackend final : public ITransportBackend {
     // Reject synchronous re-entrant Shutdown() from Zenoh's own callback thread
     // to prevent self-deadlock inside z_drop(sub)/z_close(session).
     if (g_zenoh_callback_depth > 0) {
-      initialized_.store(false, std::memory_order_release);
       return;
     }
 
@@ -337,6 +380,7 @@ class ZenohTransportBackend final : public ITransportBackend {
         return;
       }
       state_ = LifecycleState::kShuttingDown;
+      lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
       initialized_.store(false, std::memory_order_release);
       pubs.swap(publishers_);
       subs.swap(subscribers_);
@@ -355,10 +399,9 @@ class ZenohTransportBackend final : public ITransportBackend {
 #if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
       {
         std::lock_guard<std::mutex> shm_lk(shm_mtx_);
-        if (has_shm_provider_.exchange(false, std::memory_order_acq_rel)) {
-          z_drop(z_move(shm_provider_));
-          z_internal_null(&shm_provider_);
-        }
+        has_shm_provider_.store(false, std::memory_order_release);
+        shm_pool_bytes_.store(0, std::memory_order_release);
+        shm_provider_.reset();
       }
 #endif
 
@@ -427,20 +470,28 @@ class ZenohTransportBackend final : public ITransportBackend {
     bool built_payload = false;
 
 #if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
-    if (has_shm_provider_.load(std::memory_order_acquire) && size >= 4096 &&
-        size <= shm_pool_bytes_ / 2) {
+    const size_t pool_bytes = shm_pool_bytes_.load(std::memory_order_acquire);
+    const size_t thresh = shm_threshold_.load(std::memory_order_acquire);
+    if (has_shm_provider_.load(std::memory_order_acquire) && size >= thresh &&
+        size <= (pool_bytes / 4) * 3) {
       std::lock_guard<std::mutex> shm_lk(shm_mtx_);
-      if (has_shm_provider_.load(std::memory_order_acquire)) {
+      if (has_shm_provider_.load(std::memory_order_acquire) && shm_provider_ &&
+          shm_provider_->valid) {
         z_buf_layout_alloc_result_t alloc_res;
         // Non-blocking GC+defrag allocation to prevent deadlocks under bursts.
-        z_shm_provider_alloc_gc_defrag(&alloc_res, z_loan(shm_provider_), size);
+        z_shm_provider_alloc_gc_defrag(
+            &alloc_res, z_loan(shm_provider_->provider), size);
         if (alloc_res.status == ZC_BUF_LAYOUT_ALLOC_STATUS_OK) {
           uint8_t* dst = z_shm_mut_data_mut(z_loan_mut(alloc_res.buf));
-          if (dst != nullptr && size > 0) {
-            std::memcpy(dst, data, size);
-          }
-          if (z_bytes_from_shm_mut(&payload, z_move(alloc_res.buf)) == Z_OK) {
-            built_payload = true;
+          if (dst != nullptr || size == 0) {
+            if (size > 0) {
+              std::memcpy(dst, data, size);
+            }
+            if (z_bytes_from_shm_mut(&payload, z_move(alloc_res.buf)) == Z_OK) {
+              built_payload = true;
+            }
+          } else {
+            z_drop(z_move(alloc_res.buf));
           }
         }
       }
@@ -477,6 +528,162 @@ class ZenohTransportBackend final : public ITransportBackend {
         z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
     pub.reset();
     return rc == Z_OK;
+  }
+
+  bool SupportsZeroCopyLoan() const override {
+#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
+    if (!has_shm_provider_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const size_t pool_bytes = shm_pool_bytes_.load(std::memory_order_acquire);
+    const size_t thresh = shm_threshold_.load(std::memory_order_acquire);
+    return (pool_bytes / 4) * 3 >= thresh;
+#else
+    return false;
+#endif
+  }
+
+  LoanedBuffer Loan(const std::string& channel, size_t size) override {
+    if (!initialized_.load(std::memory_order_acquire) || channel.empty()) {
+      return LoanedBuffer{};
+    }
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) {
+      return LoanedBuffer{};
+    }
+
+#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return LoanedBuffer{};
+    }
+    const size_t pool_bytes = shm_pool_bytes_.load(std::memory_order_acquire);
+    const size_t thresh = shm_threshold_.load(std::memory_order_acquire);
+    if (has_shm_provider_.load(std::memory_order_acquire) && size >= thresh &&
+        size <= (pool_bytes / 4) * 3) {
+      auto state = std::make_shared<ZenohLoanState>();
+      std::lock_guard<std::mutex> shm_lk(shm_mtx_);
+      if (has_shm_provider_.load(std::memory_order_acquire) && shm_provider_ &&
+          shm_provider_->valid) {
+        z_buf_layout_alloc_result_t alloc_res;
+        z_shm_provider_alloc_gc_defrag(
+            &alloc_res, z_loan(shm_provider_->provider), size);
+        if (alloc_res.status == ZC_BUF_LAYOUT_ALLOC_STATUS_OK) {
+          state->provider = shm_provider_;
+          state->shm_buf = alloc_res.buf;
+          state->epoch = lifecycle_epoch_.load(std::memory_order_acquire);
+          state->consumed = false;
+          uint8_t* ptr = z_shm_mut_data_mut(z_loan_mut(state->shm_buf));
+          if (ptr != nullptr || size == 0) {
+            return MakeLoanedBuffer(ptr, size, size, /*is_zero_copy=*/true,
+                                    std::move(state), key);
+          }
+        }
+      }
+    }
+#endif
+    auto buf = std::make_shared<std::vector<uint8_t>>(size);
+    uint8_t* ptr = buf->empty() ? nullptr : buf->data();
+    return MakeLoanedBuffer(ptr, size, size, /*is_zero_copy=*/false,
+                            std::move(buf), key);
+  }
+
+  bool PublishLoaned(const std::string& channel, LoanedBuffer&& buffer,
+                     const MessageInfo& info) override {
+    if (!buffer.valid()) {
+      return false;
+    }
+    if (channel.empty() || buffer.backend_id() != backend_id()) {
+      buffer.reset();
+      return false;
+    }
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty() || key != buffer.channel_key()) {
+      buffer.reset();
+      return false;
+    }
+#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
+    if (!buffer.is_zero_copy()) {
+      const bool ok = Publish(channel, buffer.data(), buffer.size(), info);
+      buffer.reset();
+      return ok;
+    }
+
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    const size_t logical_size = buffer.size();
+    const size_t cap = buffer.capacity();
+    const uint8_t* raw_data = buffer.data();
+    auto raw_owner = TakeLoanOwner(buffer);
+    auto state = std::static_pointer_cast<ZenohLoanState>(std::move(raw_owner));
+    if (!initialized_.load(std::memory_order_acquire) || !state ||
+        state->consumed ||
+        state->epoch != lifecycle_epoch_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (logical_size != cap) {
+      life_lk.unlock();
+      return Publish(channel, raw_data, logical_size, info);
+    }
+
+    std::shared_ptr<PublisherHolder> pub;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (state_ != LifecycleState::kRunning) {
+        return false;
+      }
+      auto it = publishers_.find(key);
+      if (it != publishers_.end()) {
+        pub = it->second;
+      } else {
+        z_view_keyexpr_t ke;
+        if (z_view_keyexpr_from_str(&ke, key.c_str()) != Z_OK) {
+          return false;
+        }
+        auto holder = std::make_shared<PublisherHolder>();
+        z_publisher_options_t opts;
+        z_publisher_options_default(&opts);
+        opts.is_express = express_;
+        opts.congestion_control = congestion_;
+        if (z_declare_publisher(z_loan(session_), &holder->pub, z_loan(ke),
+                                &opts) != Z_OK) {
+          return false;
+        }
+        holder->valid = true;
+        publishers_.emplace(key, holder);
+        pub = std::move(holder);
+      }
+    }
+
+    z_owned_bytes_t payload;
+    state->consumed = true;
+    if (z_bytes_from_shm_mut(&payload, z_move(state->shm_buf)) != Z_OK) {
+      return false;
+    }
+
+    std::array<uint8_t, kMaxMetaAttachmentBytes> meta_buf{};
+    size_t meta_len = 0;
+    if (!SerializeMetaAttachment(info, &meta_buf, &meta_len)) {
+      z_drop(z_move(payload));
+      return false;
+    }
+
+    z_owned_bytes_t attachment;
+    if (z_bytes_copy_from_buf(&attachment, meta_buf.data(), meta_len) != Z_OK) {
+      z_drop(z_move(payload));
+      return false;
+    }
+
+    z_publisher_put_options_t put_opts;
+    z_publisher_put_options_default(&put_opts);
+    put_opts.attachment = z_move(attachment);
+
+    const z_result_t rc =
+        z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
+    pub.reset();
+    return rc == Z_OK;
+#else
+    return ITransportBackend::PublishLoaned(channel, std::move(buffer), info);
+#endif
   }
 
   bool Subscribe(const std::string& channel,
@@ -569,6 +776,33 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
   };
 
+#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
+  struct ShmProviderHolder {
+    z_owned_shm_provider_t provider;
+    bool valid = false;
+    ShmProviderHolder() { z_internal_null(&provider); }
+    ~ShmProviderHolder() {
+      if (valid) {
+        z_drop(z_move(provider));
+      }
+    }
+  };
+
+  // Declaration order ensures shm_buf is dropped BEFORE provider.
+  struct ZenohLoanState {
+    std::shared_ptr<ShmProviderHolder> provider;
+    z_owned_shm_mut_t shm_buf;
+    uint64_t epoch = 0;
+    bool consumed = true;
+    ZenohLoanState() { z_internal_null(&shm_buf); }
+    ~ZenohLoanState() {
+      if (!consumed) {
+        z_drop(z_move(shm_buf));
+      }
+    }
+  };
+#endif
+
   static void OnSample(z_loaned_sample_t* sample, void* context) {
     auto* ctx = static_cast<CallbackCtx*>(context);
     if (!ctx || !ctx->cb || !sample) {
@@ -631,15 +865,17 @@ class ZenohTransportBackend final : public ITransportBackend {
   std::condition_variable state_cv_;
   LifecycleState state_ = LifecycleState::kStopped;
   std::atomic<bool> initialized_{false};
+  std::atomic<uint64_t> lifecycle_epoch_{0};
   bool express_ = true;
   z_congestion_control_t congestion_ = Z_CONGESTION_CONTROL_DROP;
   std::string config_;
   z_owned_session_t session_;
 #if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
   std::mutex shm_mtx_;
-  z_owned_shm_provider_t shm_provider_;
+  std::shared_ptr<ShmProviderHolder> shm_provider_;
   std::atomic<bool> has_shm_provider_{false};
-  size_t shm_pool_bytes_ = 64ULL * 1024ULL * 1024ULL;
+  std::atomic<size_t> shm_pool_bytes_{0};
+  std::atomic<size_t> shm_threshold_{4096};
 #endif
   std::unordered_map<std::string, std::shared_ptr<PublisherHolder>> publishers_;
   std::unordered_map<std::string, std::vector<std::shared_ptr<SubscriberHolder>>>
@@ -720,7 +956,7 @@ extern "C" {
 
 __attribute__((visibility("default"))) uint32_t
 cyber_transport_plugin_abi_version() {
-  return 1;
+  return apollo::cyber::transport::kTransportPluginAbiVersion;
 }
 
 __attribute__((visibility("default")))
