@@ -16,6 +16,9 @@
 
 #include "cyber/time/time.h"
 
+#include <time.h>
+
+#include <cerrno>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
@@ -26,8 +29,6 @@
 namespace apollo {
 namespace cyber {
 
-using std::chrono::high_resolution_clock;
-using std::chrono::steady_clock;
 using std::chrono::system_clock;
 
 const Time Time::MAX = Time(std::numeric_limits<uint64_t>::max());
@@ -55,22 +56,20 @@ Time& Time::operator=(const Time& other) {
 }
 
 Time Time::Now() {
-  auto now = high_resolution_clock::now();
-  auto nano_time_point =
-      std::chrono::time_point_cast<std::chrono::nanoseconds>(now);
-  auto epoch = nano_time_point.time_since_epoch();
-  uint64_t now_nano =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(epoch).count();
+  struct timespec ts {};
+  clock_gettime(CLOCK_REALTIME, &ts);
+  const uint64_t now_nano =
+      static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+      static_cast<uint64_t>(ts.tv_nsec);
   return Time(now_nano);
 }
 
 Time Time::MonoTime() {
-  auto now = steady_clock::now();
-  auto nano_time_point =
-      std::chrono::time_point_cast<std::chrono::nanoseconds>(now);
-  auto epoch = nano_time_point.time_since_epoch();
-  uint64_t now_nano =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(epoch).count();
+  struct timespec ts {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now_nano =
+      static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+      static_cast<uint64_t>(ts.tv_nsec);
   return Time(now_nano);
 }
 
@@ -110,9 +109,23 @@ std::string Time::ToString() const {
 }
 
 void Time::SleepUntil(const Time& time) {
-  auto nano = std::chrono::nanoseconds(time.ToNanosecond());
-  system_clock::time_point tp(nano);
-  std::this_thread::sleep_until(tp);
+  const uint64_t ns = time.ToNanosecond();
+  struct timespec ts {};
+  ts.tv_sec = static_cast<time_t>(ns / 1000000000ULL);
+  ts.tv_nsec = static_cast<long>(ns % 1000000000ULL);
+  while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, nullptr) ==
+         EINTR) {
+  }
+}
+
+void Time::SleepUntilMono(const Time& mono_time) {
+  const uint64_t ns = mono_time.ToNanosecond();
+  struct timespec ts {};
+  ts.tv_sec = static_cast<time_t>(ns / 1000000000ULL);
+  ts.tv_nsec = static_cast<long>(ns % 1000000000ULL);
+  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) ==
+         EINTR) {
+  }
 }
 
 Duration Time::operator-(const Time& rhs) const {

@@ -25,68 +25,66 @@ namespace cyber {
 
 using GlobalData = ::apollo::cyber::common::GlobalData;
 
-using AtomicRWLock = ::apollo::cyber::base::AtomicRWLock;
-using AtomicWriteLockGuard =
-    ::apollo::cyber::base::WriteLockGuard<AtomicRWLock>;
-using AtomicReadLockGuard = ::apollo::cyber::base::ReadLockGuard<AtomicRWLock>;
-
 Clock::Clock() {
   const auto& cyber_config = GlobalData::Instance()->Config();
   const auto& clock_mode = cyber_config.run_mode_conf().clock_mode();
-  mode_ = clock_mode;
-  mock_now_ = Time(0);
+  mode_.store(static_cast<int32_t>(clock_mode), std::memory_order_release);
+  mock_now_ns_.store(0, std::memory_order_release);
 }
 
 Time Clock::Now() {
-  auto clock = Instance();
-
-  AtomicReadLockGuard lg(clock->rwlock_);
-  switch (clock->mode_) {
-    case ClockMode::MODE_CYBER:
-      return Time::Now();
-    case ClockMode::MODE_MOCK:
-      return clock->mock_now_;
-    default:
-      AFATAL << "Unsupported clock mode: "
-             << apollo::cyber::common::ToInt(clock->mode_);
+  auto* clock = Instance();
+  const auto current_mode =
+      static_cast<ClockMode>(clock->mode_.load(std::memory_order_acquire));
+  if (current_mode == ClockMode::MODE_CYBER) {
+    return Time::Now();
   }
+  if (current_mode == ClockMode::MODE_MOCK) {
+    return Time(clock->mock_now_ns_.load(std::memory_order_acquire));
+  }
+  AFATAL << "Unsupported clock mode: "
+         << apollo::cyber::common::ToInt(current_mode);
   return Time::Now();
+}
+
+Time Clock::MonoNow() {
+  auto* clock = Instance();
+  const auto current_mode =
+      static_cast<ClockMode>(clock->mode_.load(std::memory_order_acquire));
+  if (current_mode == ClockMode::MODE_CYBER) {
+    return Time::MonoTime();
+  }
+  if (current_mode == ClockMode::MODE_MOCK) {
+    return Time(clock->mock_now_ns_.load(std::memory_order_acquire));
+  }
+  return Time::MonoTime();
 }
 
 double Clock::NowInSeconds() { return Now().ToSecond(); }
 
 void Clock::SetMode(ClockMode mode) {
-  auto clock = Instance();
-  AtomicWriteLockGuard lg(clock->rwlock_);
-  switch (mode) {
-    case ClockMode::MODE_MOCK: {
-      clock->mode_ = mode;
-      break;
-    }
-    case ClockMode::MODE_CYBER: {
-      clock->mode_ = mode;
-      break;
-    }
-    default:
-      AERROR << "Unknown ClockMode: " << mode;
+  auto* clock = Instance();
+  if (mode == ClockMode::MODE_MOCK || mode == ClockMode::MODE_CYBER) {
+    clock->mock_now_ns_.store(0, std::memory_order_release);
+    clock->mode_.store(static_cast<int32_t>(mode), std::memory_order_release);
+  } else {
+    AERROR << "Unknown ClockMode: " << mode;
   }
-  clock->mock_now_ = Time(0);
 }
 
 ClockMode Clock::mode() {
-  auto clock = Instance();
-  AtomicReadLockGuard lg(clock->rwlock_);
-  return clock->mode_;
+  auto* clock = Instance();
+  return static_cast<ClockMode>(clock->mode_.load(std::memory_order_acquire));
 }
 
 void Clock::SetNow(const Time& now) {
-  auto clock = Instance();
-  AtomicWriteLockGuard lg(clock->rwlock_);
-  if (clock->mode_ != ClockMode::MODE_MOCK) {
+  auto* clock = Instance();
+  if (clock->mode_.load(std::memory_order_acquire) !=
+      static_cast<int32_t>(ClockMode::MODE_MOCK)) {
     AERROR << "SetSimNow only works for ClockMode::MOCK";
     return;
   }
-  clock->mock_now_ = now;
+  clock->mock_now_ns_.store(now.ToNanosecond(), std::memory_order_release);
 }
 
 }  // namespace cyber
