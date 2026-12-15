@@ -17,6 +17,7 @@
 #include "cyber/tools/cyber_recorder/recorder.h"
 
 #include <algorithm>
+#include <iomanip>
 
 #include "cyber/record/header_builder.h"
 
