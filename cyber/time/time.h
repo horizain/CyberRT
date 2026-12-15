@@ -41,53 +41,36 @@ class Time {
   Time& operator=(const Time& other);
 
   /**
-   * @brief get the current time.
+   * @brief get the current wall-clock time (CLOCK_REALTIME).
    *
    * @return return the current time.
    */
   static Time Now();
-  static Time MonoTime();
 
   /**
-   * @brief Sleep Until time.
+   * @brief get monotonic time (CLOCK_MONOTONIC), immune to NTP/PTP jumps.
+   */
+  static Time MonoTime();
+  static Time MonoNow() { return MonoTime(); }
+
+  /**
+   * @brief Sleep Until wall-clock time.
    *
    * @param time the Time object.
    */
   static void SleepUntil(const Time& time);
 
   /**
-   * @brief convert time to second.
+   * @brief Sleep Until monotonic time using clock_nanosleep(TIMER_ABSTIME).
    *
-   * @return return a double value unit is second.
+   * @param mono_time monotonic Time target from Time::MonoTime().
    */
+  static void SleepUntilMono(const Time& mono_time);
+
   double ToSecond() const;
-
-  /**
-   * @brief convert time to microsecond (us).
-   *
-   * @return return a unit64_t value unit is us.
-   */
   uint64_t ToMicrosecond() const;
-
-  /**
-   * @brief convert time to nanosecond.
-   *
-   * @return return a unit64_t value unit is nanosecond.
-   */
   uint64_t ToNanosecond() const;
-
-  /**
-   * @brief convert time to a string.
-   *
-   * @return return a string.
-   */
   std::string ToString() const;
-
-  /**
-   * @brief determine if time is 0
-   *
-   * @return return true if time is 0
-   */
   bool IsZero() const;
 
   Duration operator-(const Time& rhs) const;
