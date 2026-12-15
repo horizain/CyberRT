@@ -19,6 +19,12 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <thread>
 
 #include "cyber/common/log.h"
 #include "cyber/common/util.h"
@@ -31,7 +37,7 @@ namespace cyber {
 namespace transport {
 
 PosixSegment::PosixSegment(uint64_t channel_id) : Segment(channel_id) {
-  shm_name_ = std::to_string(channel_id);
+  shm_name_ = "/cyber_shm_" + std::to_string(channel_id);
 }
 
 PosixSegment::~PosixSegment() { Destroy(); }
@@ -53,9 +59,10 @@ bool PosixSegment::OpenOrCreate() {
     }
   }
 
-  if (ftruncate(fd, conf_.managed_shm_size()) < 0) {
+  if (ftruncate(fd, static_cast<off_t>(conf_.managed_shm_size())) < 0) {
     AERROR << "ftruncate failed: " << strerror(errno);
     close(fd);
+    shm_unlink(shm_name_.c_str());
     return false;
   }
 
@@ -64,6 +71,7 @@ bool PosixSegment::OpenOrCreate() {
                       MAP_SHARED, fd, 0);
   if (managed_shm_ == MAP_FAILED) {
     AERROR << "attach shm failed:" << strerror(errno);
+    managed_shm_ = nullptr;
     close(fd);
     shm_unlink(shm_name_.c_str());
     return false;
@@ -97,11 +105,11 @@ bool PosixSegment::OpenOrCreate() {
   }
 
   // create field arena_blocks_
-  arena_blocks_ = new (static_cast<char*>(managed_shm_) + sizeof(State) + \
-                       conf_.block_num() * sizeof(Block)) Block[
-                        ShmConf::ARENA_BLOCK_NUM];
+  arena_blocks_ = new (static_cast<char*>(managed_shm_) + sizeof(State) +
+                       conf_.block_num() * sizeof(Block))
+      Block[ShmConf::ARENA_BLOCK_NUM];
   if (arena_blocks_ == nullptr) {
-    AERROR << "create blocks failed.";
+    AERROR << "create arena blocks failed.";
     state_->~State();
     state_ = nullptr;
     munmap(managed_shm_, conf_.managed_shm_size());
@@ -114,9 +122,9 @@ bool PosixSegment::OpenOrCreate() {
   uint32_t i = 0;
   for (; i < conf_.block_num(); ++i) {
     uint8_t* addr =
-        new (static_cast<char*>(managed_shm_) + sizeof(State) + \
-             conf_.block_num() * sizeof(Block) + \
-             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) + \
+        new (static_cast<char*>(managed_shm_) + sizeof(State) +
+             conf_.block_num() * sizeof(Block) +
+             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) +
              i * conf_.block_buf_size()) uint8_t[conf_.block_buf_size()];
 
     if (addr == nullptr) {
@@ -130,13 +138,13 @@ bool PosixSegment::OpenOrCreate() {
   // create arena block buf
   uint32_t ai = 0;
   for (; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
-    uint8_t* addr = \
-        new(static_cast<char*>(managed_shm_) + sizeof(State) + \
-             conf_.block_num() * sizeof(Block) + \
-             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) + \
-             conf_.block_num() * conf_.block_buf_size() + \
-             ai * ShmConf::ARENA_MESSAGE_SIZE) uint8_t[
-              ShmConf::ARENA_MESSAGE_SIZE];
+    uint8_t* addr =
+        new (static_cast<char*>(managed_shm_) + sizeof(State) +
+             conf_.block_num() * sizeof(Block) +
+             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) +
+             conf_.block_num() * conf_.block_buf_size() +
+             ai * ShmConf::ARENA_MESSAGE_SIZE)
+            uint8_t[ShmConf::ARENA_MESSAGE_SIZE];
     if (addr == nullptr) {
       break;
     }
@@ -182,18 +190,27 @@ bool PosixSegment::OpenOnly() {
     return false;
   }
 
-  struct stat file_attr;
-  if (fstat(fd, &file_attr) < 0) {
-    AERROR << "fstat failed: " << strerror(errno);
+  struct stat file_attr {};
+  for (int retry = 0; retry < 100; ++retry) {
+    if (fstat(fd, &file_attr) == 0 &&
+        file_attr.st_size >= static_cast<off_t>(sizeof(State))) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+
+  if (file_attr.st_size < static_cast<off_t>(sizeof(State))) {
+    AERROR << "fstat failed or shm not initialized, size=" << file_attr.st_size;
     close(fd);
     return false;
   }
 
   // attach managed_shm_
-  managed_shm_ = mmap(nullptr, file_attr.st_size, PROT_READ | PROT_WRITE,
-                      MAP_SHARED, fd, 0);
+  managed_shm_ = mmap(nullptr, static_cast<size_t>(file_attr.st_size),
+                      PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (managed_shm_ == MAP_FAILED) {
     AERROR << "attach shm failed: " << strerror(errno);
+    managed_shm_ = nullptr;
     close(fd);
     return false;
   }
@@ -203,7 +220,7 @@ bool PosixSegment::OpenOnly() {
   state_ = reinterpret_cast<State*>(managed_shm_);
   if (state_ == nullptr) {
     AERROR << "get state failed.";
-    munmap(managed_shm_, file_attr.st_size);
+    munmap(managed_shm_, static_cast<size_t>(file_attr.st_size));
     managed_shm_ = nullptr;
     return false;
   }
@@ -222,12 +239,13 @@ bool PosixSegment::OpenOnly() {
   }
 
   // get field arena_blocks_
-  arena_blocks_ = reinterpret_cast<Block*>(
-    static_cast<char*>(managed_shm_) + sizeof(State) +
-    sizeof(Block) * conf_.block_num());
-  if (blocks_ == nullptr) {
+  arena_blocks_ = reinterpret_cast<Block*>(static_cast<char*>(managed_shm_) +
+                                           sizeof(State) +
+                                           sizeof(Block) * conf_.block_num());
+  if (arena_blocks_ == nullptr) {
     AERROR << "get arena blocks failed.";
     state_ = nullptr;
+    blocks_ = nullptr;
     munmap(managed_shm_, conf_.managed_shm_size());
     managed_shm_ = nullptr;
     return false;
@@ -251,11 +269,12 @@ bool PosixSegment::OpenOnly() {
 
   // get arena block buf
   uint32_t ai = 0;
-  for (; i < ShmConf::ARENA_BLOCK_NUM; ++ai) {
+  for (; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
     uint8_t* addr = reinterpret_cast<uint8_t*>(
-        static_cast<char*>(managed_shm_) + sizeof(State) + \
-        conf_.block_num() * sizeof(Block) + ShmConf::ARENA_BLOCK_NUM * \
-        sizeof(Block) + conf_.block_num() * conf_.block_buf_size() + \
+        static_cast<char*>(managed_shm_) + sizeof(State) +
+        conf_.block_num() * sizeof(Block) +
+        ShmConf::ARENA_BLOCK_NUM * sizeof(Block) +
+        conf_.block_num() * conf_.block_buf_size() +
         ai * ShmConf::ARENA_MESSAGE_SIZE);
 
     if (addr == nullptr) {
@@ -267,7 +286,6 @@ bool PosixSegment::OpenOnly() {
 
   if (i != conf_.block_num() || ai != ShmConf::ARENA_BLOCK_NUM) {
     AERROR << "open only failed.";
-    state_->~State();
     state_ = nullptr;
     blocks_ = nullptr;
     arena_blocks_ = nullptr;
@@ -279,9 +297,8 @@ bool PosixSegment::OpenOnly() {
       std::lock_guard<std::mutex> lg(arena_block_buf_lock_);
       arena_block_buf_addrs_.clear();
     }
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, static_cast<size_t>(file_attr.st_size));
     managed_shm_ = nullptr;
-    shm_unlink(shm_name_.c_str());
     return false;
   }
 

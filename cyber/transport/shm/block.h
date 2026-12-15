@@ -39,17 +39,31 @@ class Block {
     msg_info_size_ = msg_info_size;
   }
 
+  int32_t writer_pid() const {
+    return writer_pid_.load(std::memory_order_acquire);
+  }
+  uint64_t lock_time_ns() const {
+    return lock_time_ns_.load(std::memory_order_acquire);
+  }
+
+  // Attempt to recover a write lock abandoned by a crashed (SIGKILLed) writer.
+  bool TryRecoverDeadWriter();
+
+  // Test/diagnostic hook to inspect or simulate dead-writer lock state.
+  bool TryLockForWrite();
+  bool TryLockForRead();
+  void ReleaseWriteLock();
+  void ReleaseReadLock();
+  void SimulateDeadWriterLockForTest(int32_t dead_pid);
+
   static const int32_t kRWLockFree;
   static const int32_t kWriteExclusive;
   static const int32_t kMaxTryLockTimes;
 
  private:
-  bool TryLockForWrite();
-  bool TryLockForRead();
-  void ReleaseWriteLock();
-  void ReleaseReadLock();
-
   std::atomic<int32_t> lock_num_ = {0};
+  std::atomic<int32_t> writer_pid_ = {0};
+  std::atomic<uint64_t> lock_time_ns_ = {0};
 
   uint64_t msg_size_;
   uint64_t msg_info_size_;
