@@ -24,9 +24,7 @@ namespace apollo {
 namespace cyber {
 namespace transport {
 
-const std::size_t MessageInfo::kSize = 2 * ID_SIZE + sizeof(uint64_t) + \
-                                        sizeof(uint64_t) + sizeof(int32_t) + \
-                                        sizeof(uint64_t);
+const std::size_t MessageInfo::kSize = 2 * ID_SIZE + 3 * sizeof(uint64_t);
 
 MessageInfo::MessageInfo() : sender_id_(false), spare_id_(false) {}
 

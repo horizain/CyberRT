@@ -184,7 +184,7 @@ class ReceiverManager {
       receiver_map_;
   std::mutex receiver_map_mutex_;
 
-  DECLARE_SINGLETON(ReceiverManager<MessageT>)
+  DECLARE_SINGLETON(ReceiverManager)
 };
 
 /**

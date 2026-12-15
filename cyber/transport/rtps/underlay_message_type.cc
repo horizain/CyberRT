@@ -21,7 +21,12 @@
 
 #include "cyber/transport/rtps/underlay_message_type.h"
 
+#if __has_include(<fastcdr/CdrEncoding.hpp>)
 #include <fastcdr/CdrEncoding.hpp>
+#define CYBER_FASTCDR_V2 1
+#else
+#define CYBER_FASTCDR_V2 0
+#endif
 
 #include "fastcdr/Cdr.h"
 #include "fastcdr/FastBuffer.h"
@@ -60,7 +65,12 @@ bool UnderlayMessageType::serialize(
       payload->max_size);  // Object that manages the raw buffer.
   eprosima::fastcdr::Cdr ser(
       fastbuffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN,
-      eprosima::fastcdr::CdrVersion::DDS_CDR);  // Object that serializes the
+      #if CYBER_FASTCDR_V2
+      eprosima::fastcdr::CdrVersion::DDS_CDR
+#else
+      eprosima::fastcdr::Cdr::DDS_CDR
+#endif
+      );  // Object that serializes the
                                                 // data.
   payload->encapsulation =
       ser.endianness() == eprosima::fastcdr::Cdr::BIG_ENDIANNESS ? CDR_BE
@@ -76,7 +86,7 @@ bool UnderlayMessageType::serialize(
   }
 
   payload->length =
-      (uint32_t)ser.get_serialized_data_length();  // Get the serialized length
+      (uint32_t)ser.getSerializedDataLength();  // Get the serialized length
   return true;
 }
 
@@ -93,7 +103,12 @@ bool UnderlayMessageType::deserialize(
     // Object that deserializes the data.
     eprosima::fastcdr::Cdr deser(fastbuffer,
                                  eprosima::fastcdr::Cdr::DEFAULT_ENDIAN,
-                                 eprosima::fastcdr::CdrVersion::DDS_CDR);
+                                 #if CYBER_FASTCDR_V2
+      eprosima::fastcdr::CdrVersion::DDS_CDR
+#else
+      eprosima::fastcdr::Cdr::DDS_CDR
+#endif
+      );
 
     // Deserialize encapsulation.
     deser.read_encapsulation();
@@ -143,7 +158,7 @@ bool UnderlayMessageType::getKey(
   if (force_md5 || UnderlayMessage::getKeyMaxCdrSerializedSize() > 16) {
     m_md5.init();
     m_md5.update(m_keyBuffer,
-                 static_cast<unsigned int>(ser.get_serialized_data_length()));
+                 static_cast<unsigned int>(ser.getSerializedDataLength()));
     m_md5.finalize();
     for (uint8_t i = 0; i < 16; ++i) {
       handle->value[i] = m_md5.digest[i];

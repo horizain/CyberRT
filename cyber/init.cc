@@ -148,12 +148,16 @@ bool Init(const char* binary_name, const std::string& dag_info) {
       dump_path = common::GetEnv("APOLLO_ENV_WORKROOT", "/apollo") + "/dumps/" +
                   dag_info;
     }
+#ifdef CYBER_USE_BVAR
     google::SetCommandLineOption("bvar_dump_file", dump_path.c_str());
+#endif
   } else {
     statistics::Statistics::Instance()->DisableChanVar();
   }
+#ifdef CYBER_USE_BVAR
   google::SetCommandLineOption("bvar_dump_exclude", "*qps");
   google::SetCommandLineOption("bvar_dump", "true");
+#endif
 
   return true;
 }

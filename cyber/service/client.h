@@ -204,7 +204,7 @@ bool Client<Request, Response>::Init() {
   role.set_channel_id(channel_id);
   response_receiver_ = transport->CreateReceiver<Response>(
       role,
-      [=](const std::shared_ptr<Response>& response,
+      [=, this](const std::shared_ptr<Response>& response,
           const transport::MessageInfo& message_info,
           const proto::RoleAttributes& reader_attr) {
         (void)message_info;

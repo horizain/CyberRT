@@ -1,5 +1,5 @@
 add_executable(channel_test_writer
-  channel_test_writer.cc ../proto/examples.pb.cc
+  channel_test_writer.cc 
 )
 
 target_link_libraries(channel_test_writer
@@ -7,7 +7,7 @@ target_link_libraries(channel_test_writer
 )
 
 add_executable(channel_prediction_writer
-  channel_prediction_writer.cc ../proto/examples.pb.cc
+  channel_prediction_writer.cc 
 )
 
 target_link_libraries(channel_prediction_writer
@@ -16,7 +16,7 @@ target_link_libraries(channel_prediction_writer
 
 add_library(common_component_example SHARED
   common_component_example.cc
-  ../proto/examples.pb.cc
+  
 )
 
 target_link_libraries(common_component_example
