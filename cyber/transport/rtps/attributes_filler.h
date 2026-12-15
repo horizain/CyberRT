@@ -20,10 +20,12 @@
 #include <string>
 
 #include "cyber/base/macros.h"
-
 #include "cyber/proto/qos_profile.pb.h"
+
+#ifdef CYBER_ENABLE_DDS
 #include "fastrtps/attributes/PublisherAttributes.h"
 #include "fastrtps/attributes/SubscriberAttributes.h"
+#endif
 
 namespace apollo {
 namespace cyber {
@@ -34,6 +36,7 @@ using proto::QosHistoryPolicy;
 using proto::QosProfile;
 using proto::QosReliabilityPolicy;
 
+#ifdef CYBER_ENABLE_DDS
 class AttributesFiller {
  public:
   AttributesFiller();
@@ -47,6 +50,9 @@ class AttributesFiller {
                             const QosProfile& qos,
                             eprosima::fastrtps::SubscriberAttributes* sub_attr);
 };
+#else
+class AttributesFiller {};
+#endif
 
 }  // namespace transport
 }  // namespace cyber

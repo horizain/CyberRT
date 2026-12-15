@@ -21,6 +21,7 @@ option(CYBER_BUILD_PYTHON "Build CyberRT Python bindings" OFF)
 option(CYBER_BUILD_ROS_BRIDGE "Build CyberRT ROS bridge" OFF)
 option(CYBER_USE_BVAR "Link legacy external bvar library instead of built-in metrics" OFF)
 option(CYBER_ENABLE_GPERFTOOLS "Enable gperftools CPU/Heap profiler support" OFF)
+option(CYBER_ENABLE_DDS "Enable Fast-DDS/RTPS network transport and discovery" ON)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -42,8 +43,10 @@ message(STATUS "CyberRT: processor=${CMAKE_SYSTEM_PROCESSOR}, croutine=${CROUTIN
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
-find_package(fastrtps REQUIRED)
-find_package(fastcdr REQUIRED)
+if(CYBER_ENABLE_DDS)
+  find_package(fastrtps REQUIRED)
+  find_package(fastcdr REQUIRED)
+endif()
 find_package(glog REQUIRED)
 find_package(Protobuf REQUIRED)
 find_program(CYBER_PROTOC_EXECUTABLE protoc)
@@ -179,6 +182,12 @@ list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*test\\.cc$")
 list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*/cyber/class_loader/test/.*")
 list(REMOVE_ITEM CYBER_CORE_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/cyber/class_loader/shared_library/sample.cc")
 list(FILTER CYBER_RECORD_SRCS EXCLUDE REGEX ".*test\\.cc$")
+if(NOT CYBER_ENABLE_DDS)
+  list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*/cyber/transport/rtps/.*")
+  list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*/cyber/transport/qos/qos_filler\\.cc$")
+  list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*/cyber/transport/dispatcher/subscriber_listener\\.cc$")
+  list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*/cyber/service_discovery/communication/.*")
+endif()
 
 add_library(${TARGET_NAME} SHARED
   ${CYBER_CORE_SRCS}
@@ -204,13 +213,12 @@ target_link_libraries(${TARGET_NAME}
   PUBLIC
     cyber_proto
     ${CYBER_GLOG_TARGET}
-    fastrtps
-    fastcdr
     Threads::Threads
   PRIVATE
     PkgConfig::Gflags
     ${CYBER_JSON_TARGET}
     PkgConfig::Uuid
+    tinyxml2
     Eigen3::Eigen
     atomic
     ${CMAKE_DL_LIBS}
@@ -220,6 +228,11 @@ if(CYBER_GLOG_WRITE_USES_SIZE_T)
   target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_GLOG_WRITE_LEN_TYPE=size_t)
 else()
   target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_GLOG_WRITE_LEN_TYPE=int)
+endif()
+
+if(CYBER_ENABLE_DDS)
+  target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_ENABLE_DDS=1)
+  target_link_libraries(${TARGET_NAME} PUBLIC fastrtps fastcdr)
 endif()
 
 if(CYBER_USE_BVAR)
@@ -292,6 +305,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_transport_arena_safety_test cyber/transport/shm/arena_safety_test.cc)
   cyber_add_gtest(cyber_scheduler_rt_test cyber/scheduler/rt_scheduler_test.cc)
   cyber_add_gtest(cyber_timer_rt_test cyber/timer/rt_timer_test.cc)
+  cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
 endif()
 
 # -----------------------------------------------------------------------------

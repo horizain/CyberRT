@@ -164,17 +164,38 @@ bool Participant::CreateParticipant(
   // UDP
   auto udp_transport =
       std::make_shared<eprosima::fastdds::rtps::UDPv4TransportDescriptor>();
-  udp_transport->sendBufferSize = 1024 * 1025 * 10;
-  udp_transport->receiveBufferSize = 1024 * 1025 * 10;
+  udp_transport->sendBufferSize = 1024 * 1024 * 10;
+  udp_transport->receiveBufferSize = 1024 * 1024 * 10;
   udp_transport->interfaceWhiteList.push_back(ip_env);
   participant_qos.transport().user_transports.push_back(udp_transport);
   participant_qos.transport().use_builtin_transports = false;
   AINFO << "part name: " << participant_qos.name() << ", port: " << send_port_;
 
-  participant_ =
-      eprosima::fastdds::dds::DomainParticipantFactory::get_instance()
-          ->create_participant(domain_id, participant_qos, listener_,
-                               eprosima::fastdds::dds::StatusMask::none());
+  auto* factory =
+      eprosima::fastdds::dds::DomainParticipantFactory::get_instance();
+  const char* xml_profile = ::getenv("CYBER_DDS_XML_PROFILE");
+  if (xml_profile == nullptr || xml_profile[0] == '\0') {
+    xml_profile = ::getenv("FASTRTPS_DEFAULT_PROFILES_FILE");
+  }
+  const char* profile_name = ::getenv("CYBER_DDS_PARTICIPANT_PROFILE");
+  if (xml_profile != nullptr && xml_profile[0] != '\0') {
+    if (factory->load_XML_profiles_file(xml_profile) == ReturnCode_t::RETCODE_OK) {
+      AINFO << "Loaded Fast-DDS XML profile: " << xml_profile;
+      if (profile_name != nullptr && profile_name[0] != '\0') {
+        participant_ = factory->create_participant_with_profile(
+            domain_id, profile_name, listener_,
+            eprosima::fastdds::dds::StatusMask::none());
+      }
+    } else {
+      AWARN << "Failed to load Fast-DDS XML profile: " << xml_profile
+            << ", falling back to default programmatic QoS.";
+    }
+  }
+  if (participant_ == nullptr) {
+    participant_ = factory->create_participant(
+        domain_id, participant_qos, listener_,
+        eprosima::fastdds::dds::StatusMask::none());
+  }
   RETURN_VAL_IF_NULL(participant_, false);
   if (type_support_.register_type(participant_) != ReturnCode_t::RETCODE_OK) {
     AERROR << "Register type failed!";

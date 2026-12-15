@@ -102,10 +102,14 @@ bool TopologyManager::CreateParticipant() {
   std::string participant_name =
       common::GlobalData::Instance()->HostName() + '+' +
       std::to_string(common::GlobalData::Instance()->ProcessId());
+#ifdef CYBER_ENABLE_DDS
   participant_ = std::make_shared<transport::Participant>(
       participant_name, 11511,
       new ParticipantListener(std::bind(&TopologyManager::OnParticipantChange,
                                         this, std::placeholders::_1)));
+#else
+  participant_ = std::make_shared<transport::Participant>(participant_name, 11511);
+#endif
   if (!participant_->Init()) {
     AERROR << "init participant failed";
     return false;
@@ -113,6 +117,7 @@ bool TopologyManager::CreateParticipant() {
   return true;
 }
 
+#ifdef CYBER_ENABLE_DDS
 void TopologyManager::OnParticipantChange(
     const eprosima::fastrtps::rtps::ParticipantDiscoveryInfo& info) {
   ChangeMsg msg;
@@ -206,6 +211,8 @@ bool TopologyManager::ParseParticipantName(const std::string& participant_name,
   }
   return true;
 }
+
+#endif  // CYBER_ENABLE_DDS
 
 }  // namespace service_discovery
 }  // namespace cyber

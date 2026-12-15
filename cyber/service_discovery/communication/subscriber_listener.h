@@ -17,6 +17,8 @@
 #ifndef CYBER_SERVICE_DISCOVERY_COMMUNICATION_SUBSCRIBER_LISTENER_H_
 #define CYBER_SERVICE_DISCOVERY_COMMUNICATION_SUBSCRIBER_LISTENER_H_
 
+#ifdef CYBER_ENABLE_DDS
+
 #include <functional>
 #include <mutex>
 #include <string>
@@ -54,5 +56,18 @@ class SubscriberListener : public eprosima::fastdds::dds::SubscriberListener {
 }  // namespace service_discovery
 }  // namespace cyber
 }  // namespace apollo
+
+
+#else  // !CYBER_ENABLE_DDS
+#include <functional>
+#include <string>
+namespace apollo { namespace cyber { namespace service_discovery {
+class SubscriberListener {
+ public:
+  explicit SubscriberListener(const std::function<void(const std::string&)>&) {}
+  virtual ~SubscriberListener() = default;
+};
+} } }
+#endif  // CYBER_ENABLE_DDS
 
 #endif  // CYBER_SERVICE_DISCOVERY_COMMUNICATION_SUBSCRIBER_LISTENER_H_

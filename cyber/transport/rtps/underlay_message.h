@@ -17,6 +17,8 @@
 #ifndef CYBER_TRANSPORT_RTPS_UNDERLAY_MESSAGE_H_
 #define CYBER_TRANSPORT_RTPS_UNDERLAY_MESSAGE_H_
 
+#ifdef CYBER_ENABLE_DDS
+
 #include <cstdint>
 
 #include <array>
@@ -191,5 +193,36 @@ class UnderlayMessage {
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo
+
+
+#else  // !CYBER_ENABLE_DDS
+#include <cstdint>
+#include <string>
+namespace apollo { namespace cyber { namespace transport {
+class UnderlayMessage {
+ public:
+  UnderlayMessage() = default;
+  ~UnderlayMessage() = default;
+  inline void timestamp(uint64_t v) { m_timestamp = v; }
+  inline uint64_t timestamp() const { return m_timestamp; }
+  inline uint64_t& timestamp() { return m_timestamp; }
+  inline void seq(uint64_t v) { m_seq = v; }
+  inline uint64_t seq() const { return m_seq; }
+  inline uint64_t& seq() { return m_seq; }
+  inline void data(const std::string& v) { m_data = v; }
+  inline void data(std::string&& v) { m_data = std::move(v); }
+  inline const std::string& data() const { return m_data; }
+  inline std::string& data() { return m_data; }
+  inline void datatype(const std::string& v) { m_datatype = v; }
+  inline const std::string& datatype() const { return m_datatype; }
+  inline std::string& datatype() { return m_datatype; }
+ private:
+  uint64_t m_timestamp = 0;
+  uint64_t m_seq = 0;
+  std::string m_data;
+  std::string m_datatype;
+};
+} } }
+#endif  // CYBER_ENABLE_DDS
 
 #endif  // CYBER_TRANSPORT_RTPS_UNDERLAY_MESSAGE_H_

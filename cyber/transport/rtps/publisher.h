@@ -16,6 +16,8 @@
 #ifndef CYBER_TRANSPORT_RTPS_PUBLISHER_H
 #define CYBER_TRANSPORT_RTPS_PUBLISHER_H
 
+#ifdef CYBER_ENABLE_DDS
+
 #include <memory>
 #include <string>
 
@@ -69,5 +71,27 @@ class Publisher {
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo
+
+
+#else  // !CYBER_ENABLE_DDS
+#include <memory>
+#include <string>
+#include "cyber/proto/qos_profile.pb.h"
+#include "cyber/transport/message/message_info.h"
+#include "cyber/transport/rtps/underlay_message.h"
+namespace apollo { namespace cyber { namespace transport {
+class Publisher;
+using PublisherPtr = std::shared_ptr<Publisher>;
+class Publisher {
+ public:
+  Publisher(const std::string&, const proto::QosProfile&, void* = nullptr) {}
+  virtual ~Publisher() = default;
+  bool Init() { return false; }
+  bool Write(const UnderlayMessage&, bool = false) { return false; }
+  bool Write(const UnderlayMessage&, const MessageInfo&, bool = false) { return false; }
+  void Shutdown() {}
+};
+} } }
+#endif  // CYBER_ENABLE_DDS
 
 #endif  // CYBER_TRANSPORT_RTPS_PUBLISHER_H

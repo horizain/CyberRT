@@ -17,6 +17,8 @@
 #ifndef CYBER_SERVICE_DISCOVERY_COMMUNICATION_PARTICIPANT_LISTENER_H_
 #define CYBER_SERVICE_DISCOVERY_COMMUNICATION_PARTICIPANT_LISTENER_H_
 
+#ifdef CYBER_ENABLE_DDS
+
 #include <functional>
 #include <mutex>
 
@@ -50,5 +52,16 @@ class ParticipantListener
 }  // namespace service_discovery
 }  // namespace cyber
 }  // namespace apollo
+
+
+#else  // !CYBER_ENABLE_DDS
+namespace apollo { namespace cyber { namespace service_discovery {
+class ParticipantListener {
+ public:
+  ParticipantListener() = default;
+  virtual ~ParticipantListener() = default;
+};
+} } }
+#endif  // CYBER_ENABLE_DDS
 
 #endif  // CYBER_SERVICE_DISCOVERY_COMMUNICATION_PARTICIPANT_LISTENER_H_

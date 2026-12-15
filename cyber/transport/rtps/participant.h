@@ -17,6 +17,8 @@
 #ifndef CYBER_TRANSPORT_RTPS_PARTICIPANT_H_
 #define CYBER_TRANSPORT_RTPS_PARTICIPANT_H_
 
+#ifdef CYBER_ENABLE_DDS
+
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 
@@ -98,5 +100,34 @@ class Participant {
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo
+
+
+#else  // !CYBER_ENABLE_DDS
+#include <atomic>
+#include <memory>
+#include <string>
+#include "cyber/proto/qos_profile.pb.h"
+#include "cyber/transport/rtps/publisher.h"
+#include "cyber/transport/rtps/subscriber.h"
+namespace apollo { namespace cyber { namespace transport {
+class Participant {
+ public:
+  Participant(const std::string&, int, void* = nullptr) : shutdown_(false) {}
+  virtual ~Participant() = default;
+  void Shutdown() { shutdown_.store(true); }
+  bool Init() { return true; }
+  std::shared_ptr<Publisher> CreatePublisher(const std::string&, const proto::QosProfile&) {
+    return nullptr;
+  }
+  std::shared_ptr<Subscriber> CreateSubscriber(const std::string&, const proto::QosProfile&,
+                                               const rtps::subsciber_callback& = nullptr) {
+    return nullptr;
+  }
+  bool is_shutdown() const { return shutdown_.load(); }
+ private:
+  std::atomic<bool> shutdown_;
+};
+} } }
+#endif  // CYBER_ENABLE_DDS
 
 #endif  // CYBER_TRANSPORT_RTPS_PARTICIPANT_H_

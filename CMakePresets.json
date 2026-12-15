@@ -51,6 +51,14 @@
       }
     },
     {
+      "name": "edge-no-dds",
+      "displayName": "Edge Zero-DDS (SHM/Intra Only, Minimal RSS)",
+      "inherits": "edge-minimal",
+      "cacheVariables": {
+        "CYBER_ENABLE_DDS": "OFF"
+      }
+    },
+    {
       "name": "arm64-cross",
       "displayName": "ARM64 Cross-Compile (RK3588 / Jetson / RPi4)",
       "inherits": "edge-minimal",
