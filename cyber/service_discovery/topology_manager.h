@@ -124,8 +124,10 @@ class TopologyManager {
   bool Convert(const eprosima::fastrtps::rtps::ParticipantDiscoveryInfo& info,
                ChangeMsg* change_msg);
 #endif
+#ifdef CYBER_ENABLE_DDS
   bool ParseParticipantName(const std::string& participant_name,
                             std::string* host_name, int* process_id);
+#endif
 
   std::atomic<bool> init_;             /// Is TopologyManager inited
   NodeManagerPtr node_manager_;        /// shared ptr of NodeManager

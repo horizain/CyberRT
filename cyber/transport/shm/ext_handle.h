@@ -17,6 +17,7 @@
 #ifndef CYBER_TRANSPORT_SHM_EXT_HANDLE_H_
 #define CYBER_TRANSPORT_SHM_EXT_HANDLE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -27,7 +28,8 @@ namespace transport {
 
 /**
  * @brief Opaque, trivially-copyable external memory handle for zero-copy
- *        cross-process hardware buffer handoff (DMA-BUF, CUDA IPC, Vulkan).
+ *        same-host cross-process hardware buffer handoff (DMA-BUF, CUDA IPC,
+ *        Vulkan). Native host byte order (same-architecture IPC contract).
  *
  * Fixed 40-byte wire layout compatible with SHM block headers and SCM_RIGHTS
  * out-of-band file descriptor passing.
@@ -58,10 +60,36 @@ struct ExtHandle {
     return h;
   }
 
-  bool Valid() const { return kind != Kind::kNone && size > 0; }
+  uint64_t DmaBufOffset() const {
+    uint64_t v = 0;
+    std::memcpy(&v, meta, sizeof(v));
+    return v;
+  }
+
+  uint32_t DmaBufStride() const {
+    uint32_t v = 0;
+    std::memcpy(&v, meta + 8, sizeof(v));
+    return v;
+  }
+
+  uint32_t DmaBufFormat() const {
+    uint32_t v = 0;
+    std::memcpy(&v, meta + 12, sizeof(v));
+    return v;
+  }
+
+  bool Valid() const {
+    const bool known_kind =
+        (kind == Kind::kDmaBufFd || kind == Kind::kCudaIpc ||
+         kind == Kind::kVulkanMem);
+    return known_kind && size > 0;
+  }
 };
 
 static_assert(sizeof(ExtHandle) == 40, "ExtHandle wire size must be 40 bytes");
+static_assert(alignof(ExtHandle) == 8, "ExtHandle alignment must be 8 bytes");
+static_assert(offsetof(ExtHandle, meta) == 16,
+              "ExtHandle::meta offset must be 16 bytes");
 static_assert(std::is_trivially_copyable_v<ExtHandle>,
               "ExtHandle must be trivially copyable");
 static_assert(std::is_standard_layout_v<ExtHandle>,

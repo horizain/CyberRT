@@ -72,11 +72,13 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
 
   bool Subscribe(const std::string& channel,
                  RawMessageCallback callback) override {
-    if (!initialized_.load(std::memory_order_acquire) || channel.empty() ||
-        !callback) {
+    if (channel.empty() || !callback) {
       return false;
     }
     std::lock_guard<std::mutex> lk(mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
     subscribers_[channel].push_back(std::move(callback));
     return true;
   }

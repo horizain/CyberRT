@@ -27,15 +27,15 @@ namespace cyber {
 namespace transport {
 
 bool LocalTransportBackend::Init(const std::string& /*config*/) {
-  std::lock_guard<std::mutex> lg(mtx_);
+  std::lock_guard<std::mutex> lk(mtx_);
   initialized_ = true;
   return true;
 }
 
 void LocalTransportBackend::Shutdown() {
-  std::lock_guard<std::mutex> lg(mtx_);
-  subscribers_.clear();
+  std::lock_guard<std::mutex> lk(mtx_);
   initialized_ = false;
+  subscribers_.clear();
 }
 
 bool LocalTransportBackend::Publish(const std::string& channel,
@@ -43,7 +43,7 @@ bool LocalTransportBackend::Publish(const std::string& channel,
                                     const MessageInfo& info) {
   std::vector<RawMessageCallback> callbacks;
   {
-    std::lock_guard<std::mutex> lg(mtx_);
+    std::lock_guard<std::mutex> lk(mtx_);
     if (!initialized_) {
       return false;
     }
@@ -63,19 +63,19 @@ bool LocalTransportBackend::Publish(const std::string& channel,
 
 bool LocalTransportBackend::Subscribe(const std::string& channel,
                                       RawMessageCallback callback) {
-  if (!callback) {
+  if (channel.empty() || !callback) {
     return false;
   }
-  std::lock_guard<std::mutex> lg(mtx_);
+  std::lock_guard<std::mutex> lk(mtx_);
   if (!initialized_) {
-    initialized_ = true;
+    return false;
   }
   subscribers_[channel].push_back(std::move(callback));
   return true;
 }
 
 void LocalTransportBackend::Unsubscribe(const std::string& channel) {
-  std::lock_guard<std::mutex> lg(mtx_);
+  std::lock_guard<std::mutex> lk(mtx_);
   subscribers_.erase(channel);
 }
 
@@ -87,42 +87,57 @@ TransportRegistry* TransportRegistry::Instance() {
 TransportRegistry::TransportRegistry() {
   auto local = std::make_shared<LocalTransportBackend>();
   local->Init();
-  backends_[local->Name()] = std::move(local);
+  const std::string local_name = local->Name();
+  backends_[local_name] = Entry{std::move(local), false};
 }
 
 TransportRegistry::~TransportRegistry() { UnloadAllPlugins(); }
 
 bool TransportRegistry::RegisterBackend(TransportBackendPtr backend) {
-  if (!backend || backend->Name().empty()) {
+  if (!backend) {
     return false;
   }
-  std::lock_guard<std::mutex> lg(mtx_);
-  backends_[backend->Name()] = std::move(backend);
+  const std::string name = backend->Name();
+  if (name.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (backends_.count(name) > 0) {
+    return false;
+  }
+  backends_[name] = Entry{std::move(backend), false};
   return true;
 }
 
 bool TransportRegistry::UnregisterBackend(const std::string& name) {
-  std::lock_guard<std::mutex> lg(mtx_);
-  auto it = backends_.find(name);
-  if (it == backends_.end()) {
-    return false;
+  TransportBackendPtr removed;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = backends_.find(name);
+    if (it == backends_.end()) {
+      return false;
+    }
+    removed = std::move(it->second.backend);
+    backends_.erase(it);
   }
-  if (it->second) {
-    it->second->Shutdown();
+  if (removed) {
+    removed->Shutdown();
   }
-  backends_.erase(it);
   return true;
 }
 
 TransportBackendPtr TransportRegistry::GetBackend(
     const std::string& name) const {
-  std::lock_guard<std::mutex> lg(mtx_);
+  std::lock_guard<std::mutex> lk(mtx_);
   auto it = backends_.find(name);
-  return it == backends_.end() ? nullptr : it->second;
+  if (it == backends_.end()) {
+    return nullptr;
+  }
+  return it->second.backend;
 }
 
 std::vector<std::string> TransportRegistry::ListBackends() const {
-  std::lock_guard<std::mutex> lg(mtx_);
+  std::lock_guard<std::mutex> lk(mtx_);
   std::vector<std::string> names;
   names.reserve(backends_.size());
   for (const auto& kv : backends_) {
@@ -136,56 +151,82 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
   if (so_path.empty()) {
     return false;
   }
-  void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (handle == nullptr) {
-    AERROR << "TransportRegistry dlopen(" << so_path << ") failed: " << dlerror();
+  void* raw_handle = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!raw_handle) {
+    AERROR << "Failed to dlopen transport plugin " << so_path << ": "
+           << ::dlerror();
+    return false;
+  }
+
+  // Tie dlclose() lifetime to shared_ptr so the .so is never unmapped while
+  // any external caller still holds a TransportBackendPtr from this plugin.
+  std::shared_ptr<void> lib_handle(raw_handle, [](void* h) {
+    if (h != nullptr) {
+      ::dlclose(h);
+    }
+  });
+
+  auto abi_fn = reinterpret_cast<PluginAbiVersionFn>(
+      ::dlsym(raw_handle, "cyber_transport_plugin_abi_version"));
+  if (!abi_fn) {
+    AERROR << "Transport plugin " << so_path
+           << " missing required symbol cyber_transport_plugin_abi_version";
+    return false;
+  }
+  const uint32_t plugin_abi = abi_fn();
+  if (plugin_abi != kTransportPluginAbiVersion) {
+    AERROR << "Transport plugin " << so_path << " ABI version mismatch: got "
+           << plugin_abi << ", expected " << kTransportPluginAbiVersion;
     return false;
   }
 
   auto create_fn = reinterpret_cast<CreateBackendFn>(
-      dlsym(handle, "cyber_create_transport_backend"));
-  if (create_fn == nullptr) {
-    AERROR << "TransportRegistry missing cyber_create_transport_backend in "
-           << so_path << ": " << dlerror();
-    dlclose(handle);
+      ::dlsym(raw_handle, "cyber_create_transport_backend"));
+  if (!create_fn) {
+    AERROR << "Transport plugin " << so_path
+           << " missing symbol cyber_create_transport_backend";
     return false;
   }
-
   auto destroy_fn = reinterpret_cast<DestroyBackendFn>(
-      dlsym(handle, "cyber_destroy_transport_backend"));
+      ::dlsym(raw_handle, "cyber_destroy_transport_backend"));
 
   ITransportBackend* raw = create_fn();
-  if (raw == nullptr || raw->Name().empty()) {
-    AERROR << "TransportRegistry plugin returned null or unnamed backend: "
-           << so_path;
-    if (raw != nullptr) {
-      if (destroy_fn != nullptr) {
-        destroy_fn(raw);
-      } else {
-        delete raw;
-      }
-    }
-    dlclose(handle);
+  if (!raw) {
+    AERROR << "Transport plugin " << so_path << " factory returned nullptr";
     return false;
   }
 
-  TransportBackendPtr backend(raw, [destroy_fn](ITransportBackend* ptr) {
-    if (ptr == nullptr) {
-      return;
-    }
-    if (destroy_fn != nullptr) {
-      destroy_fn(ptr);
-    } else {
-      delete ptr;
-    }
-  });
+  // Deleter destroys the backend instance FIRST, then lib_handle goes out of
+  // scope and invokes dlclose() only after the last shared_ptr is gone.
+  TransportBackendPtr backend(
+      raw, [destroy_fn, lib_handle = std::move(lib_handle)](
+               ITransportBackend* p) mutable {
+        if (p != nullptr) {
+          if (destroy_fn) {
+            destroy_fn(p);
+          } else {
+            delete p;
+          }
+        }
+        lib_handle.reset();
+      });
 
   const std::string name = backend->Name();
-  {
-    std::lock_guard<std::mutex> lg(mtx_);
-    backends_[name] = std::move(backend);
-    plugin_handles_.push_back(handle);
+  if (name.empty()) {
+    AERROR << "Transport plugin " << so_path << " returned empty backend name";
+    return false;
   }
+
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (backends_.count(name) > 0) {
+      AERROR << "Transport backend '" << name
+             << "' already registered; refusing duplicate plugin " << so_path;
+      return false;
+    }
+    backends_[name] = Entry{backend, true};
+  }
+
   if (loaded_name != nullptr) {
     *loaded_name = name;
   }
@@ -194,19 +235,26 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
 }
 
 void TransportRegistry::UnloadAllPlugins() {
-  std::lock_guard<std::mutex> lg(mtx_);
-  for (auto& kv : backends_) {
-    if (kv.second) {
-      kv.second->Shutdown();
+  std::vector<TransportBackendPtr> to_shutdown;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto it = backends_.begin(); it != backends_.end();) {
+      if (it->second.is_plugin) {
+        to_shutdown.push_back(std::move(it->second.backend));
+        it = backends_.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
-  backends_.clear();
-  for (void* h : plugin_handles_) {
-    if (h != nullptr) {
-      dlclose(h);
+  // Shutdown and drop references outside mtx_ to avoid deadlock and ensure
+  // dlclose() happens safely when the last shared_ptr reference dies.
+  for (auto& backend : to_shutdown) {
+    if (backend) {
+      backend->Shutdown();
     }
   }
-  plugin_handles_.clear();
+  to_shutdown.clear();
 }
 
 }  // namespace transport

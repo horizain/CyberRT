@@ -85,6 +85,29 @@ TEST(TransportPluginDlopenTest, LoadAndRouteIceoryx2Plugin) {
 }
 #endif
 
+
+#ifdef CYBER_ZENOH_PLUGIN_PATH
+TEST(TransportPluginDlopenTest, UnloadKeepsLocalAndDefersDlclose) {
+  auto* reg = TransportRegistry::Instance();
+  std::string name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &name));
+  // Duplicate load must fail cleanly.
+  EXPECT_FALSE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &name));
+
+  // Keep an external shared_ptr alive across UnloadAllPlugins()!
+  auto held = reg->GetBackend("zenoh");
+  ASSERT_NE(held, nullptr);
+  ASSERT_TRUE(held->Init());
+
+  reg->UnloadAllPlugins();
+  // Built-in "local" backend must still be intact.
+  EXPECT_NE(reg->GetBackend("local"), nullptr);
+  // External shared_ptr must still be safe to destroy (dlclose deferred).
+  EXPECT_EQ(held->Name(), "zenoh");
+  held.reset();
+}
+#endif
+
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo

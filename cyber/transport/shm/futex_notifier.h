@@ -65,6 +65,10 @@ class FutexNotifier : public NotifierBase {
   bool Listen(int timeout_ms, ReadableInfo* info) override;
 
   static const char* Type() { return "futex"; }
+  bool ok() const {
+    return !is_shutdown_.load(std::memory_order_acquire) &&
+           indicator_.load(std::memory_order_acquire) != nullptr;
+  }
 
  private:
   bool Init();
