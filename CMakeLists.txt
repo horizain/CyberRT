@@ -22,6 +22,8 @@ option(CYBER_BUILD_ROS_BRIDGE "Build CyberRT ROS bridge" OFF)
 option(CYBER_USE_BVAR "Link legacy external bvar library instead of built-in metrics" OFF)
 option(CYBER_ENABLE_GPERFTOOLS "Enable gperftools CPU/Heap profiler support" OFF)
 option(CYBER_ENABLE_DDS "Enable Fast-DDS/RTPS network transport and discovery" ON)
+option(CYBER_ENABLE_ZENOH "Build optional Zenoh transport backend plugin (.so)" OFF)
+option(CYBER_ENABLE_ICEORYX2 "Build optional iceoryx2 transport backend plugin (.so)" OFF)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -270,6 +272,13 @@ if(CYBER_BUILD_BENCHMARK)
   add_subdirectory(cyber/benchmark)
 endif()
 
+if(CYBER_ENABLE_ZENOH OR CYBER_BUILD_TESTS)
+  add_subdirectory(plugins/transport_zenoh)
+endif()
+if(CYBER_ENABLE_ICEORYX2 OR CYBER_BUILD_TESTS)
+  add_subdirectory(plugins/transport_iceoryx2)
+endif()
+
 # -----------------------------------------------------------------------------
 # Unit Tests (CTest)
 # -----------------------------------------------------------------------------
@@ -307,6 +316,12 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_timer_rt_test cyber/timer/rt_timer_test.cc)
   cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
   cyber_add_gtest(cyber_transport_loaned_message_test cyber/transport/shm/loaned_message_test.cc)
+  cyber_add_gtest(cyber_transport_plugin_dlopen_test plugins/plugin_dlopen_test.cc)
+  add_dependencies(cyber_transport_plugin_dlopen_test cyber_transport_zenoh cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_transport_plugin_dlopen_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
 endif()
 
 # -----------------------------------------------------------------------------

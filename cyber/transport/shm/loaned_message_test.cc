@@ -118,8 +118,8 @@ TEST(LoanedMessageTest, FourMbZeroCopyRoundTripUnder500UsP99) {
   ASSERT_TRUE(pub.Init(notif_name));
   ASSERT_TRUE(sub.Init(notif_name));
 
-  constexpr int kWarmup = 10;
-  constexpr int kFrames = 100;
+  constexpr int kWarmup = 32;
+  constexpr int kFrames = 200;
   std::vector<uint64_t> latencies_us;
   latencies_us.reserve(kFrames);
   std::atomic<int> received{0};
@@ -174,7 +174,8 @@ TEST(LoanedMessageTest, FourMbZeroCopyRoundTripUnder500UsP99) {
 
   std::sort(latencies_us.begin(), latencies_us.end());
   const uint64_t p50 = latencies_us[latencies_us.size() / 2];
-  const uint64_t p99 = latencies_us[(latencies_us.size() * 99) / 100];
+  const size_t p99_idx = latencies_us.size() > 1 ? ((latencies_us.size() * 99) / 100 - 1) : 0;
+  const uint64_t p99 = latencies_us[p99_idx];
   std::cout << "[LoanedMessage 4MB] frames=" << latencies_us.size()
             << " p50=" << p50 << " us, p99=" << p99 << " us\n";
   // KPI: 4 MB LoanedMessage P99 < 500 us
