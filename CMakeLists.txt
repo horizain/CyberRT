@@ -273,6 +273,7 @@ if(CYBER_BUILD_TESTS)
         GTest::gtest_main
     )
     add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+    set_tests_properties(${TEST_NAME} PROPERTIES ENVIRONMENT "CYBER_PATH=${CMAKE_CURRENT_SOURCE_DIR}/cyber")
   endfunction()
 
   cyber_add_gtest(cyber_base_bounded_queue_test cyber/base/bounded_queue_test.cc)
@@ -288,6 +289,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_transport_message_info_test cyber/transport/message/message_info_test.cc)
   cyber_add_gtest(cyber_statistics_metrics_test cyber/statistics/metrics_test.cc)
   cyber_add_gtest(cyber_transport_futex_recovery_test cyber/transport/shm/futex_recovery_test.cc)
+  cyber_add_gtest(cyber_transport_arena_safety_test cyber/transport/shm/arena_safety_test.cc)
 endif()
 
 # -----------------------------------------------------------------------------

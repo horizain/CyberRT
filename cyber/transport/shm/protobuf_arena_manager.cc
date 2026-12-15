@@ -35,25 +35,26 @@ const int32_t ArenaSegmentBlock::kWriteExclusive = -1;
 const int32_t ArenaSegmentBlock::kMaxTryLockTimes = 5;
 
 ArenaSegment::ArenaSegment()
-    : channel_id_(0), key_id_(0), base_address_(nullptr) {}
+    : state_(nullptr), blocks_(nullptr), channel_id_(0), key_id_(0), base_address_(nullptr), shm_address_(nullptr), message_capacity_(0) {}
 
 ArenaSegment::ArenaSegment(uint64_t channel_id)
-    : channel_id_(channel_id),
-      key_id_(std::hash<std::string>{}("/apollo/__arena__/" +
-                                       std::to_string(channel_id))) {}
-
-ArenaSegment::ArenaSegment(uint64_t channel_id, void* base_address)
-    : channel_id_(channel_id),
+    : state_(nullptr), blocks_(nullptr), channel_id_(channel_id),
       key_id_(std::hash<std::string>{}("/apollo/__arena__/" +
                                        std::to_string(channel_id))),
-      base_address_(base_address) {}
+      base_address_(nullptr), shm_address_(nullptr), message_capacity_(0) {}
+
+ArenaSegment::ArenaSegment(uint64_t channel_id, void* base_address)
+    : state_(nullptr), blocks_(nullptr), channel_id_(channel_id),
+      key_id_(std::hash<std::string>{}("/apollo/__arena__/" +
+                                       std::to_string(channel_id))),
+      base_address_(base_address), shm_address_(nullptr), message_capacity_(0) {}
 
 ArenaSegment::ArenaSegment(uint64_t channel_id, uint64_t message_size,
                            uint64_t block_num, void* base_address)
-    : channel_id_(channel_id),
+    : state_(nullptr), blocks_(nullptr), channel_id_(channel_id),
       key_id_(std::hash<std::string>{}("/apollo/__arena__/" +
                                        std::to_string(channel_id))),
-      base_address_(base_address) {
+      base_address_(base_address), shm_address_(nullptr), message_capacity_(0) {
   Init(message_size, block_num);
 }
 
@@ -64,11 +65,13 @@ bool ArenaSegment::Init(uint64_t message_size, uint64_t block_num) {
                                              std::to_string(channel_id_));
   // fprintf(stderr, "channel_id: %lx, key_id: %lx\n", channel_id_, key_id);
 
-  for (uint32_t retry = 0; retry < 2 && !OpenOrCreate(message_size, block_num);
-       ++retry) {
+  for (uint32_t retry = 0; retry < 2; ++retry) {
+    if (OpenOrCreate(message_size, block_num)) {
+      return true;
+    }
   }
-
-  return true;
+  AERROR << "ArenaSegment::Init failed for channel_id=" << channel_id_;
+  return false;
 }
 
 bool ArenaSegment::OpenOrCreate(uint64_t message_size, uint64_t block_num) {
@@ -76,25 +79,23 @@ bool ArenaSegment::OpenOrCreate(uint64_t message_size, uint64_t block_num) {
       cyber::common::GlobalData::Instance()->GetChannelArenaConf(channel_id_);
   auto shared_buffer_size = arena_conf.shared_buffer_size();
   auto size = sizeof(ArenaSegmentState) +
-              sizeof(ArenaSegmentBlockDescriptor) * block_num +
+              sizeof(ArenaSegmentBlock) * block_num +
               message_size * block_num + shared_buffer_size;
   auto shmid =
       shmget(static_cast<key_t>(key_id_), size, 0644 | IPC_CREAT | IPC_EXCL);
   if (shmid == -1) {
-    if (errno == EINVAL) {
-      // TODO(all): need larger space, recreate
-    } else if (errno == EEXIST) {
-      // TODO(all): shm already exist, open only
+    if (errno == EEXIST) {
       return Open(message_size, block_num);
-    } else {
-      //  create or open shm failed
-      return false;
     }
+    AERROR << "ArenaSegment shmget failed: " << strerror(errno);
+    return false;
   }
   message_capacity_ = message_size;
   shm_address_ = shmat(shmid, base_address_, 0);
   if (shm_address_ == reinterpret_cast<void*>(-1)) {
-    // shmat failed
+    AERROR << "ArenaSegment shmat failed: " << strerror(errno);
+    shm_address_ = nullptr;
+    shmctl(shmid, IPC_RMID, nullptr);
     return false;
   }
 
@@ -145,7 +146,7 @@ bool ArenaSegment::Open(uint64_t message_size, uint64_t block_num) {
   }
   shm_address_ = shmat(shmid, base_address_, 0);
   if (shm_address_ == reinterpret_cast<void*>(-1)) {
-    // shmat failed
+    shm_address_ = nullptr;
     return false;
   }
   message_capacity_ = message_size;
@@ -397,7 +398,7 @@ void* ProtobufArenaManager::SetMessage(message::ArenaMessageWrapper* wrapper,
   } else {
     ArenaSegmentBlockInfo wb;
     int block_index = -1;
-    for (size_t i = 0; i < segment->message_capacity_; i++) {
+    for (size_t i = 0; i < segment->arenas_.size(); ++i) {
       if (segment->arenas_[i].get() == arena_ptr) {
         block_index = i;
         break;
@@ -469,6 +470,9 @@ bool ProtobufArenaManager::EnableSegment(uint64_t channel_id) {
           channel_id)) {
     return false;
   }
+  AWARN << "Legacy fixed-address ProtobufArenaManager is deprecated in "
+           "CyberRT V11 (channel_id=" << channel_id
+        << "); prefer LoanedMessage<T> for zero-copy IPC.";
   auto arena_conf =
       cyber::common::GlobalData::Instance()->GetChannelArenaConf(channel_id);
   auto segment_shm_address = address_allocator_->Allocate(channel_id);
@@ -491,9 +495,14 @@ bool ProtobufArenaManager::Destroy() {
   for (auto& segment : segments_) {
     address_allocator_->Deallocate(segment.first);
   }
-  for (auto& buffer : non_arena_buffers_) {
-    delete buffer.second;
+  for (auto& deleter : non_arena_buffer_deleters_) {
+    if (deleter.second) {
+      deleter.second();
+    }
   }
+  non_arena_buffer_deleters_.clear();
+  non_arena_buffers_.clear();
+  arena_buffer_callbacks_.clear();
   segments_.clear();
 
   init_ = false;
