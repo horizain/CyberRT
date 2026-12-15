@@ -120,6 +120,7 @@ class ArenaSegment {
   void* arena_buffer_address_ = nullptr;
 
   uint64_t message_capacity_;
+  int shmid_ = -1;
 };
 
 union ExtendedStruct {
@@ -182,16 +183,12 @@ class ProtobufArenaManager : public message::ArenaManagerBase {
 
   void* GetAvailableBuffer(uint64_t channel_id) {
     auto segment = this->GetSegment(channel_id);
-    if (!segment) {
-      if (non_arena_buffers_.find(channel_id) == non_arena_buffers_.end()) {
-        return nullptr;
-      }
-      return non_arena_buffers_[channel_id];
-    }
-    if (segment->arena_buffer_address_ != nullptr) {
+    if (segment && segment->arena_buffer_address_ != nullptr) {
       return segment->arena_buffer_address_;
     }
-    return non_arena_buffers_[channel_id];
+    std::lock_guard<std::mutex> lg(segments_mutex_);
+    auto it = non_arena_buffers_.find(channel_id);
+    return it == non_arena_buffers_.end() ? nullptr : it->second;
   }
 
   template <typename T>
@@ -290,7 +287,7 @@ class ProtobufArenaManager : public message::ArenaManagerBase {
   }
 
  private:
-  bool init_;
+  bool init_ = false;
   std::unordered_map<uint64_t, std::shared_ptr<ArenaSegment>> segments_;
   std::unordered_map<uint64_t, void*> non_arena_buffers_;
   std::unordered_map<uint64_t, std::function<void()>>

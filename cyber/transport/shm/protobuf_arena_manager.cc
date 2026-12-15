@@ -58,7 +58,27 @@ ArenaSegment::ArenaSegment(uint64_t channel_id, uint64_t message_size,
   Init(message_size, block_num);
 }
 
-ArenaSegment::~ArenaSegment() {}
+ArenaSegment::~ArenaSegment() {
+  arenas_.clear();
+  shared_buffer_arena_.reset();
+  if (shm_address_ != nullptr && shm_address_ != reinterpret_cast<void*>(-1)) {
+    bool remove_shm = false;
+    if (state_ != nullptr) {
+      if (state_->struct_.ref_count_.fetch_sub(1, std::memory_order_acq_rel) ==
+          1) {
+        remove_shm = true;
+      }
+    }
+    shmdt(shm_address_);
+    if (remove_shm && shmid_ != -1) {
+      shmctl(shmid_, IPC_RMID, nullptr);
+    }
+    shm_address_ = nullptr;
+    state_ = nullptr;
+    blocks_ = nullptr;
+    shmid_ = -1;
+  }
+}
 
 bool ArenaSegment::Init(uint64_t message_size, uint64_t block_num) {
   uint64_t key_id = std::hash<std::string>{}("/apollo/__arena__/" +
@@ -90,6 +110,7 @@ bool ArenaSegment::OpenOrCreate(uint64_t message_size, uint64_t block_num) {
     AERROR << "ArenaSegment shmget failed: " << strerror(errno);
     return false;
   }
+  shmid_ = shmid;
   message_capacity_ = message_size;
   shm_address_ = shmat(shmid, base_address_, 0);
   if (shm_address_ == reinterpret_cast<void*>(-1)) {
@@ -112,6 +133,7 @@ bool ArenaSegment::OpenOrCreate(uint64_t message_size, uint64_t block_num) {
     options.initial_block_size = shared_buffer_size;
     shared_buffer_arena_ = std::make_shared<google::protobuf::Arena>(options);
   }
+  arena_block_address_.clear();
   for (size_t i = 0; i < block_num; i++) {
     arena_block_address_.push_back(
         reinterpret_cast<uint64_t>(shm_address_) + sizeof(ArenaSegmentState) +
@@ -144,6 +166,7 @@ bool ArenaSegment::Open(uint64_t message_size, uint64_t block_num) {
     // shm not exist
     return false;
   }
+  shmid_ = shmid;
   shm_address_ = shmat(shmid, base_address_, 0);
   if (shm_address_ == reinterpret_cast<void*>(-1)) {
     shm_address_ = nullptr;
@@ -168,6 +191,7 @@ bool ArenaSegment::Open(uint64_t message_size, uint64_t block_num) {
     options.initial_block_size = shared_buffer_size;
     shared_buffer_arena_ = std::make_shared<google::protobuf::Arena>(options);
   }
+  arena_block_address_.clear();
   for (size_t i = 0; i < block_num; i++) {
     arena_block_address_.push_back(
         reinterpret_cast<uint64_t>(shm_address_) + sizeof(ArenaSegmentState) +
@@ -479,7 +503,14 @@ bool ProtobufArenaManager::EnableSegment(uint64_t channel_id) {
   auto segment = std::make_shared<ArenaSegment>(
       channel_id, arena_conf.max_msg_size(), arena_conf.max_pool_size(),
       reinterpret_cast<void*>(segment_shm_address));
-  segments_[channel_id] = segment;
+  if (segment->GetShmAddress() == nullptr) {
+    address_allocator_->Deallocate(channel_id);
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lg(segments_mutex_);
+    segments_[channel_id] = segment;
+  }
   if (arena_buffer_callbacks_.find(channel_id) !=
       arena_buffer_callbacks_.end()) {
     arena_buffer_callbacks_[channel_id]();
@@ -488,10 +519,7 @@ bool ProtobufArenaManager::EnableSegment(uint64_t channel_id) {
 }
 
 bool ProtobufArenaManager::Destroy() {
-  if (!init_) {
-    return true;
-  }
-
+  std::lock_guard<std::mutex> lg(segments_mutex_);
   for (auto& segment : segments_) {
     address_allocator_->Deallocate(segment.first);
   }

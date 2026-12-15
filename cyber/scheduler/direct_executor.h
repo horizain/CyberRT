@@ -52,7 +52,7 @@ class DirectExecutor {
   bool Enqueue(std::function<void()> task);
   void Shutdown();
 
-  size_t num_threads() const { return workers_.size(); }
+  size_t num_threads() const { return configured_threads_; }
   uint64_t executed_tasks() const {
     return executed_tasks_.load(std::memory_order_acquire);
   }
@@ -64,9 +64,11 @@ class DirectExecutor {
   void WorkerLoop();
 
   DirectExecutorConfig cfg_;
+  size_t configured_threads_ = 0;
   std::vector<std::thread> workers_;
   std::deque<std::function<void()>> queue_;
   std::mutex mtx_;
+  std::mutex shutdown_mtx_;
   std::condition_variable cv_;
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> executed_tasks_{0};

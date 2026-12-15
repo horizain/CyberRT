@@ -82,7 +82,7 @@ bool Time::IsZero() const { return nanoseconds_ == 0; }
 uint64_t Time::ToNanosecond() const { return nanoseconds_; }
 
 uint64_t Time::ToMicrosecond() const {
-  return static_cast<uint64_t>(nanoseconds_ / 1000.0);
+  return nanoseconds_ / 1000ULL;
 }
 
 std::string Time::ToString() const {
@@ -110,6 +110,9 @@ std::string Time::ToString() const {
 
 void Time::SleepUntil(const Time& time) {
   const uint64_t ns = time.ToNanosecond();
+  if (ns > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return;
+  }
   struct timespec ts {};
   ts.tv_sec = static_cast<time_t>(ns / 1000000000ULL);
   ts.tv_nsec = static_cast<long>(ns % 1000000000ULL);
@@ -120,6 +123,9 @@ void Time::SleepUntil(const Time& time) {
 
 void Time::SleepUntilMono(const Time& mono_time) {
   const uint64_t ns = mono_time.ToNanosecond();
+  if (ns > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return;
+  }
   struct timespec ts {};
   ts.tv_sec = static_cast<time_t>(ns / 1000000000ULL);
   ts.tv_nsec = static_cast<long>(ns % 1000000000ULL);

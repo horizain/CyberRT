@@ -64,7 +64,16 @@ double Clock::NowInSeconds() { return Now().ToSecond(); }
 
 void Clock::SetMode(ClockMode mode) {
   auto* clock = Instance();
-  if (mode == ClockMode::MODE_MOCK || mode == ClockMode::MODE_CYBER) {
+  const auto cur =
+      static_cast<ClockMode>(clock->mode_.load(std::memory_order_acquire));
+  if (mode == cur) {
+    return;
+  }
+  if (mode == ClockMode::MODE_CYBER) {
+    // Switch mode FIRST so concurrent readers never observe MODE_MOCK with 0ns.
+    clock->mode_.store(static_cast<int32_t>(mode), std::memory_order_release);
+    clock->mock_now_ns_.store(0, std::memory_order_release);
+  } else if (mode == ClockMode::MODE_MOCK) {
     clock->mock_now_ns_.store(0, std::memory_order_release);
     clock->mode_.store(static_cast<int32_t>(mode), std::memory_order_release);
   } else {

@@ -31,9 +31,6 @@ namespace apollo {
 namespace cyber {
 namespace croutine {
 
-// CyberRT V11: default coroutine stack reduced from 2 MB to 256 KB with
-// mmap + mprotect(PROT_NONE) guard page; configurable via
-// CYBER_CROUTINE_STACK_SIZE_KB (64..8192).
 constexpr size_t STACK_SIZE = 256 * 1024;
 #if defined __aarch64__
 constexpr size_t REGISTERS_SIZE = 160;
@@ -53,6 +50,9 @@ struct RoutineContext {
   RoutineContext(const RoutineContext&) = delete;
   RoutineContext& operator=(const RoutineContext&) = delete;
 
+  // Ensures mmap stack + guard page is allocated (handles CCObjectPool calloc).
+  bool EnsureAllocated(size_t requested_stack_size = 0);
+
   char* stack = nullptr;
   char* sp = nullptr;
   size_t stack_size = 0;
@@ -65,7 +65,7 @@ struct RoutineContext {
 };
 #endif
 
-void MakeContext(const func& f1, const void* arg, RoutineContext* ctx);
+bool MakeContext(const func& f1, const void* arg, RoutineContext* ctx);
 
 inline void SwapContext(char** src_sp, char** dest_sp) {
   ctx_swap(reinterpret_cast<void**>(src_sp), reinterpret_cast<void**>(dest_sp));

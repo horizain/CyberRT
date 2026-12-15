@@ -33,15 +33,19 @@ class FutexNotifier : public NotifierBase {
  public:
   static constexpr uint32_t kBufLength = 4096;
   static constexpr uint32_t kMagic = 0x43594654U;  // "CYFT"
-  static constexpr uint32_t kVersion = 1;
+  static constexpr uint32_t kVersion = 2;
 
-  // POD slot layout: intentionally avoids virtual table pointers in shared memory.
+  static_assert(std::atomic<uint32_t>::is_always_lock_free &&
+                    sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+                "Futex word must be lock-free 32-bit atomic");
+
+  // Lock-free seqlock POD slot: seq odd = writing, seq even (2*(idx_seq+1)) = published.
   struct Slot {
     std::atomic<uint64_t> seq{0};
-    uint64_t host_id{0};
-    int32_t block_index{-1};
-    int32_t arena_block_index{-1};
-    uint64_t channel_id{0};
+    std::atomic<uint64_t> host_id{0};
+    std::atomic<int32_t> block_index{-1};
+    std::atomic<int32_t> arena_block_index{-1};
+    std::atomic<uint64_t> channel_id{0};
   };
 
   struct Indicator {
@@ -53,7 +57,6 @@ class FutexNotifier : public NotifierBase {
     Slot slots[kBufLength];
   };
 
-  // Explicit constructor for isolated unit testing with custom shm name.
   explicit FutexNotifier(const std::string& shm_name);
   ~FutexNotifier() override;
 
@@ -72,10 +75,10 @@ class FutexNotifier : public NotifierBase {
   std::string shm_name_;
   void* managed_shm_ = nullptr;
   size_t shm_size_ = 0;
-  Indicator* indicator_ = nullptr;
-  uint64_t next_seq_ = 0;
+  std::atomic<Indicator*> indicator_{nullptr};
+  std::atomic<uint64_t> next_seq_{0};
   std::atomic<bool> is_shutdown_{false};
-  std::atomic<uint32_t> active_listeners_{0};
+  std::atomic<uint32_t> active_ops_{0};
 
   DECLARE_SINGLETON(FutexNotifier)
 };

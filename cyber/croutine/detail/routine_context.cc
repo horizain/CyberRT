@@ -42,19 +42,23 @@ size_t AlignUp(size_t value, size_t alignment) {
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
-constexpr size_t kMinStackSize = 64 * 1024;
-constexpr size_t kMaxStackSize = 8 * 1024 * 1024;
+constexpr size_t kMinStackKB = 64;
+constexpr size_t kMaxStackKB = 8192;
+constexpr size_t kMinStackSize = kMinStackKB * 1024;
+constexpr size_t kMaxStackSize = kMaxStackKB * 1024;
 
 }  // namespace
 
 size_t ResolveDefaultStackSize() {
   const char* env_kb = std::getenv("CYBER_CROUTINE_STACK_SIZE_KB");
-  if (env_kb != nullptr && env_kb[0] != '\0') {
+  if (env_kb != nullptr && env_kb[0] != '\0' && env_kb[0] != '-') {
     char* end = nullptr;
+    errno = 0;
     unsigned long kb = std::strtoul(env_kb, &end, 10);
-    if (end != env_kb && kb > 0) {
-      size_t bytes = static_cast<size_t>(kb) * 1024U;
-      return std::clamp(bytes, kMinStackSize, kMaxStackSize);
+    if (errno == 0 && end != env_kb && *end == '\0' && kb > 0) {
+      size_t clamped_kb =
+          std::clamp<size_t>(static_cast<size_t>(kb), kMinStackKB, kMaxStackKB);
+      return clamped_kb * 1024U;
     }
   }
   return STACK_SIZE;
@@ -63,10 +67,18 @@ size_t ResolveDefaultStackSize() {
 RoutineContext::RoutineContext() : RoutineContext(ResolveDefaultStackSize()) {}
 
 RoutineContext::RoutineContext(size_t requested_stack_size) {
+  EnsureAllocated(requested_stack_size);
+}
+
+bool RoutineContext::EnsureAllocated(size_t requested_stack_size) {
+  if (stack != nullptr && mmap_base != nullptr && stack_size > 0) {
+    return true;
+  }
+  const size_t target_size =
+      requested_stack_size > 0 ? requested_stack_size : ResolveDefaultStackSize();
   const size_t page_size = GetPageSize();
-  stack_size = AlignUp(
-      std::clamp(requested_stack_size, kMinStackSize, kMaxStackSize),
-      page_size);
+  stack_size =
+      AlignUp(std::clamp(target_size, kMinStackSize, kMaxStackSize), page_size);
   mmap_size = stack_size + page_size;
 
   void* mem = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE,
@@ -78,7 +90,7 @@ RoutineContext::RoutineContext(size_t requested_stack_size) {
     mmap_size = 0;
     stack = nullptr;
     stack_size = 0;
-    return;
+    return false;
   }
 
   mmap_base = mem;
@@ -89,6 +101,7 @@ RoutineContext::RoutineContext(size_t requested_stack_size) {
     has_guard_page = false;
   }
   stack = static_cast<char*>(mmap_base) + page_size;
+  return true;
 }
 
 RoutineContext::~RoutineContext() {
@@ -98,14 +111,18 @@ RoutineContext::~RoutineContext() {
     mmap_size = 0;
     stack = nullptr;
     sp = nullptr;
+    stack_size = 0;
   }
 }
 
-void MakeContext(const func& f1, const void* arg, RoutineContext* ctx) {
-  if (ctx == nullptr || ctx->stack == nullptr ||
-      ctx->stack_size < 2 * sizeof(void*) + REGISTERS_SIZE) {
+bool MakeContext(const func& f1, const void* arg, RoutineContext* ctx) {
+  if (ctx == nullptr || !ctx->EnsureAllocated()) {
     AERROR << "Invalid RoutineContext in MakeContext.";
-    return;
+    return false;
+  }
+  if (ctx->stack_size < 2 * sizeof(void*) + REGISTERS_SIZE) {
+    AERROR << "RoutineContext stack_size too small: " << ctx->stack_size;
+    return false;
   }
   ctx->sp = ctx->stack + ctx->stack_size - 2 * sizeof(void*) - REGISTERS_SIZE;
   std::memset(ctx->sp, 0, REGISTERS_SIZE);
@@ -117,6 +134,7 @@ void MakeContext(const func& f1, const void* arg, RoutineContext* ctx) {
   *reinterpret_cast<void**>(sp) = reinterpret_cast<void*>(f1);
   sp -= sizeof(void*);
   *reinterpret_cast<void**>(sp) = const_cast<void*>(arg);
+  return true;
 }
 
 }  // namespace croutine

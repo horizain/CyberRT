@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <cstring>
 #include <sstream>
+#include <unordered_set>
 
 namespace apollo {
 namespace cyber {
@@ -68,6 +69,13 @@ bool ParseCpuset(const std::string& str, std::vector<int>* cpuset) {
   }
 
   bool ok = true;
+  std::vector<int> parsed;
+  std::unordered_set<int> seen;
+  auto push_unique = [&](int c) {
+    if (seen.insert(c).second) {
+      parsed.push_back(c);
+    }
+  };
   std::stringstream ss(str);
   std::string token;
   while (std::getline(ss, token, ',')) {
@@ -79,7 +87,7 @@ bool ParseCpuset(const std::string& str, std::vector<int>* cpuset) {
     if (dash == std::string::npos) {
       int cpu = -1;
       if (ParseIntStrict(item, &cpu)) {
-        cpuset->push_back(cpu);
+        push_unique(cpu);
       } else {
         AERROR << "Invalid cpu token in cpuset: '" << item << "'";
         ok = false;
@@ -93,13 +101,16 @@ bool ParseCpuset(const std::string& str, std::vector<int>* cpuset) {
           ParseIntStrict(left, &start_cpu) &&
           ParseIntStrict(right, &end_cpu) && start_cpu <= end_cpu) {
         for (int c = start_cpu; c <= end_cpu; ++c) {
-          cpuset->push_back(c);
+          push_unique(c);
         }
       } else {
         AERROR << "Invalid cpu range in cpuset: '" << item << "'";
         ok = false;
       }
     }
+  }
+  if (ok) {
+    cpuset->insert(cpuset->end(), parsed.begin(), parsed.end());
   }
   return ok;
 }
@@ -177,8 +188,16 @@ bool SetSchedPolicy(std::thread* thread, std::string spolicy,
           << " prio=" << sched_priority;
     return true;
   } else if (spolicy == "SCHED_OTHER") {
-    if (tid > 0 && setpriority(PRIO_PROCESS, static_cast<id_t>(tid),
-                               sched_priority) != 0) {
+    struct sched_param sp_other {};
+    sp_other.sched_priority = 0;
+    const int rc =
+        pthread_setschedparam(thread->native_handle(), SCHED_OTHER, &sp_other);
+    if (rc != 0) {
+      AWARN << "thread " << tid << " set SCHED_OTHER failed: " << strerror(rc);
+      return false;
+    }
+    if (tid >= 0 && setpriority(PRIO_PROCESS, static_cast<id_t>(tid),
+                                sched_priority) != 0) {
       AWARN << "thread " << tid << " setpriority(" << sched_priority
             << ") failed: " << strerror(errno);
       return false;

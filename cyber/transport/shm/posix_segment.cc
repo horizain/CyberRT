@@ -77,13 +77,15 @@ bool PosixSegment::OpenOrCreate() {
     return false;
   }
 
+  mapped_size_ = conf_.managed_shm_size();
   close(fd);
 
   // create field state_
   state_ = new (managed_shm_) State(conf_.ceiling_msg_size());
   if (state_ == nullptr) {
     AERROR << "create state failed.";
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     shm_unlink(shm_name_.c_str());
     return false;
@@ -98,7 +100,8 @@ bool PosixSegment::OpenOrCreate() {
     AERROR << "create blocks failed.";
     state_->~State();
     state_ = nullptr;
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     shm_unlink(shm_name_.c_str());
     return false;
@@ -112,7 +115,8 @@ bool PosixSegment::OpenOrCreate() {
     AERROR << "create arena blocks failed.";
     state_->~State();
     state_ = nullptr;
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     shm_unlink(shm_name_.c_str());
     return false;
@@ -167,7 +171,8 @@ bool PosixSegment::OpenOrCreate() {
       std::lock_guard<std::mutex> lg(arena_block_buf_lock_);
       arena_block_buf_addrs_.clear();
     }
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     shm_unlink(shm_name_.c_str());
     return false;
@@ -215,17 +220,40 @@ bool PosixSegment::OpenOnly() {
     return false;
   }
 
+  mapped_size_ = static_cast<size_t>(file_attr.st_size);
   close(fd);
   // get field state_
   state_ = reinterpret_cast<State*>(managed_shm_);
   if (state_ == nullptr) {
     AERROR << "get state failed.";
-    munmap(managed_shm_, static_cast<size_t>(file_attr.st_size));
+    munmap(managed_shm_, mapped_size_);
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     return false;
   }
 
+  // Wait briefly for creator to initialize State::ceiling_msg_size_.
+  for (int retry = 0; retry < 100 && state_->ceiling_msg_size() == 0; ++retry) {
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+  if (state_->ceiling_msg_size() == 0) {
+    AERROR << "shm state not initialized for " << shm_name_;
+    state_ = nullptr;
+    munmap(managed_shm_, mapped_size_);
+    managed_shm_ = nullptr;
+    mapped_size_ = 0;
+    return false;
+  }
   conf_.Update(state_->ceiling_msg_size());
+  if (mapped_size_ < conf_.managed_shm_size()) {
+    AERROR << "shm mapped_size (" << mapped_size_ << ") < required ("
+           << conf_.managed_shm_size() << ") for " << shm_name_;
+    state_ = nullptr;
+    munmap(managed_shm_, mapped_size_);
+    managed_shm_ = nullptr;
+    mapped_size_ = 0;
+    return false;
+  }
 
   // get field blocks_
   blocks_ = reinterpret_cast<Block*>(static_cast<char*>(managed_shm_) +
@@ -233,7 +261,8 @@ bool PosixSegment::OpenOnly() {
   if (blocks_ == nullptr) {
     AERROR << "get blocks failed.";
     state_ = nullptr;
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     return false;
   }
@@ -246,7 +275,8 @@ bool PosixSegment::OpenOnly() {
     AERROR << "get arena blocks failed.";
     state_ = nullptr;
     blocks_ = nullptr;
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     return false;
   }
@@ -297,7 +327,8 @@ bool PosixSegment::OpenOnly() {
       std::lock_guard<std::mutex> lg(arena_block_buf_lock_);
       arena_block_buf_addrs_.clear();
     }
-    munmap(managed_shm_, static_cast<size_t>(file_attr.st_size));
+    munmap(managed_shm_, mapped_size_);
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     return false;
   }
@@ -329,7 +360,8 @@ void PosixSegment::Reset() {
     arena_block_buf_addrs_.clear();
   }
   if (managed_shm_ != nullptr) {
-    munmap(managed_shm_, conf_.managed_shm_size());
+    munmap(managed_shm_, mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
+    mapped_size_ = 0;
     managed_shm_ = nullptr;
     return;
   }

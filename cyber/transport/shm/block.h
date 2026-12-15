@@ -40,16 +40,15 @@ class Block {
   }
 
   int32_t writer_pid() const {
-    return writer_pid_.load(std::memory_order_acquire);
+    const uint64_t s = lock_state_.load(std::memory_order_acquire);
+    return static_cast<int32_t>(s >> 32);
   }
   uint64_t lock_time_ns() const {
     return lock_time_ns_.load(std::memory_order_acquire);
   }
 
-  // Attempt to recover a write lock abandoned by a crashed (SIGKILLed) writer.
   bool TryRecoverDeadWriter();
 
-  // Test/diagnostic hook to inspect or simulate dead-writer lock state.
   bool TryLockForWrite();
   bool TryLockForRead();
   void ReleaseWriteLock();
@@ -61,8 +60,10 @@ class Block {
   static const int32_t kMaxTryLockTimes;
 
  private:
-  std::atomic<int32_t> lock_num_ = {0};
-  std::atomic<int32_t> writer_pid_ = {0};
+  // Packed 64-bit atomic: [writer_pid:32 | lock_num:32]
+  // Eliminates the two-step crash window between acquiring write lock and
+  // publishing writer_pid.
+  std::atomic<uint64_t> lock_state_ = {0};
   std::atomic<uint64_t> lock_time_ns_ = {0};
 
   uint64_t msg_size_;

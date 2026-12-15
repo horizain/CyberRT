@@ -16,9 +16,16 @@
 
 #include "cyber/scheduler/direct_executor.h"
 
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <utility>
 
+#include "cyber/common/log.h"
 #include "cyber/scheduler/common/pin_thread.h"
 
 namespace apollo {
@@ -31,6 +38,7 @@ DirectExecutor::DirectExecutor(const DirectExecutorConfig& cfg) : cfg_(cfg) {
     unsigned hw = std::thread::hardware_concurrency();
     n = hw > 0 ? std::clamp<size_t>(hw, 1U, 4U) : 2U;
   }
+  configured_threads_ = n;
 
   std::vector<int> cpus;
   if (!cfg_.cpuset.empty()) {
@@ -44,7 +52,7 @@ DirectExecutor::DirectExecutor(const DirectExecutorConfig& cfg) : cfg_(cfg) {
       SetSchedAffinity(&workers_.back(), cpus, cfg_.affinity,
                        static_cast<int>(i));
     }
-    if (!cfg_.sched_policy.empty()) {
+    if (!cfg_.sched_policy.empty() && cfg_.sched_policy != "SCHED_OTHER") {
       SetSchedPolicy(&workers_.back(), cfg_.sched_policy, cfg_.sched_priority);
     }
   }
@@ -72,19 +80,37 @@ bool DirectExecutor::Enqueue(std::function<void()> task) {
 }
 
 void DirectExecutor::Shutdown() {
-  if (stop_.exchange(true, std::memory_order_acq_rel)) {
-    return;
+  {
+    // Hold mtx_ while publishing stop_ = true to prevent lost cv_.notify_all().
+    std::lock_guard<std::mutex> lg(mtx_);
+    stop_.store(true, std::memory_order_release);
   }
   cv_.notify_all();
+
+  std::lock_guard<std::mutex> slg(shutdown_mtx_);
+  const auto self_id = std::this_thread::get_id();
   for (auto& w : workers_) {
     if (w.joinable()) {
-      w.join();
+      if (w.get_id() == self_id) {
+        w.detach();
+      } else {
+        w.join();
+      }
     }
   }
   workers_.clear();
 }
 
 void DirectExecutor::WorkerLoop() {
+  if (cfg_.sched_policy == "SCHED_OTHER" && cfg_.sched_priority != 0) {
+    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid),
+                    cfg_.sched_priority) != 0) {
+      AWARN << "DirectExecutor worker tid=" << tid << " setpriority("
+            << cfg_.sched_priority << ") failed: " << strerror(errno);
+    }
+  }
+
   while (true) {
     std::function<void()> task;
     {
