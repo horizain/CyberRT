@@ -18,6 +18,9 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <utility>
 
 #include "cyber/common/log.h"
@@ -25,6 +28,49 @@
 namespace apollo {
 namespace cyber {
 namespace transport {
+
+namespace {
+
+std::string TrimCopy(const std::string& s) {
+  size_t start = 0;
+  while (start < s.size() &&
+         std::isspace(static_cast<unsigned char>(s[start]))) {
+    ++start;
+  }
+  size_t end = s.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+    --end;
+  }
+  return s.substr(start, end - start);
+}
+
+std::vector<std::string> SplitChar(const std::string& s, char delim) {
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= s.size()) {
+    const size_t next = s.find(delim, pos);
+    if (next == std::string::npos) {
+      out.push_back(s.substr(pos));
+      break;
+    }
+    out.push_back(s.substr(pos, next - pos));
+    pos = next + 1;
+  }
+  return out;
+}
+
+}  // namespace
+
+struct HybridTransportRouter::ScopedChannelEntry {
+  enum class State { kSubscribing, kActive, kUnsubscribing, kFailed };
+
+  TransportBackendPtr backend;
+  std::string channel;
+  State state = State::kSubscribing;
+  std::mutex cb_mtx;
+  std::vector<std::pair<SubscriptionId, RawMessageCallback>> callbacks;
+};
 
 bool LocalTransportBackend::Init(const std::string& /*config*/) {
   std::lock_guard<std::mutex> lk(mtx_);
@@ -147,19 +193,23 @@ std::vector<std::string> TransportRegistry::ListBackends() const {
 }
 
 bool TransportRegistry::LoadPlugin(const std::string& so_path,
-                                   std::string* loaded_name) {
+                                   std::string* loaded_name,
+                                   bool allow_existing,
+                                   bool* already_loaded) {
+  if (already_loaded != nullptr) {
+    *already_loaded = false;
+  }
   if (so_path.empty()) {
     return false;
   }
-  void* raw_handle = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+  void* raw_handle =
+      ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
   if (!raw_handle) {
     AERROR << "Failed to dlopen transport plugin " << so_path << ": "
            << ::dlerror();
     return false;
   }
 
-  // Tie dlclose() lifetime to shared_ptr so the .so is never unmapped while
-  // any external caller still holds a TransportBackendPtr from this plugin.
   std::shared_ptr<void> lib_handle(raw_handle, [](void* h) {
     if (h != nullptr) {
       ::dlclose(h);
@@ -196,8 +246,6 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
     return false;
   }
 
-  // Deleter destroys the backend instance FIRST, then lib_handle goes out of
-  // scope and invokes dlclose() only after the last shared_ptr is gone.
   TransportBackendPtr backend(
       raw, [destroy_fn, lib_handle = std::move(lib_handle)](
                ITransportBackend* p) mutable {
@@ -220,6 +268,15 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
   {
     std::lock_guard<std::mutex> lk(mtx_);
     if (backends_.count(name) > 0) {
+      if (allow_existing) {
+        if (loaded_name != nullptr) {
+          *loaded_name = name;
+        }
+        if (already_loaded != nullptr) {
+          *already_loaded = true;
+        }
+        return true;
+      }
       AERROR << "Transport backend '" << name
              << "' already registered; refusing duplicate plugin " << so_path;
       return false;
@@ -247,8 +304,6 @@ void TransportRegistry::UnloadAllPlugins() {
       }
     }
   }
-  // Shutdown and drop references outside mtx_ to avoid deadlock and ensure
-  // dlclose() happens safely when the last shared_ptr reference dies.
   for (auto& backend : to_shutdown) {
     if (backend) {
       backend->Shutdown();
@@ -257,11 +312,34 @@ void TransportRegistry::UnloadAllPlugins() {
   to_shutdown.clear();
 }
 
+HybridTransportRouter* HybridTransportRouter::Global() {
+  static HybridTransportRouter instance(/*default_backend=*/"",
+                                        TransportRegistry::Instance());
+  return &instance;
+}
 
 HybridTransportRouter::HybridTransportRouter(std::string default_backend,
                                              TransportRegistry* registry)
     : registry_(registry ? registry : TransportRegistry::Instance()),
       default_backend_(std::move(default_backend)) {}
+
+HybridTransportRouter::~HybridTransportRouter() {
+  std::vector<std::pair<TransportBackendPtr, std::string>> to_unsub;
+  {
+    std::lock_guard<std::mutex> lk(sub_mtx_);
+    for (auto& kv : scoped_channels_) {
+      if (kv.second && kv.second->backend &&
+          kv.second->state == ScopedChannelEntry::State::kActive) {
+        to_unsub.emplace_back(kv.second->backend, kv.second->channel);
+      }
+    }
+    scoped_channels_.clear();
+    scoped_handles_.clear();
+  }
+  for (auto& item : to_unsub) {
+    item.first->Unsubscribe(item.second);
+  }
+}
 
 void HybridTransportRouter::SetDefaultBackend(const std::string& backend_name) {
   std::lock_guard<std::mutex> lk(mtx_);
@@ -287,6 +365,109 @@ void HybridTransportRouter::ClearRoutes() {
   routes_.clear();
 }
 
+size_t HybridTransportRouter::LoadRoutesFromString(
+    const std::string& routes_spec) {
+  size_t applied = 0;
+  for (const auto& token : SplitChar(routes_spec, ',')) {
+    const std::string item = TrimCopy(token);
+    if (item.empty()) {
+      continue;
+    }
+    const size_t eq = item.find('=');
+    if (eq == std::string::npos) {
+      AWARN << "Ignoring malformed transport route entry: '" << item << "'";
+      continue;
+    }
+    const std::string prefix = TrimCopy(item.substr(0, eq));
+    const std::string backend = TrimCopy(item.substr(eq + 1));
+    if (prefix.empty() || backend.empty()) {
+      AWARN << "Ignoring malformed transport route entry: '" << item << "'";
+      continue;
+    }
+    AddRoute(prefix, backend);
+    ++applied;
+  }
+  return applied;
+}
+
+bool HybridTransportRouter::LoadFromEnvLocked() {
+  bool all_ok = true;
+
+  if (const char* plugins_env = std::getenv("CYBER_TRANSPORT_PLUGINS");
+      plugins_env != nullptr && plugins_env[0] != '\0') {
+    for (const auto& raw_entry : SplitChar(plugins_env, '|')) {
+      const std::string entry = TrimCopy(raw_entry);
+      if (entry.empty()) {
+        continue;
+      }
+      std::string so_path = entry;
+      std::string init_cfg;
+      const size_t sep = entry.find("::");
+      if (sep != std::string::npos) {
+        so_path = TrimCopy(entry.substr(0, sep));
+        init_cfg = TrimCopy(entry.substr(sep + 2));
+      }
+      if (so_path.empty()) {
+        AWARN << "Ignoring empty plugin path in CYBER_TRANSPORT_PLUGINS: '"
+              << entry << "'";
+        all_ok = false;
+        continue;
+      }
+      std::string loaded_name;
+      bool already_loaded = false;
+      if (registry_ &&
+          registry_->LoadPlugin(so_path, &loaded_name,
+                                /*allow_existing=*/true, &already_loaded)) {
+        if (!already_loaded) {
+          auto backend = registry_->GetBackend(loaded_name);
+          if (backend && !backend->Init(init_cfg)) {
+            AERROR << "Failed to initialize transport plugin '" << loaded_name
+                   << "' with config '" << init_cfg << "'; unregistering";
+            registry_->UnregisterBackend(loaded_name);
+            all_ok = false;
+          }
+        }
+      } else {
+        all_ok = false;
+      }
+    }
+  }
+
+  if (const char* routes_env = std::getenv("CYBER_TRANSPORT_ROUTES");
+      routes_env != nullptr && routes_env[0] != '\0') {
+    LoadRoutesFromString(routes_env);
+  }
+
+  if (const char* default_env = std::getenv("CYBER_TRANSPORT_DEFAULT");
+      default_env != nullptr && default_env[0] != '\0') {
+    const std::string def = TrimCopy(default_env);
+    SetDefaultBackend(def);
+    if (!def.empty() && registry_ && !registry_->GetBackend(def)) {
+      AWARN << "CYBER_TRANSPORT_DEFAULT='" << def
+            << "' is not currently registered";
+    }
+  }
+
+  env_loaded_.store(true, std::memory_order_release);
+  return all_ok;
+}
+
+bool HybridTransportRouter::LoadFromEnv() {
+  std::lock_guard<std::mutex> lk(env_mtx_);
+  return LoadFromEnvLocked();
+}
+
+void HybridTransportRouter::EnsureEnvLoaded() {
+  if (env_loaded_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(env_mtx_);
+  if (env_loaded_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  LoadFromEnvLocked();
+}
+
 std::string HybridTransportRouter::ResolveBackendName(
     const std::string& channel) const {
   std::lock_guard<std::mutex> lk(mtx_);
@@ -307,6 +488,9 @@ std::string HybridTransportRouter::ResolveBackendName(
 TransportBackendPtr HybridTransportRouter::ResolveBackend(
     const std::string& channel) const {
   const std::string name = ResolveBackendName(channel);
+  if (name.empty()) {
+    return nullptr;
+  }
   return registry_ ? registry_->GetBackend(name) : nullptr;
 }
 
@@ -344,6 +528,157 @@ void HybridTransportRouter::Unsubscribe(const std::string& channel) const {
   auto b = ResolveBackend(channel);
   if (b) {
     b->Unsubscribe(channel);
+  }
+}
+
+HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
+    const std::string& channel, RawMessageCallback callback,
+    TransportBackendPtr pinned_backend) {
+  if (channel.empty() || !callback) {
+    return 0;
+  }
+  auto backend = pinned_backend ? std::move(pinned_backend)
+                                : ResolveBackend(channel);
+  if (!backend) {
+    return 0;
+  }
+
+  const std::string key =
+      std::to_string(backend->backend_id()) + ":" + channel;
+  const SubscriptionId sub_id =
+      next_sub_id_.fetch_add(1, std::memory_order_relaxed);
+
+  std::shared_ptr<ScopedChannelEntry> entry;
+  bool need_backend_subscribe = false;
+  {
+    std::unique_lock<std::mutex> lk(sub_mtx_);
+    for (;;) {
+      auto it = scoped_channels_.find(key);
+      if (it == scoped_channels_.end()) {
+        entry = std::make_shared<ScopedChannelEntry>();
+        entry->backend = backend;
+        entry->channel = channel;
+        entry->state = ScopedChannelEntry::State::kSubscribing;
+        {
+          std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
+          entry->callbacks.emplace_back(sub_id, std::move(callback));
+        }
+        scoped_channels_[key] = entry;
+        scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
+        need_backend_subscribe = true;
+        break;
+      }
+      auto existing = it->second;
+      if (existing->state == ScopedChannelEntry::State::kActive) {
+        {
+          std::lock_guard<std::mutex> cb_lk(existing->cb_mtx);
+          existing->callbacks.emplace_back(sub_id, std::move(callback));
+        }
+        scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
+        return sub_id;
+      }
+      // Wait for in-flight Subscribe or Unsubscribe on this key to settle.
+      sub_cv_.wait(lk);
+    }
+  }
+
+  if (need_backend_subscribe) {
+    auto dispatch_cb = [entry](const void* data, size_t size,
+                               const MessageInfo& info) {
+      std::vector<RawMessageCallback> snapshot;
+      {
+        std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
+        snapshot.reserve(entry->callbacks.size());
+        for (const auto& pair : entry->callbacks) {
+          snapshot.push_back(pair.second);
+        }
+      }
+      for (const auto& cb : snapshot) {
+        if (cb) {
+          cb(data, size, info);
+        }
+      }
+    };
+
+    const bool ok = backend->Subscribe(channel, std::move(dispatch_cb));
+    {
+      std::lock_guard<std::mutex> lk(sub_mtx_);
+      if (ok) {
+        entry->state = ScopedChannelEntry::State::kActive;
+      } else {
+        entry->state = ScopedChannelEntry::State::kFailed;
+        scoped_handles_.erase(sub_id);
+        auto it = scoped_channels_.find(key);
+        if (it != scoped_channels_.end() && it->second == entry) {
+          scoped_channels_.erase(it);
+        }
+      }
+    }
+    sub_cv_.notify_all();
+    if (!ok) {
+      return 0;
+    }
+  }
+
+  return sub_id;
+}
+
+void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
+  if (id == 0) {
+    return;
+  }
+  TransportBackendPtr backend_to_unsub;
+  std::string channel_to_unsub;
+  std::string key_to_erase;
+  std::shared_ptr<ScopedChannelEntry> unsub_entry;
+  {
+    std::unique_lock<std::mutex> lk(sub_mtx_);
+    for (;;) {
+      auto hit = scoped_handles_.find(id);
+      if (hit == scoped_handles_.end()) {
+        return;
+      }
+      const std::string key = hit->second.key;
+      auto cit = scoped_channels_.find(key);
+      if (cit == scoped_channels_.end() || !cit->second) {
+        scoped_handles_.erase(hit);
+        return;
+      }
+      auto entry = cit->second;
+      if (entry->state == ScopedChannelEntry::State::kSubscribing) {
+        sub_cv_.wait(lk);
+        continue;
+      }
+      bool empty_now = false;
+      {
+        std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
+        entry->callbacks.erase(
+            std::remove_if(entry->callbacks.begin(), entry->callbacks.end(),
+                           [id](const auto& p) { return p.first == id; }),
+            entry->callbacks.end());
+        empty_now = entry->callbacks.empty();
+      }
+      scoped_handles_.erase(hit);
+      if (empty_now && entry->state == ScopedChannelEntry::State::kActive) {
+        entry->state = ScopedChannelEntry::State::kUnsubscribing;
+        backend_to_unsub = entry->backend;
+        channel_to_unsub = entry->channel;
+        key_to_erase = key;
+        unsub_entry = entry;
+      }
+      break;
+    }
+  }
+  if (backend_to_unsub) {
+    backend_to_unsub->Unsubscribe(channel_to_unsub);
+    {
+      std::lock_guard<std::mutex> lk(sub_mtx_);
+      auto cit = scoped_channels_.find(key_to_erase);
+      if (cit != scoped_channels_.end() && cit->second == unsub_entry) {
+        scoped_channels_.erase(cit);
+      }
+    }
+    sub_cv_.notify_all();
   }
 }
 

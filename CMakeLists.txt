@@ -329,6 +329,12 @@ if(CYBER_BUILD_TESTS)
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
     CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
   )
+  cyber_add_gtest(cyber_node_hybrid_routing_test plugins/node_hybrid_routing_test.cc)
+  add_dependencies(cyber_node_hybrid_routing_test cyber_transport_zenoh cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_node_hybrid_routing_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
 endif()
 
 # -----------------------------------------------------------------------------

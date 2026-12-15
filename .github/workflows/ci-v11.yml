@@ -1,19 +1,3 @@
-# CyberRT V11 CI Workflow
-#
-# 验证矩阵：
-#   1. build-default: 标准全量构建 (FastDDS + Intra/SHM + 全部单元测试 + V11 实时性能门禁)
-#   2. build-edge-no-dds-and-plugins: 零 FastDDS 边缘轻量化构建 + ABI v2 插件 (Zenoh / iceoryx2)
-#      及 HybridTransportRouter 混合路由测试
-#
-# 实测基线对比参考（详细 15 点矩阵与方法学见 README.md S1 / S6 / S7 / S8）：
-#   - S1 500 Hz 1 KB 闭环: p0_ootb RTT P50 281.31 μs -> v11_default 249.92 μs -> v11_iceoryx2 208.48 μs
-#   - S6 10x 冷启动: p0_ootb 12.63 ms / 19.57 MB / 32T -> v11_edge 2.80 ms / 6.99 MB / 5T -> v11_iceoryx2 4.33 ms / 7.30 MB / 2T
-#   - S8 跨进程零拷贝 Loan + spin_us=50:
-#       * 1 KB @ 1000 Hz: P99 949.11 μs -> 85.64 μs (-91.0%)
-#       * 1 MB @ 60 Hz:   P50 1192.18 μs (p0_ootb) -> 61.19 μs (v11_iceoryx2_zc, 19.5x)
-#       * 4 MB @ 10 Hz:   P50 4979.73 μs (p0_ootb) -> 83.50 μs (v11_iceoryx2_zc, 59.6x)
-#       * 4 MB @ 30 Hz:   P99 5181.64 μs (p0_ootb) -> 123.88 μs (v11_iceoryx2_zc, 41.8x), CPU 12.3% -> 1.6%
-
 name: CyberRT V11 CI
 
 on:

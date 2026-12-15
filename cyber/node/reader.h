@@ -18,10 +18,13 @@
 #define CYBER_NODE_READER_H_
 
 #include <algorithm>
+#include <condition_variable>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -32,11 +35,14 @@
 #include "cyber/common/global_data.h"
 #include "cyber/croutine/routine_factory.h"
 #include "cyber/data/data_visitor.h"
+#include "cyber/message/message_traits.h"
 #include "cyber/node/reader_base.h"
 #include "cyber/scheduler/scheduler_factory.h"
 #include "cyber/service_discovery/topology_manager.h"
 #include "cyber/statistics/statistics.h"
 #include "cyber/time/time.h"
+#include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/common/identity.h"
 #include "cyber/transport/transport.h"
 
 namespace apollo {
@@ -49,22 +55,6 @@ using proto::RoleType;
 
 const uint32_t DEFAULT_PENDING_QUEUE_SIZE = 1;
 
-/**
- * @class Reader
- * @brief Reader subscribes a channel, it has two main functions:
- * 1. You can pass a `CallbackFunc` to handle the message then it arrived
- * 2. You can Observe messages that Blocker cached. Reader automatically push
- * the message to Blocker's `PublishQueue`, and we can use `Observe` to fetch
- * messages from `PublishQueue` to `ObserveQueue`. But, if you have set
- * CallbackFunc, you can ignore this. One Reader uses one `ChannelBuffer`, the
- * message we are handling is stored in ChannelBuffer Reader will Join the
- * topology when init and Leave the topology when shutdown
- * @warning To save resource, `ChannelBuffer` has limited length,
- * it's passed through the `pending_queue_size` param. pending_queue_size is
- * default set to 1, So, If you handle slower than writer sending, older
- * messages that are not handled will be lost. You can increase
- * `pending_queue_size` to resolve this problem.
- */
 template <typename MessageT>
 class Reader : public ReaderBase {
  public:
@@ -75,144 +65,48 @@ class Reader : public ReaderBase {
   using Iterator =
       typename std::list<std::shared_ptr<MessageT>>::const_iterator;
 
-  /**
-   * Constructor a Reader object.
-   * @param role_attr is a protobuf message RoleAttributes, which includes the
-   * channel name and other info.
-   * @param reader_func is the callback function, when the message is received.
-   * @param pending_queue_size is the max depth of message cache queue.
-   * @warning the received messages is enqueue a queue,the queue's depth is
-   * pending_queue_size
-   */
   explicit Reader(const proto::RoleAttributes& role_attr,
                   const CallbackFunc<MessageT>& reader_func = nullptr,
                   uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE);
   virtual ~Reader();
 
-  /**
-   * @brief Init Reader
-   *
-   * @return true if init successfully
-   * @return false if init failed
-   */
   bool Init() override;
-
-  /**
-   * @brief Shutdown Reader
-   */
   void Shutdown() override;
-
-  /**
-   * @brief Get All data that `Blocker` stores
-   */
   void Observe() override;
-
-  /**
-   * @brief Clear `Blocker`'s data
-   */
   void ClearData() override;
-
-  /**
-   * @brief Query whether we have received data since last clear
-   *
-   * @return true if the reader has received data
-   * @return false if the reader has not received data
-   */
   bool HasReceived() const override;
-
-  /**
-   * @brief Query whether the Reader has data to be handled
-   *
-   * @return true if blocker is empty
-   * @return false if blocker has data
-   */
   bool Empty() const override;
-
-  /**
-   * @brief Get time interval of since last receive message
-   *
-   * @return double seconds delay
-   */
   double GetDelaySec() const override;
-
-  /**
-   * @brief Get pending_queue_size configuration
-   *
-   * @return uint32_t the value of pending queue size
-   */
   uint32_t PendingQueueSize() const override;
 
-  /**
-   * @brief Push `msg` to Blocker's `PublishQueue`
-   *
-   * @param msg message ptr to be pushed
-   */
   virtual void Enqueue(const std::shared_ptr<MessageT>& msg);
-
-  /**
-   * @brief Set Blocker's `PublishQueue`'s capacity to `depth`
-   *
-   * @param depth the value you  want to set
-   */
   virtual void SetHistoryDepth(const uint32_t& depth);
-
-  /**
-   * @brief Get Blocker's `PublishQueue`'s capacity
-   *
-   * @return uint32_t depth of the history
-   */
   virtual uint32_t GetHistoryDepth() const;
-
-  /**
-   * @brief Get the latest message we `Observe`
-   *
-   * @return std::shared_ptr<MessageT> the latest message
-   */
   virtual std::shared_ptr<MessageT> GetLatestObserved() const;
-
-  /**
-   * @brief Get the oldest message we `Observe`
-   *
-   * @return std::shared_ptr<MessageT> the oldest message
-   */
   virtual std::shared_ptr<MessageT> GetOldestObserved() const;
-
-  /**
-   * @brief Get the begin iterator of `ObserveQueue`, used to traverse
-   *
-   * @return Iterator begin iterator
-   */
   virtual Iterator Begin() const { return blocker_->ObservedBegin(); }
-
-  /**
-   * @brief Get the end iterator of `ObserveQueue`, used to traverse
-   *
-   * @return Iterator begin iterator
-   */
   virtual Iterator End() const { return blocker_->ObservedEnd(); }
 
-  /**
-   * @brief Is there is at least one writer publish the channel that we
-   * subscribes?
-   *
-   * @return true if the channel has writer
-   * @return false if the channel has no writer
-   */
   bool HasWriter() override;
-
-  /**
-   * @brief Get all writers pushlish the channel we subscribes
-   *
-   * @param writers result vector of RoleAttributes
-   */
   void GetWriters(std::vector<proto::RoleAttributes>* writers) override;
+  std::string ActiveBackendName() const;
 
  protected:
+  mutable std::mutex recv_time_mtx_;
   double latest_recv_time_sec_ = -1.0;
   double second_to_lastest_recv_time_sec_ = -1.0;
   uint32_t pending_queue_size_;
 
  private:
+  struct PluginSubState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool alive = true;
+    int in_flight = 0;
+    std::unordered_map<std::thread::id, int> active_threads;
+  };
+
+  void DrainPluginState(const std::shared_ptr<PluginSubState>& state);
   void JoinTheTopology();
   void LeaveTheTopology();
   void OnChannelChange(const proto::ChangeMsg& change_msg);
@@ -222,6 +116,11 @@ class Reader : public ReaderBase {
   std::string croutine_name_;
 
   BlockerPtr blocker_ = nullptr;
+
+  mutable std::mutex plugin_mtx_;
+  transport::TransportBackendPtr plugin_backend_ = nullptr;
+  transport::HybridTransportRouter::SubscriptionId plugin_sub_id_ = 0;
+  std::shared_ptr<PluginSubState> plugin_sub_state_;
 
   ChangeConnection change_conn_;
   service_discovery::ChannelManagerPtr channel_manager_ = nullptr;
@@ -245,8 +144,11 @@ Reader<MessageT>::~Reader() {
 
 template <typename MessageT>
 void Reader<MessageT>::Enqueue(const std::shared_ptr<MessageT>& msg) {
-  second_to_lastest_recv_time_sec_ = latest_recv_time_sec_;
-  latest_recv_time_sec_ = Time::Now().ToSecond();
+  {
+    std::lock_guard<std::mutex> lk(recv_time_mtx_);
+    second_to_lastest_recv_time_sec_ = latest_recv_time_sec_;
+    latest_recv_time_sec_ = Time::Now().ToSecond();
+  }
   blocker_->Publish(msg);
 }
 
@@ -256,10 +158,128 @@ void Reader<MessageT>::Observe() {
 }
 
 template <typename MessageT>
+void Reader<MessageT>::DrainPluginState(
+    const std::shared_ptr<PluginSubState>& state) {
+  if (!state) {
+    return;
+  }
+  const auto self_tid = std::this_thread::get_id();
+  std::unique_lock<std::mutex> lk(state->mtx);
+  state->cv.wait(lk, [&]() {
+    auto it = state->active_threads.find(self_tid);
+    const int self_cnt =
+        (it == state->active_threads.end()) ? 0 : it->second;
+    return state->in_flight == self_cnt;
+  });
+}
+
+template <typename MessageT>
 bool Reader<MessageT>::Init() {
   if (init_.exchange(true)) {
     return true;
   }
+
+  transport::HybridTransportRouter::Global()->EnsureEnvLoaded();
+  auto routed_backend =
+      transport::HybridTransportRouter::Global()->ResolveBackend(
+          role_attr_.channel_name());
+  if (routed_backend != nullptr) {
+    if constexpr (!message::HasSerializer<MessageT>::value) {
+      AWARN << "Channel '" << role_attr_.channel_name()
+            << "' routed to plugin backend '" << routed_backend->Name()
+            << "' but MessageT has no serializer; falling back to CyberRT "
+               "default transport";
+    } else {
+      auto state = std::make_shared<PluginSubState>();
+      this->role_attr_.set_id(transport::Identity().HashValue());
+      {
+        std::lock_guard<std::mutex> lk(plugin_mtx_);
+        if (!init_.load(std::memory_order_acquire)) {
+          return false;
+        }
+        plugin_backend_ = routed_backend;
+        plugin_sub_state_ = state;
+      }
+
+      auto sub_id = transport::HybridTransportRouter::Global()->SubscribeScoped(
+          role_attr_.channel_name(),
+          [this, state](const void* data, size_t size,
+                        const transport::MessageInfo&) {
+            const auto tid = std::this_thread::get_id();
+            {
+              std::lock_guard<std::mutex> lk(state->mtx);
+              if (!state->alive) {
+                return;
+              }
+              ++state->in_flight;
+              ++state->active_threads[tid];
+            }
+            struct InFlightGuard {
+              std::shared_ptr<PluginSubState> s;
+              std::thread::id t;
+              ~InFlightGuard() {
+                std::lock_guard<std::mutex> lk(s->mtx);
+                --s->in_flight;
+                auto it = s->active_threads.find(t);
+                if (it != s->active_threads.end() && --it->second == 0) {
+                  s->active_threads.erase(it);
+                }
+                if (s->in_flight == 0 || !s->alive) {
+                  s->cv.notify_all();
+                }
+              }
+            } guard{state, tid};
+
+            if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+              return;
+            }
+            auto msg = std::make_shared<MessageT>();
+            if (!message::ParseFromArray(data, static_cast<int>(size),
+                                         msg.get())) {
+              return;
+            }
+            this->Enqueue(msg);
+            if (this->reader_func_ != nullptr) {
+              this->reader_func_(msg);
+            }
+          },
+          routed_backend);
+
+      if (sub_id == 0) {
+        {
+          std::lock_guard<std::mutex> lk(plugin_mtx_);
+          plugin_backend_.reset();
+          plugin_sub_state_.reset();
+        }
+        init_.store(false, std::memory_order_release);
+        return false;
+      }
+
+      bool shutdown_raced = false;
+      {
+        std::lock_guard<std::mutex> lk(plugin_mtx_);
+        if (!init_.load(std::memory_order_acquire)) {
+          shutdown_raced = true;
+          plugin_backend_.reset();
+          plugin_sub_state_.reset();
+          plugin_sub_id_ = 0;
+        } else {
+          plugin_sub_id_ = sub_id;
+        }
+      }
+      if (shutdown_raced) {
+        {
+          std::lock_guard<std::mutex> lk(state->mtx);
+          state->alive = false;
+        }
+        transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
+        DrainPluginState(state);
+        return false;
+      }
+      return true;
+    }
+  }
+
   auto statistics_center = statistics::Statistics::Instance();
   if (!statistics_center->RegisterChanVar(role_attr_)) {
     AWARN << "Failed to register reader var!";
@@ -273,10 +293,12 @@ bool Reader<MessageT>::Init() {
 
       this->Enqueue(msg);
       this->reader_func_(msg);
-      // sampling proc latency in microsecond
       proc_done_time = Time::Now().ToMicrosecond();
-      proc_start_time =
-          static_cast<uint64_t>(latest_recv_time_sec_ * 1000000UL);
+      {
+        std::lock_guard<std::mutex> lk(recv_time_mtx_);
+        proc_start_time =
+            static_cast<uint64_t>(latest_recv_time_sec_ * 1000000UL);
+      }
 
       statistics::Statistics::Instance()->SamplingProcLatency<uint64_t>(
           this->role_attr_, (proc_done_time - proc_start_time));
@@ -296,7 +318,6 @@ bool Reader<MessageT>::Init() {
   croutine_name_ = role_attr_.node_name() + "_" + role_attr_.channel_name();
   auto dv = std::make_shared<data::DataVisitor<MessageT>>(
       role_attr_.channel_id(), pending_queue_size_);
-  // Using factory to wrap templates.
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<MessageT>(std::move(func), dv);
   if (!sched->CreateTask(factory, croutine_name_)) {
@@ -319,6 +340,29 @@ void Reader<MessageT>::Shutdown() {
   if (!init_.exchange(false)) {
     return;
   }
+
+  transport::TransportBackendPtr plugin_backend;
+  transport::HybridTransportRouter::SubscriptionId sub_id = 0;
+  std::shared_ptr<PluginSubState> state;
+  {
+    std::lock_guard<std::mutex> lk(plugin_mtx_);
+    plugin_backend = std::move(plugin_backend_);
+    sub_id = plugin_sub_id_;
+    plugin_sub_id_ = 0;
+    state = std::move(plugin_sub_state_);
+  }
+  if (plugin_backend != nullptr || state != nullptr) {
+    if (state != nullptr) {
+      std::lock_guard<std::mutex> lk(state->mtx);
+      state->alive = false;
+    }
+    if (sub_id != 0) {
+      transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
+    }
+    DrainPluginState(state);
+    return;
+  }
+
   LeaveTheTopology();
   receiver_ = nullptr;
   channel_manager_ = nullptr;
@@ -330,11 +374,9 @@ void Reader<MessageT>::Shutdown() {
 
 template <typename MessageT>
 void Reader<MessageT>::JoinTheTopology() {
-  // add listener
   change_conn_ = channel_manager_->AddChangeListener(std::bind(
       &Reader<MessageT>::OnChannelChange, this, std::placeholders::_1));
 
-  // get peer writers
   const std::string& channel_name = this->role_attr_.channel_name();
   std::vector<proto::RoleAttributes> writers;
   channel_manager_->GetWritersOfChannel(channel_name, &writers);
@@ -347,6 +389,9 @@ void Reader<MessageT>::JoinTheTopology() {
 
 template <typename MessageT>
 void Reader<MessageT>::LeaveTheTopology() {
+  if (!channel_manager_) {
+    return;
+  }
   channel_manager_->RemoveChangeListener(change_conn_);
   channel_manager_->Leave(this->role_attr_, proto::RoleType::ROLE_READER);
 }
@@ -382,14 +427,20 @@ bool Reader<MessageT>::Empty() const {
 
 template <typename MessageT>
 double Reader<MessageT>::GetDelaySec() const {
-  if (latest_recv_time_sec_ < 0) {
+  double latest = -1.0;
+  double second_latest = -1.0;
+  {
+    std::lock_guard<std::mutex> lk(recv_time_mtx_);
+    latest = latest_recv_time_sec_;
+    second_latest = second_to_lastest_recv_time_sec_;
+  }
+  if (latest < 0) {
     return -1.0;
   }
-  if (second_to_lastest_recv_time_sec_ < 0) {
-    return Time::Now().ToSecond() - latest_recv_time_sec_;
+  if (second_latest < 0) {
+    return Time::Now().ToSecond() - latest;
   }
-  return std::max((Time::Now().ToSecond() - latest_recv_time_sec_),
-                  (latest_recv_time_sec_ - second_to_lastest_recv_time_sec_));
+  return std::max((Time::Now().ToSecond() - latest), (latest - second_latest));
 }
 
 template <typename MessageT>
@@ -425,7 +476,7 @@ uint32_t Reader<MessageT>::GetHistoryDepth() const {
 
 template <typename MessageT>
 bool Reader<MessageT>::HasWriter() {
-  if (!init_.load()) {
+  if (!init_.load() || channel_manager_ == nullptr) {
     return false;
   }
 
@@ -438,11 +489,21 @@ void Reader<MessageT>::GetWriters(std::vector<proto::RoleAttributes>* writers) {
     return;
   }
 
-  if (!init_.load()) {
+  if (!init_.load() || channel_manager_ == nullptr) {
     return;
   }
 
   channel_manager_->GetWritersOfChannel(role_attr_.channel_name(), writers);
+}
+
+template <typename MessageT>
+std::string Reader<MessageT>::ActiveBackendName() const {
+  transport::TransportBackendPtr backend;
+  {
+    std::lock_guard<std::mutex> lk(plugin_mtx_);
+    backend = plugin_backend_;
+  }
+  return backend != nullptr ? backend->Name() : "cyber_default";
 }
 
 }  // namespace cyber

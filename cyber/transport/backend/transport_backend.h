@@ -18,6 +18,7 @@
 #define CYBER_TRANSPORT_BACKEND_TRANSPORT_BACKEND_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -227,18 +228,10 @@ using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 
 inline constexpr uint32_t kTransportPluginAbiVersion = 2;
 
-// C-ABI factory symbols exported by optional dynamic transport plugins (.so):
-//   extern "C" uint32_t cyber_transport_plugin_abi_version();
-//   extern "C" apollo::cyber::transport::ITransportBackend*
-//   cyber_create_transport_backend();
-//   extern "C" void cyber_destroy_transport_backend(
-//       apollo::cyber::transport::ITransportBackend*);
 using PluginAbiVersionFn = uint32_t (*)();
 using CreateBackendFn = ITransportBackend* (*)();
 using DestroyBackendFn = void (*)(ITransportBackend*);
 
-// Built-in zero-dependency local in-process backend (always available, even
-// when CYBER_ENABLE_DDS=OFF).
 class LocalTransportBackend : public ITransportBackend {
  public:
   std::string Name() const override { return "local"; }
@@ -257,7 +250,6 @@ class LocalTransportBackend : public ITransportBackend {
   std::unordered_map<std::string, std::vector<RawMessageCallback>> subscribers_;
 };
 
-// Thread-safe registry for built-in and dynamically loaded transport backends.
 class TransportRegistry {
  public:
   static TransportRegistry* Instance();
@@ -270,10 +262,10 @@ class TransportRegistry {
   // Dynamically load a transport plugin .so exporting
   // `cyber_transport_plugin_abi_version`, `cyber_create_transport_backend`,
   // and optional `cyber_destroy_transport_backend`.
-  bool LoadPlugin(const std::string& so_path, std::string* loaded_name = nullptr);
-  // Unload all plugin-backed backends while keeping built-in/native backends
-  // (such as "local") intact. Plugin DSOs are loaded with RTLD_NODELETE so any
-  // outliving LoanedBuffer handles or runtime TLS destructors stay mapped.
+  // When `allow_existing` is true and a backend with the same name is already
+  // registered, returns true (setting `*already_loaded = true` if non-null).
+  bool LoadPlugin(const std::string& so_path, std::string* loaded_name = nullptr,
+                  bool allow_existing = false, bool* already_loaded = nullptr);
   void UnloadAllPlugins();
 
  private:
@@ -289,22 +281,26 @@ class TransportRegistry {
   std::unordered_map<std::string, Entry> backends_;
 };
 
-
-// Per-channel hybrid transport router supporting longest-prefix matching across
-// registered backends (e.g. "/ctrl/" -> "iceoryx2", "/cloud/" -> "zenoh",
-// default -> "local"). Zero DDS dependency.
 class HybridTransportRouter {
  public:
+  using SubscriptionId = uint64_t;
+
+  static HybridTransportRouter* Global();
+
   explicit HybridTransportRouter(
       std::string default_backend = "local",
       TransportRegistry* registry = TransportRegistry::Instance());
+  ~HybridTransportRouter();
 
   void SetDefaultBackend(const std::string& backend_name);
-  // Add or update a prefix rule (e.g. "/ctrl/" or exact "/robot/odom").
   void AddRoute(const std::string& channel_prefix,
                 const std::string& backend_name);
   void RemoveRoute(const std::string& channel_prefix);
   void ClearRoutes();
+
+  size_t LoadRoutesFromString(const std::string& routes_spec);
+  bool LoadFromEnv();
+  void EnsureEnvLoaded();
 
   std::string ResolveBackendName(const std::string& channel) const;
   TransportBackendPtr ResolveBackend(const std::string& channel) const;
@@ -317,11 +313,40 @@ class HybridTransportRouter {
   bool Subscribe(const std::string& channel, RawMessageCallback callback) const;
   void Unsubscribe(const std::string& channel) const;
 
+  // Multi-subscriber safe subscription API used by upper-layer Reader<M>.
+  // If `pinned_backend` is non-null, subscribes on that exact backend (avoiding
+  // TOCTOU with concurrent route updates); otherwise resolves via route table.
+  // Returns 0 on failure.
+  SubscriptionId SubscribeScoped(const std::string& channel,
+                                 RawMessageCallback callback,
+                                 TransportBackendPtr pinned_backend = nullptr);
+  void UnsubscribeScoped(SubscriptionId id);
+
  private:
+  struct ScopedChannelEntry;
+
+  struct ScopedSubHandle {
+    std::string key;
+    TransportBackendPtr backend;
+    std::string channel;
+  };
+
+  bool LoadFromEnvLocked();
+
   TransportRegistry* registry_ = nullptr;
   mutable std::mutex mtx_;
   std::string default_backend_;
   std::unordered_map<std::string, std::string> routes_;
+
+  std::atomic<bool> env_loaded_{false};
+  std::mutex env_mtx_;
+
+  std::mutex sub_mtx_;
+  std::condition_variable sub_cv_;
+  std::atomic<uint64_t> next_sub_id_{1};
+  std::unordered_map<std::string, std::shared_ptr<ScopedChannelEntry>>
+      scoped_channels_;
+  std::unordered_map<SubscriptionId, ScopedSubHandle> scoped_handles_;
 };
 
 }  // namespace transport
