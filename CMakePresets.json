@@ -49,6 +49,15 @@
         "CYBER_BUILD_EXAMPLES": "OFF",
         "CYBER_BUILD_PYTHON": "OFF"
       }
+    },
+    {
+      "name": "arm64-cross",
+      "displayName": "ARM64 Cross-Compile (RK3588 / Jetson / RPi4)",
+      "inherits": "edge-minimal",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-gnu.cmake",
+      "cacheVariables": {
+        "CYBER_BUILD_TESTS": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -67,6 +76,10 @@
     {
       "name": "edge-minimal",
       "configurePreset": "edge-minimal"
+    },
+    {
+      "name": "arm64-cross",
+      "configurePreset": "arm64-cross"
     }
   ],
   "testPresets": [

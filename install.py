@@ -129,10 +129,13 @@ class Install:
         # self._clone_dds()
         self._install_dds2()
         self._install_nlohmann_json()
-        self._install_proj()  # ros_bridge of apollo v10
         self._install_gfamily()
-        self._install_gperftools()  # apollo v10
-        self._unpack_bvar()  # apollo v10
+        if getattr(self, "_with_proj", False):
+            self._install_proj()
+        if getattr(self, "_with_gperftools", False):
+            self._install_gperftools()
+        if getattr(self, "_with_bvar", False):
+            self._unpack_bvar()
         print("environment setup finished")
         return None
 
@@ -319,7 +322,7 @@ class Install:
                     if not var_exists:
                         with open(setup_path, "a", encoding="utf-8") as f:
                             f.write(
-                                "export LD_PRELOAD={}:$LD_PRELOAD".format(
+                                "# [V11] LD_PRELOAD disabled by default to avoid CUDA/MPP/RGA allocator conflicts: {}".format(
                                     tcmalloc_minimal_path
                                 )
                                 + "\n"
@@ -337,7 +340,7 @@ class Install:
                     if not var_exists:
                         with open(setup_path, "a", encoding="utf-8") as f:
                             f.write(
-                                "export LD_PRELOAD={}:$LD_PRELOAD".format(
+                                "# [V11] LD_PRELOAD disabled by default to avoid CUDA/MPP/RGA allocator conflicts: {}".format(
                                     tcmalloc_minimal_path
                                 )
                                 + "\n"
