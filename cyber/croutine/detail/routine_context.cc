@@ -16,38 +16,107 @@
 
 #include "cyber/croutine/detail/routine_context.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+
 namespace apollo {
 namespace cyber {
 namespace croutine {
 
-//  The stack layout looks as follows:
-//
-//              +------------------+
-//              |      Reserved    |
-//              +------------------+
-//              |  Return Address  |   f1
-//              +------------------+
-//              |        RDI       |   arg
-//              +------------------+
-//              |        R12       |
-//              +------------------+
-//              |        R13       |
-//              +------------------+
-//              |        ...       |
-//              +------------------+
-// ctx->sp  =>  |        RBP       |
-//              +------------------+
-void MakeContext(const func &f1, const void *arg, RoutineContext *ctx) {
-  ctx->sp = ctx->stack + STACK_SIZE - 2 * sizeof(void *) - REGISTERS_SIZE;
+namespace {
+
+size_t GetPageSize() {
+  static const size_t page_size = []() {
+    long ps = sysconf(_SC_PAGESIZE);
+    return ps > 0 ? static_cast<size_t>(ps) : 4096U;
+  }();
+  return page_size;
+}
+
+size_t AlignUp(size_t value, size_t alignment) {
+  return (value + alignment - 1) & ~(alignment - 1);
+}
+
+constexpr size_t kMinStackSize = 64 * 1024;
+constexpr size_t kMaxStackSize = 8 * 1024 * 1024;
+
+}  // namespace
+
+size_t ResolveDefaultStackSize() {
+  const char* env_kb = std::getenv("CYBER_CROUTINE_STACK_SIZE_KB");
+  if (env_kb != nullptr && env_kb[0] != '\0') {
+    char* end = nullptr;
+    unsigned long kb = std::strtoul(env_kb, &end, 10);
+    if (end != env_kb && kb > 0) {
+      size_t bytes = static_cast<size_t>(kb) * 1024U;
+      return std::clamp(bytes, kMinStackSize, kMaxStackSize);
+    }
+  }
+  return STACK_SIZE;
+}
+
+RoutineContext::RoutineContext() : RoutineContext(ResolveDefaultStackSize()) {}
+
+RoutineContext::RoutineContext(size_t requested_stack_size) {
+  const size_t page_size = GetPageSize();
+  stack_size = AlignUp(
+      std::clamp(requested_stack_size, kMinStackSize, kMaxStackSize),
+      page_size);
+  mmap_size = stack_size + page_size;
+
+  void* mem = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED) {
+    AERROR << "RoutineContext mmap(" << mmap_size
+           << ") failed: " << strerror(errno);
+    mmap_base = nullptr;
+    mmap_size = 0;
+    stack = nullptr;
+    stack_size = 0;
+    return;
+  }
+
+  mmap_base = mem;
+  if (mprotect(mmap_base, page_size, PROT_NONE) == 0) {
+    has_guard_page = true;
+  } else {
+    AWARN << "RoutineContext mprotect guard page failed: " << strerror(errno);
+    has_guard_page = false;
+  }
+  stack = static_cast<char*>(mmap_base) + page_size;
+}
+
+RoutineContext::~RoutineContext() {
+  if (mmap_base != nullptr && mmap_size > 0) {
+    munmap(mmap_base, mmap_size);
+    mmap_base = nullptr;
+    mmap_size = 0;
+    stack = nullptr;
+    sp = nullptr;
+  }
+}
+
+void MakeContext(const func& f1, const void* arg, RoutineContext* ctx) {
+  if (ctx == nullptr || ctx->stack == nullptr ||
+      ctx->stack_size < 2 * sizeof(void*) + REGISTERS_SIZE) {
+    AERROR << "Invalid RoutineContext in MakeContext.";
+    return;
+  }
+  ctx->sp = ctx->stack + ctx->stack_size - 2 * sizeof(void*) - REGISTERS_SIZE;
   std::memset(ctx->sp, 0, REGISTERS_SIZE);
 #ifdef __aarch64__
-  char *sp = ctx->stack + STACK_SIZE - sizeof(void *);
+  char* sp = ctx->stack + ctx->stack_size - sizeof(void*);
 #else
-  char *sp = ctx->stack + STACK_SIZE - 2 * sizeof(void *);
+  char* sp = ctx->stack + ctx->stack_size - 2 * sizeof(void*);
 #endif
-  *reinterpret_cast<void **>(sp) = reinterpret_cast<void *>(f1);
-  sp -= sizeof(void *);
-  *reinterpret_cast<void **>(sp) = const_cast<void *>(arg);
+  *reinterpret_cast<void**>(sp) = reinterpret_cast<void*>(f1);
+  sp -= sizeof(void*);
+  *reinterpret_cast<void**>(sp) = const_cast<void*>(arg);
 }
 
 }  // namespace croutine
