@@ -1,0 +1,11 @@
+project(cyber_benchmark VERSION 11.0.0)
+
+add_executable(cyber_v11_bench cyber_v11_bench.cc)
+target_link_libraries(cyber_v11_bench
+  PRIVATE
+    ${TARGET_NAME}
+    Threads::Threads
+)
+set_target_properties(cyber_v11_bench PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/cyber/benchmark"
+)

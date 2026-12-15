@@ -1,0 +1,38 @@
+name: CyberRT V11 CI
+
+on:
+  push:
+    branches: [v11-dev, "v11/**"]
+  pull_request:
+    branches: [v11-dev]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache \
+            libprotobuf-dev protobuf-compiler libprotoc-dev \
+            libgoogle-glog-dev libgflags-dev nlohmann-json3-dev \
+            uuid-dev libeigen3-dev libgtest-dev libgmock-dev \
+            libncurses-dev libfastrtps-dev libfastcdr-dev \
+            libzstd-dev liblz4-dev
+
+      - name: Configure & Build (default preset)
+        run: |
+          cmake --preset default
+          cmake --build --preset default -j$(nproc)
+
+      - name: Run CTest
+        run: ctest --preset default --output-on-failure
+
+      - name: Run V11 Benchmark Gate
+        run: |
+          python3 cyber/benchmark/ci_gate.py \
+            --bin build/default/bin/cyber/benchmark/cyber_v11_bench \
+            --count 200 --bytes 65536 --max-p99-us 500 --max-rss-mb 64
