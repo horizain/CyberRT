@@ -202,6 +202,21 @@ CyberRT v11 基于 Apollo CyberRT v10.0.0 演进，在保持核心 API 兼容的
 
 > **Zenoh SHM 与 `RLIMIT_MEMLOCK` 说明**：`zenoh-c 1.10.2` 的 POSIX SHM Provider 会锁定共享内存页（受 `ulimit -l` 限制）并在跨进程时分配内部 watchdog 与对端映射。在 `RLIMIT_MEMLOCK < 32 MiB` 的默认容器（如 8 MiB）中，`zenoh_backend` 默认自动回退至零丢包 TCP（避免 `ENOMEM` 导致丢帧）；在 `ulimit -l unlimited` 的实体工控机或显式配置 `shm_mb` 时自动启用 `z_owned_shm_mut_t` 零拷贝 Loan。
 
+### S9. 跨进程三路并发混跑隔离压测（`HybridTransportRouter`：1 kHz 控制 + 4 MiB @ 30 Hz 感知 + 64 KB @ 20 Hz 云端）
+
+本节为独立 5 秒跨进程隔离压测（与上文 S1–S6 3 轮交错套件分开执行），通过 `cyber_mixed_isolation_bench` 在双独立进程间同时运行三条典型机器人链路（原生 `iceoryx2 0.10.1` + `zenoh 1.10.2`）：
+- **控制流**：`/ctrl/bench_cmd`（`1 KB @ 1000 Hz`，5000 帧，`iceoryx2` 零拷贝 `LoanRaw` + `spin_us=50`）
+- **感知大帧流**：`/perception/bench_4mb`（`4 MiB @ 30 Hz`，150 帧 / `120 MiB/s` ≈ `126 MB/s`，`iceoryx2` 零拷贝 `LoanRaw`）
+- **云端遥测流**：`/cloud/bench_telem`（`64 KB @ 20 Hz`，100 帧，`zenoh` TCP 点对点）
+
+| 测试模式 | 控制流收包率 | 控制 P50 / P99 / Max (μs) | 控制超期 (>1 ms) | 感知 4 MiB P50 / P99 (μs) | 云端 64 KB P50 / P99 (μs) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 单流控制基线（`solo`, `zc` 零拷贝直收） | 5000 / 5000 (100%) | 11.94 / 63.05 / 328.07 | **0.00%** | — | — |
+| **三路混跑（`mixed`, `zc` 零拷贝直收）** | **5000 / 5000 (100%)** | **11.79 / 64.31 / 337.78** | **0.00%** | **19.61 / 71.45** (150/150) | **354.90 / 666.23** (100/100) |
+| 三路混跑（`mixed`, `Reader<RawMessage>` 堆拷贝） | 4895 / 5000 (97.9%) | 12.96 / 228.50 / 1093.29 | 0.20% | 1500.20 / 16609.80 (150/150) | 436.39 / 596.15 (100/100) |
+
+> **关键结论**：在全链路零拷贝（`zc`）模式下，叠加 `120 MiB/s`（≈ `126 MB/s`）的 4 MiB 感知大帧与 Zenoh 云端遥测后，1 kHz 控制流仍保持 **0.00% 丢包、0.00% 超期（>1 ms）**，P99 仅变化 `+1.26 μs`（`63.05 μs → 64.31 μs`），实现近乎零干扰的硬隔离；而若订阅端对 4 MiB 感知帧执行 `std::string` 堆拷贝（`Reader<RawMessage>`），glibc 分配器 `mmap/munmap` 锁竞争会直接拖累控制环 P99 相对 `mixed, zc` 劣化 3.55×（`64.31 μs → 228.50 μs`）。
+
 ### 工程选型建议与已知局限
 - **单机硬实时控制 + 大点云零拷贝**：首选 `v11_edge`（`ShmLoanChannel` 零拷贝 + 最低 2.80 ms 启动）或 `v11_iceoryx2` 插件（最低 208 μs 闭环 RTT、0% 干扰 Miss、仅 2 线程）。
 - **跨机 / 无线弱网 / 云边协同 / 低频或 1 MB 级大帧流**：启用 `v11_zenoh` 插件，既可避开 FastDDS 多播发现风暴，也在 ≤ 200 Hz 低频和 1 MB @ 30–60 Hz 大帧场景下提供更低 CPU 与延迟（> 100 MB/s 连续大帧建议将 `shm_pool_mb` 调至 `128–256`）。
