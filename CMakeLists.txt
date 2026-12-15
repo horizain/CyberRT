@@ -335,6 +335,12 @@ if(CYBER_BUILD_TESTS)
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
     CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
   )
+  cyber_add_gtest(cyber_mixed_workload_isolation_test plugins/mixed_workload_isolation_test.cc)
+  add_dependencies(cyber_mixed_workload_isolation_test cyber_transport_zenoh cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_mixed_workload_isolation_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
