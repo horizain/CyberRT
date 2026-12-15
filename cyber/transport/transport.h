@@ -105,8 +105,14 @@ auto Transport::CreateTransmitter(const RoleAttributes& attr,
       break;
 
     case OptionalMode::RTPS:
+#ifdef CYBER_ENABLE_DDS
       transmitter =
           std::make_shared<RtpsTransmitter<M>>(modified_attr, participant());
+#else
+      AERROR << "OptionalMode::RTPS requested, but CyberRT was built with "
+                "CYBER_ENABLE_DDS=OFF.";
+      return nullptr;
+#endif
       break;
 
     default:
@@ -150,7 +156,13 @@ auto Transport::CreateReceiver(
       break;
 
     case OptionalMode::RTPS:
+#ifdef CYBER_ENABLE_DDS
       receiver = std::make_shared<RtpsReceiver<M>>(modified_attr, msg_listener);
+#else
+      AERROR << "OptionalMode::RTPS requested, but CyberRT was built with "
+                "CYBER_ENABLE_DDS=OFF.";
+      return nullptr;
+#endif
       break;
 
     default:

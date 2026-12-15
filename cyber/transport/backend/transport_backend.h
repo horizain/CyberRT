@@ -53,9 +53,15 @@ class ITransportBackend {
 
 using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 
-// C-ABI factory symbol exported by optional dynamic transport plugins (.so):
+inline constexpr uint32_t kTransportPluginAbiVersion = 1;
+
+// C-ABI factory symbols exported by optional dynamic transport plugins (.so):
+//   extern "C" uint32_t cyber_transport_plugin_abi_version();
 //   extern "C" apollo::cyber::transport::ITransportBackend*
 //   cyber_create_transport_backend();
+//   extern "C" void cyber_destroy_transport_backend(
+//       apollo::cyber::transport::ITransportBackend*);
+using PluginAbiVersionFn = uint32_t (*)();
 using CreateBackendFn = ITransportBackend* (*)();
 using DestroyBackendFn = void (*)(ITransportBackend*);
 
@@ -90,17 +96,25 @@ class TransportRegistry {
   std::vector<std::string> ListBackends() const;
 
   // Dynamically load a transport plugin .so exporting
-  // `cyber_create_transport_backend` (and optional `cyber_destroy_transport_backend`).
+  // `cyber_transport_plugin_abi_version`, `cyber_create_transport_backend`,
+  // and optional `cyber_destroy_transport_backend`.
   bool LoadPlugin(const std::string& so_path, std::string* loaded_name = nullptr);
+  // Unload all plugin-backed backends while keeping built-in/native backends
+  // (such as "local") intact. Actual dlclose() is deferred until the last
+  // shared_ptr reference to each plugin backend is destroyed.
   void UnloadAllPlugins();
 
  private:
+  struct Entry {
+    TransportBackendPtr backend;
+    bool is_plugin = false;
+  };
+
   TransportRegistry();
   ~TransportRegistry();
 
   mutable std::mutex mtx_;
-  std::unordered_map<std::string, TransportBackendPtr> backends_;
-  std::vector<void*> plugin_handles_;
+  std::unordered_map<std::string, Entry> backends_;
 };
 
 }  // namespace transport

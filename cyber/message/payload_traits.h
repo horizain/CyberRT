@@ -26,23 +26,29 @@ namespace cyber {
 namespace message {
 
 /**
- * @brief C++20 concept identifying plain-old-data types eligible for
- *        zero-copy shared-memory placement (LoanedMessage<T>).
+ * @brief C++20 concept identifying unqualified, non-empty plain-old-data types
+ *        eligible for zero-copy shared-memory placement (LoanedMessage<T>).
  */
 template <typename T>
-concept ZeroCopyPod = std::is_trivially_copyable_v<T> &&
+concept ZeroCopyPod = std::same_as<T, std::remove_cvref_t<T>> &&
+                      std::is_trivially_copyable_v<T> &&
+                      std::is_trivially_default_constructible_v<T> &&
                       std::is_standard_layout_v<T> &&
-                      !std::is_pointer_v<T>;
+                      !std::is_empty_v<T> &&
+                      !std::is_pointer_v<T> &&
+                      !std::is_member_pointer_v<T> &&
+                      !std::is_array_v<T>;
 
 /**
  * @brief Primary PayloadTraits template for non-POD / serialized messages
- *        (e.g., Protobuf messages).
+ *        (e.g., Protobuf messages) or void.
  */
 template <typename T>
 struct PayloadTraits {
   static constexpr bool kZeroCopy = false;
   static constexpr std::size_t kFixedSize = 0;
-  static constexpr std::size_t kAlignment = alignof(T);
+  static constexpr std::size_t kAlignment =
+      alignof(std::conditional_t<std::is_void_v<T>, char, T>);
 };
 
 /**

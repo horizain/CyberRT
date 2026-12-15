@@ -70,6 +70,7 @@ check_cxx_source_compiles("
 find_package(Eigen3 REQUIRED)
 
 pkg_check_modules(Uuid REQUIRED IMPORTED_TARGET uuid)
+pkg_check_modules(TinyXML2 REQUIRED IMPORTED_TARGET tinyxml2)
 pkg_check_modules(Gflags REQUIRED IMPORTED_TARGET gflags)
 
 find_package(nlohmann_json QUIET)
@@ -220,7 +221,7 @@ target_link_libraries(${TARGET_NAME}
     PkgConfig::Gflags
     ${CYBER_JSON_TARGET}
     PkgConfig::Uuid
-    tinyxml2
+    PkgConfig::TinyXML2
     Eigen3::Eigen
     atomic
     ${CMAKE_DL_LIBS}

@@ -15,6 +15,10 @@
  *****************************************************************************/
 #include "cyber/transport/rtps/participant.h"
 
+#include <filesystem>
+#include <mutex>
+#include <unordered_set>
+
 #include <vector>
 
 namespace apollo {
@@ -174,21 +178,43 @@ bool Participant::CreateParticipant(
   auto* factory =
       eprosima::fastdds::dds::DomainParticipantFactory::get_instance();
   const char* xml_profile = ::getenv("CYBER_DDS_XML_PROFILE");
-  if (xml_profile == nullptr || xml_profile[0] == '\0') {
-    xml_profile = ::getenv("FASTRTPS_DEFAULT_PROFILES_FILE");
-  }
   const char* profile_name = ::getenv("CYBER_DDS_PARTICIPANT_PROFILE");
   if (xml_profile != nullptr && xml_profile[0] != '\0') {
-    if (factory->load_XML_profiles_file(xml_profile) == ReturnCode_t::RETCODE_OK) {
-      AINFO << "Loaded Fast-DDS XML profile: " << xml_profile;
-      if (profile_name != nullptr && profile_name[0] != '\0') {
-        participant_ = factory->create_participant_with_profile(
-            domain_id, profile_name, listener_,
-            eprosima::fastdds::dds::StatusMask::none());
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(xml_profile, ec)) {
+      AERROR << "CYBER_DDS_XML_PROFILE is not a readable regular file: "
+             << xml_profile;
+    } else {
+      static std::mutex xml_load_mtx;
+      static std::unordered_set<std::string> loaded_xml_paths;
+      std::lock_guard<std::mutex> lk(xml_load_mtx);
+      if (loaded_xml_paths.count(xml_profile) == 0) {
+        if (factory->load_XML_profiles_file(xml_profile) ==
+            ReturnCode_t::RETCODE_OK) {
+          loaded_xml_paths.insert(xml_profile);
+          AINFO << "Loaded Fast-DDS XML profile: " << xml_profile;
+        } else {
+          AERROR << "Failed to load Fast-DDS XML profile: " << xml_profile;
+        }
+      }
+    }
+  }
+  if (profile_name != nullptr && profile_name[0] != '\0') {
+    eprosima::fastdds::dds::DomainParticipantQos profile_qos;
+    if (factory->get_participant_qos_from_profile(profile_name, profile_qos) ==
+        ReturnCode_t::RETCODE_OK) {
+      // Preserve host+pid participant name required by TopologyManager.
+      profile_qos.name(this->name_.c_str());
+      participant_ = factory->create_participant(
+          domain_id, profile_qos, listener_,
+          eprosima::fastdds::dds::StatusMask::none());
+      if (participant_ == nullptr) {
+        AERROR << "Failed to create participant using XML profile '"
+               << profile_name << "', falling back to default QoS.";
       }
     } else {
-      AWARN << "Failed to load Fast-DDS XML profile: " << xml_profile
-            << ", falling back to default programmatic QoS.";
+      AERROR << "Fast-DDS participant XML profile '" << profile_name
+             << "' not found, falling back to default QoS.";
     }
   }
   if (participant_ == nullptr) {

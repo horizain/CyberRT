@@ -20,18 +20,23 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "cyber/message/payload_traits.h"
+#include "cyber/time/time.h"
 #include "cyber/transport/shm/futex_notifier.h"
 #include "cyber/transport/shm/posix_segment.h"
 #include "cyber/transport/shm/readable_info.h"
 #include "cyber/transport/shm/segment.h"
+#include "cyber/transport/shm/shm_conf.h"
 
 namespace apollo {
 namespace cyber {
 namespace transport {
+
+inline constexpr uint64_t kMaxLoanedPayloadBytes = 32ULL * 1024ULL * 1024ULL;
 
 /**
  * @brief RAII writable loan directly backed by a shared-memory Segment block.
@@ -43,10 +48,21 @@ namespace transport {
 template <message::ZeroCopyPod T>
 class LoanedMessage {
  public:
+  static_assert(sizeof(T) <= kMaxLoanedPayloadBytes,
+                "LoanedMessage<T> payload exceeds maximum SHM block size");
+
   LoanedMessage() = default;
 
   LoanedMessage(std::shared_ptr<Segment> segment, const WritableBlock& wb)
-      : segment_(std::move(segment)), wb_(wb), valid_(wb.buf != nullptr) {}
+      : segment_(std::move(segment)),
+        wb_(wb),
+        valid_(segment_ != nullptr && wb_.buf != nullptr &&
+               (reinterpret_cast<std::uintptr_t>(wb_.buf) % alignof(T) == 0)) {
+    if (!valid_ && segment_ != nullptr && wb_.buf != nullptr) {
+      segment_->ReleaseWrittenBlock(wb_);
+      wb_ = WritableBlock{};
+    }
+  }
 
   ~LoanedMessage() { Release(); }
 
@@ -73,12 +89,16 @@ class LoanedMessage {
     return *this;
   }
 
-  bool Valid() const { return valid_ && wb_.buf != nullptr; }
+  bool Valid() const { return valid_ && segment_ != nullptr && wb_.buf != nullptr; }
   explicit operator bool() const { return Valid(); }
 
-  T* get() { return valid_ ? reinterpret_cast<T*>(wb_.buf) : nullptr; }
+  bool BelongsTo(const std::shared_ptr<Segment>& seg) const {
+    return seg != nullptr && segment_.get() == seg.get();
+  }
+
+  T* get() { return Valid() ? reinterpret_cast<T*>(wb_.buf) : nullptr; }
   const T* get() const {
-    return valid_ ? reinterpret_cast<const T*>(wb_.buf) : nullptr;
+    return Valid() ? reinterpret_cast<const T*>(wb_.buf) : nullptr;
   }
   T& operator*() { return *get(); }
   const T& operator*() const { return *get(); }
@@ -98,11 +118,11 @@ class LoanedMessage {
 
   /**
    * @brief Commit payload size and release write lock, returning block index
-   *        for downstream notification.
+   *        for downstream notification (std::nullopt if invalid).
    */
-  uint32_t CommitAndRelease(uint64_t msg_size = sizeof(T)) {
-    if (!valid_ || !segment_) {
-      return 0;
+  std::optional<uint32_t> CommitAndRelease(uint64_t msg_size = sizeof(T)) {
+    if (!Valid()) {
+      return std::nullopt;
     }
     if (wb_.block != nullptr) {
       wb_.block->set_msg_size(msg_size);
@@ -128,10 +148,22 @@ class LoanedMessage {
 template <message::ZeroCopyPod T>
 class LoanedReadGuard {
  public:
+  static_assert(sizeof(T) <= kMaxLoanedPayloadBytes,
+                "LoanedReadGuard<T> payload exceeds maximum SHM block size");
+
   LoanedReadGuard() = default;
 
   LoanedReadGuard(std::shared_ptr<Segment> segment, const ReadableBlock& rb)
-      : segment_(std::move(segment)), rb_(rb), valid_(rb.buf != nullptr) {}
+      : segment_(std::move(segment)),
+        rb_(rb),
+        valid_(segment_ != nullptr && rb_.buf != nullptr &&
+               rb_.block != nullptr && rb_.block->msg_size() >= sizeof(T) &&
+               (reinterpret_cast<std::uintptr_t>(rb_.buf) % alignof(T) == 0)) {
+    if (!valid_ && segment_ != nullptr && rb_.buf != nullptr) {
+      segment_->ReleaseReadBlock(rb_);
+      rb_ = ReadableBlock{};
+    }
+  }
 
   ~LoanedReadGuard() { Release(); }
 
@@ -158,17 +190,17 @@ class LoanedReadGuard {
     return *this;
   }
 
-  bool Valid() const { return valid_ && rb_.buf != nullptr; }
+  bool Valid() const { return valid_ && segment_ != nullptr && rb_.buf != nullptr; }
   explicit operator bool() const { return Valid(); }
 
   const T* get() const {
-    return valid_ ? reinterpret_cast<const T*>(rb_.buf) : nullptr;
+    return Valid() ? reinterpret_cast<const T*>(rb_.buf) : nullptr;
   }
   const T& operator*() const { return *get(); }
   const T* operator->() const { return get(); }
   uint32_t block_index() const { return rb_.index; }
   uint64_t msg_size() const {
-    return (valid_ && rb_.block != nullptr) ? rb_.block->msg_size() : 0;
+    return (Valid() && rb_.block != nullptr) ? rb_.block->msg_size() : 0;
   }
 
   void Release() {
@@ -192,6 +224,9 @@ class LoanedReadGuard {
 template <message::ZeroCopyPod T>
 class ShmLoanChannel {
  public:
+  static_assert(sizeof(T) <= kMaxLoanedPayloadBytes,
+                "ShmLoanChannel<T> payload exceeds maximum SHM block size");
+
   explicit ShmLoanChannel(uint64_t channel_id, uint64_t host_id = 1)
       : channel_id_(channel_id),
         host_id_(host_id),
@@ -203,7 +238,11 @@ class ShmLoanChannel {
     } else {
       notifier_ = std::make_shared<FutexNotifier>("/cyber_futex_notifier_v11_v2");
     }
-    return notifier_ != nullptr;
+    if (!notifier_ || !notifier_->ok()) {
+      notifier_.reset();
+      return false;
+    }
+    return true;
   }
 
   void Shutdown() {
@@ -226,11 +265,15 @@ class ShmLoanChannel {
   }
 
   bool Publish(LoanedMessage<T>&& loaned) {
-    if (!loaned.Valid() || !notifier_) {
+    if (!loaned.Valid() || !notifier_ || !loaned.BelongsTo(segment_)) {
+      loaned.Release();
       return false;
     }
-    const uint32_t block_idx = loaned.CommitAndRelease(sizeof(T));
-    ReadableInfo info(host_id_, block_idx, channel_id_);
+    auto block_idx = loaned.CommitAndRelease(sizeof(T));
+    if (!block_idx.has_value()) {
+      return false;
+    }
+    ReadableInfo info(host_id_, *block_idx, channel_id_);
     return notifier_->Notify(info);
   }
 
@@ -238,19 +281,53 @@ class ShmLoanChannel {
     if (!notifier_ || !segment_) {
       return LoanedReadGuard<T>{};
     }
-    ReadableInfo info;
-    if (!notifier_->Listen(timeout_ms, &info)) {
-      return LoanedReadGuard<T>{};
+    const uint64_t start_ns = Time::MonoTime().ToNanosecond();
+    const uint64_t deadline_ns =
+        timeout_ms > 0
+            ? start_ns + static_cast<uint64_t>(timeout_ms) * 1000000ULL
+            : start_ns;
+
+    while (true) {
+      int rem_ms = 0;
+      if (timeout_ms > 0) {
+        const uint64_t now_ns = Time::MonoTime().ToNanosecond();
+        if (now_ns >= deadline_ns) {
+          return LoanedReadGuard<T>{};
+        }
+        rem_ms = static_cast<int>((deadline_ns - now_ns + 999999ULL) / 1000000ULL);
+        if (rem_ms <= 0) {
+          rem_ms = 1;
+        }
+      }
+
+      ReadableInfo info;
+      if (!notifier_->Listen(rem_ms, &info)) {
+        return LoanedReadGuard<T>{};
+      }
+      if (info.channel_id() != channel_id_) {
+        if (timeout_ms <= 0) {
+          continue;
+        }
+        continue;
+      }
+
+      ReadableBlock rb{};
+      rb.index = info.block_index();
+      if (!segment_->AcquireBlockToRead(&rb)) {
+        if (timeout_ms <= 0) {
+          return LoanedReadGuard<T>{};
+        }
+        continue;
+      }
+
+      LoanedReadGuard<T> guard(segment_, rb);
+      if (guard.Valid()) {
+        return guard;
+      }
+      if (timeout_ms <= 0) {
+        return LoanedReadGuard<T>{};
+      }
     }
-    if (info.channel_id() != channel_id_) {
-      return LoanedReadGuard<T>{};
-    }
-    ReadableBlock rb{};
-    rb.index = info.block_index();
-    if (!segment_->AcquireBlockToRead(&rb)) {
-      return LoanedReadGuard<T>{};
-    }
-    return LoanedReadGuard<T>(segment_, rb);
   }
 
   uint64_t channel_id() const { return channel_id_; }
