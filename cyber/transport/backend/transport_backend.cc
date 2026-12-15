@@ -151,7 +151,7 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
   if (so_path.empty()) {
     return false;
   }
-  void* raw_handle = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  void* raw_handle = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
   if (!raw_handle) {
     AERROR << "Failed to dlopen transport plugin " << so_path << ": "
            << ::dlerror();
@@ -255,6 +255,96 @@ void TransportRegistry::UnloadAllPlugins() {
     }
   }
   to_shutdown.clear();
+}
+
+
+HybridTransportRouter::HybridTransportRouter(std::string default_backend,
+                                             TransportRegistry* registry)
+    : registry_(registry ? registry : TransportRegistry::Instance()),
+      default_backend_(std::move(default_backend)) {}
+
+void HybridTransportRouter::SetDefaultBackend(const std::string& backend_name) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  default_backend_ = backend_name;
+}
+
+void HybridTransportRouter::AddRoute(const std::string& channel_prefix,
+                                     const std::string& backend_name) {
+  if (channel_prefix.empty() || backend_name.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  routes_[channel_prefix] = backend_name;
+}
+
+void HybridTransportRouter::RemoveRoute(const std::string& channel_prefix) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  routes_.erase(channel_prefix);
+}
+
+void HybridTransportRouter::ClearRoutes() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  routes_.clear();
+}
+
+std::string HybridTransportRouter::ResolveBackendName(
+    const std::string& channel) const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  std::string best = default_backend_;
+  size_t best_len = 0;
+  for (const auto& kv : routes_) {
+    const std::string& prefix = kv.first;
+    if (channel.size() >= prefix.size() &&
+        channel.compare(0, prefix.size(), prefix) == 0 &&
+        prefix.size() > best_len) {
+      best_len = prefix.size();
+      best = kv.second;
+    }
+  }
+  return best;
+}
+
+TransportBackendPtr HybridTransportRouter::ResolveBackend(
+    const std::string& channel) const {
+  const std::string name = ResolveBackendName(channel);
+  return registry_ ? registry_->GetBackend(name) : nullptr;
+}
+
+LoanedBuffer HybridTransportRouter::Loan(const std::string& channel,
+                                         size_t size) const {
+  auto b = ResolveBackend(channel);
+  return b ? b->Loan(channel, size) : LoanedBuffer{};
+}
+
+bool HybridTransportRouter::PublishLoaned(const std::string& channel,
+                                          LoanedBuffer&& buffer,
+                                          const MessageInfo& info) const {
+  auto b = ResolveBackend(channel);
+  if (!b) {
+    buffer.reset();
+    return false;
+  }
+  return b->PublishLoaned(channel, std::move(buffer), info);
+}
+
+bool HybridTransportRouter::Publish(const std::string& channel,
+                                    const void* data, size_t size,
+                                    const MessageInfo& info) const {
+  auto b = ResolveBackend(channel);
+  return b ? b->Publish(channel, data, size, info) : false;
+}
+
+bool HybridTransportRouter::Subscribe(const std::string& channel,
+                                      RawMessageCallback callback) const {
+  auto b = ResolveBackend(channel);
+  return b ? b->Subscribe(channel, std::move(callback)) : false;
+}
+
+void HybridTransportRouter::Unsubscribe(const std::string& channel) const {
+  auto b = ResolveBackend(channel);
+  if (b) {
+    b->Unsubscribe(channel);
+  }
 }
 
 }  // namespace transport

@@ -7,7 +7,7 @@ on:
     branches: [v11-dev]
 
 jobs:
-  build-and-test:
+  build-default:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -36,3 +36,31 @@ jobs:
           python3 cyber/benchmark/ci_gate.py \
             --bin build/default/bin/cyber/benchmark/cyber_v11_bench \
             --count 200 --bytes 65536 --max-p99-us 500 --max-rss-mb 64
+
+  build-edge-no-dds-and-plugins:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install minimal edge dependencies (zero FastDDS)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache \
+            libprotobuf-dev protobuf-compiler libprotoc-dev \
+            libgoogle-glog-dev libgflags-dev nlohmann-json3-dev \
+            uuid-dev libeigen3-dev libgtest-dev libgmock-dev \
+            libncurses-dev libzstd-dev liblz4-dev
+
+      - name: Configure & Build (edge-no-dds + ABI v2 plugins)
+        run: |
+          cmake -G Ninja -S . -B build/edge-plugins \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCYBER_ENABLE_DDS=OFF \
+            -DCYBER_ENABLE_ZENOH=ON \
+            -DCYBER_ENABLE_ICEORYX2=ON \
+            -DCYBER_BUILD_TESTS=ON
+          cmake --build build/edge-plugins -j$(nproc)
+
+      - name: Run CTest (edge-no-dds + plugin ABI v2 & HybridTransportRouter)
+        run: ctest --test-dir build/edge-plugins --output-on-failure
