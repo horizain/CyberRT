@@ -322,6 +322,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
   cyber_add_gtest(cyber_transport_loaned_message_test cyber/transport/shm/loaned_message_test.cc)
   cyber_add_gtest(cyber_record_mcap_test cyber/record/mcap_writer_test.cc)
+  cyber_add_gtest(cyber_ros2_jazzy_converters_test cyber/ros_bridge/jazzy_converters_test.cc)
   cyber_add_gtest(cyber_transport_plugin_dlopen_test plugins/plugin_dlopen_test.cc)
   add_dependencies(cyber_transport_plugin_dlopen_test cyber_transport_zenoh cyber_transport_iceoryx2)
   target_compile_definitions(cyber_transport_plugin_dlopen_test PRIVATE
