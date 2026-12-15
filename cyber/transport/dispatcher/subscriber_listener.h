@@ -17,6 +17,8 @@
 #ifndef CYBER_TRANSPORT_DISPATCHER_SUBSCRIBER_LISTENER_H_
 #define CYBER_TRANSPORT_DISPATCHER_SUBSCRIBER_LISTENER_H_
 
+#ifdef CYBER_ENABLE_DDS
+
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -61,5 +63,17 @@ class SubscriberListener : public eprosima::fastdds::dds::SubscriberListener {
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo
+
+
+#else  // !CYBER_ENABLE_DDS
+#include <functional>
+#include <memory>
+#include <string>
+#include "cyber/transport/message/message_info.h"
+namespace apollo { namespace cyber { namespace transport { namespace rtps {
+using subsciber_callback = std::function<void(
+    const std::shared_ptr<std::string>&, uint64_t, const MessageInfo&)>;
+} } } }
+#endif  // CYBER_ENABLE_DDS
 
 #endif  // CYBER_TRANSPORT_DISPATCHER_SUBSCRIBER_LISTENER_H_

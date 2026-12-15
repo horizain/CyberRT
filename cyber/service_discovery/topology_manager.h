@@ -67,8 +67,12 @@ class TopologyManager {
   using ChangeFunc = std::function<void(const ChangeMsg&)>;
   using ChangeConnection = base::Connection<const ChangeMsg&>;
   using ParticipantPtr = std::shared_ptr<transport::Participant>;
+#ifdef CYBER_ENABLE_DDS
   using PartNameContainer =
       std::map<eprosima::fastrtps::rtps::GUID_t, std::string>;
+#else
+  using PartNameContainer = std::map<std::string, std::string>;
+#endif
 
   virtual ~TopologyManager();
 
@@ -114,10 +118,12 @@ class TopologyManager {
   bool InitServiceManager();
 
   bool CreateParticipant();
+#ifdef CYBER_ENABLE_DDS
   void OnParticipantChange(
       const eprosima::fastrtps::rtps::ParticipantDiscoveryInfo& info);
   bool Convert(const eprosima::fastrtps::rtps::ParticipantDiscoveryInfo& info,
                ChangeMsg* change_msg);
+#endif
   bool ParseParticipantName(const std::string& participant_name,
                             std::string* host_name, int* process_id);
 

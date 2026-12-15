@@ -44,6 +44,7 @@ Manager::Manager()
 Manager::~Manager() { Shutdown(); }
 
 bool Manager::StartDiscovery(const ParticipantPtr& participant) {
+#ifdef CYBER_ENABLE_DDS
   if (participant == nullptr) {
     return false;
   }
@@ -57,6 +58,11 @@ bool Manager::StartDiscovery(const ParticipantPtr& participant) {
   }
   participant_ = participant;
   return true;
+#else
+  (void)participant;
+  is_discovery_started_.store(true);
+  return true;
+#endif
 }
 
 void Manager::StopDiscovery() {
@@ -117,16 +123,26 @@ void Manager::RemoveChangeListener(const ChangeConnection& conn) {
 }
 
 bool Manager::CreatePublisher(const ParticipantPtr& participant) {
+#ifdef CYBER_ENABLE_DDS
   publisher_ = participant->CreatePublisher(
       this->channel_name_, QosProfileConf::QOS_PROFILE_TOPO_CHANGE);
   return publisher_ != nullptr;
+#else
+  (void)participant;
+  return true;
+#endif
 }
 
 bool Manager::CreateSubscriber(const ParticipantPtr& participant) {
+#ifdef CYBER_ENABLE_DDS
   subscriber_ = participant->CreateSubscriber(
       this->channel_name_, QosProfileConf::QOS_PROFILE_TOPO_CHANGE,
       std::bind(&Manager::OnRemoteChange, this, std::placeholders::_1));
   return subscriber_ != nullptr;
+#else
+  (void)participant;
+  return true;
+#endif
 }
 
 bool Manager::NeedPublish(const ChangeMsg& msg) const {
@@ -172,7 +188,7 @@ bool Manager::Publish(const ChangeMsg& msg) {
     ADEBUG << "discovery is not started.";
     return false;
   }
-
+#ifdef CYBER_ENABLE_DDS
   apollo::cyber::transport::UnderlayMessage m;
   RETURN_VAL_IF(!message::SerializeToString(msg, &m.data()), false);
   {
@@ -182,6 +198,10 @@ bool Manager::Publish(const ChangeMsg& msg) {
     }
   }
   return true;
+#else
+  (void)msg;
+  return true;
+#endif
 }
 
 bool Manager::IsFromSameProcess(const ChangeMsg& msg) {

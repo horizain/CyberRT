@@ -25,8 +25,10 @@
 
 #include "cyber/base/macros.h"
 
+#ifdef CYBER_ENABLE_DDS
 #include "fastdds/dds/publisher/qos/PublisherQos.hpp"
 #include "fastdds/dds/subscriber/qos/SubscriberQos.hpp"
+#endif
 
 #include "cyber/proto/topology_change.pb.h"
 

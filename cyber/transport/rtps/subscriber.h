@@ -16,6 +16,8 @@
 #ifndef CYBER_TRANSPORT_RTPS_SUBSCRIBER_H
 #define CYBER_TRANSPORT_RTPS_SUBSCRIBER_H
 
+#ifdef CYBER_ENABLE_DDS
+
 #include <functional>
 #include <memory>
 #include <string>
@@ -71,5 +73,23 @@ class Subscriber {
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo
+
+
+#else  // !CYBER_ENABLE_DDS
+#include <memory>
+#include <string>
+#include "cyber/proto/qos_profile.pb.h"
+#include "cyber/transport/dispatcher/subscriber_listener.h"
+namespace apollo { namespace cyber { namespace transport {
+class Subscriber {
+ public:
+  Subscriber(const std::string&, const proto::QosProfile&, void* = nullptr,
+             const rtps::subsciber_callback& = nullptr) {}
+  virtual ~Subscriber() = default;
+  bool Init() { return false; }
+  void Shutdown() {}
+};
+} } }
+#endif  // CYBER_ENABLE_DDS
 
 #endif  // CYBER_TRANSPORT_RTPS_SUBSCRIBER_H

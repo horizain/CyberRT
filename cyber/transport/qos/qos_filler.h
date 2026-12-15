@@ -20,18 +20,21 @@
 #include <string>
 
 #include "cyber/base/macros.h"
+#include "cyber/proto/qos_profile.pb.h"
 
+#ifdef CYBER_ENABLE_DDS
 #include "fastdds/dds/publisher/qos/DataWriterQos.hpp"
 #include "fastdds/dds/publisher/qos/PublisherQos.hpp"
 #include "fastdds/dds/subscriber/qos/DataReaderQos.hpp"
 #include "fastdds/dds/subscriber/qos/SubscriberQos.hpp"
 #include "fastdds/dds/topic/qos/TopicQos.hpp"
-#include "cyber/proto/qos_profile.pb.h"
+#endif
 
 namespace apollo {
 namespace cyber {
 namespace transport {
 
+#ifdef CYBER_ENABLE_DDS
 class QosFiller {
  public:
   static bool FillInPubQos(const std::string& channel_name,
@@ -54,6 +57,9 @@ class QosFiller {
                              const proto::QosProfile& qos,
                              eprosima::fastdds::dds::TopicQos* topic_qos);
 };
+#else
+class QosFiller {};
+#endif
 
 }  // namespace transport
 }  // namespace cyber
