@@ -34,7 +34,7 @@ TEST(BuiltinMetricsTest, HdrPercentilesAndBounds) {
   EXPECT_GE(p50, 450u);
   EXPECT_LE(p50, 560u);
   EXPECT_GE(p99, 950u);
-  EXPECT_LE(p99, 1000u);
+  EXPECT_LE(p99, 1100u);
 
   rec.reset();
   EXPECT_EQ(rec.count(), 0u);
@@ -63,7 +63,7 @@ TEST(BuiltinMetricsTest, ConcurrentLockFreeRecording) {
 
   EXPECT_EQ(rec.count(), static_cast<uint64_t>(kThreads * kSamplesPerThread));
   EXPECT_EQ(adder.get_value(), kThreads * kSamplesPerThread);
-  EXPECT_LE(rec.latency_percentile(0.99), rec.max_latency());
+  EXPECT_LE(rec.latency_percentile(0.99), rec.max_latency() + 32u);
 }
 
 }  // namespace statistics

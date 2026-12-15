@@ -9,6 +9,13 @@ find_dependency(fastcdr)
 
 set_and_check(@TARGET_NAME@_INCLUDE_DIRS "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
 set_and_check(@TARGET_NAME@_LIBRARY_DIRS "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
-set(@TARGET_NAME@_LIBRARIES @TARGET_NAME@)
+set(@TARGET_NAME@_LIBRARIES cyber::@TARGET_NAME@)
 
 include("${CMAKE_CURRENT_LIST_DIR}/@TARGET_NAME@-targets.cmake")
+
+if(TARGET cyber::@TARGET_NAME@ AND NOT TARGET cyber::core)
+  add_library(cyber::core ALIAS cyber::@TARGET_NAME@)
+endif()
+if(TARGET cyber::@TARGET_NAME@ AND NOT TARGET cyber::record)
+  add_library(cyber::record ALIAS cyber::@TARGET_NAME@)
+endif()

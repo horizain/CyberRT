@@ -68,7 +68,7 @@ class MessageInfo {
   uint64_t channel_id_ = 0;
   uint64_t seq_num_ = 0;
   Identity spare_id_;
-  uint64_t send_time_;
+  uint64_t send_time_ = 0;
 };
 
 }  // namespace transport

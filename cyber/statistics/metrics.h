@@ -15,6 +15,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cmath>
 #include <limits>
 #include <string>
 
@@ -78,11 +79,6 @@ class BuiltinLatencyRecorder {
   BuiltinLatencyRecorder& operator<<(int64_t latency_us) {
     if (latency_us < 0) return *this;
     const uint64_t val = static_cast<uint64_t>(latency_us);
-    const size_t idx = ValueToBucket(val);
-    buckets_[idx].fetch_add(1, std::memory_order_relaxed);
-    count_.fetch_add(1, std::memory_order_relaxed);
-    sum_.fetch_add(val, std::memory_order_relaxed);
-
     uint64_t cur_max = max_.load(std::memory_order_relaxed);
     while (val > cur_max &&
            !max_.compare_exchange_weak(cur_max, val,
@@ -93,6 +89,10 @@ class BuiltinLatencyRecorder {
            !min_.compare_exchange_weak(cur_min, val,
                                        std::memory_order_relaxed)) {
     }
+    const size_t idx = ValueToBucket(val);
+    buckets_[idx].fetch_add(1, std::memory_order_release);
+    count_.fetch_add(1, std::memory_order_release);
+    sum_.fetch_add(val, std::memory_order_relaxed);
     return *this;
   }
 
@@ -114,19 +114,24 @@ class BuiltinLatencyRecorder {
 
   // ratio in [0.0, 1.0], e.g. 0.50, 0.99, 0.999
   uint64_t latency_percentile(double ratio) const {
-    const uint64_t total = count();
+    std::array<uint64_t, kTotalBuckets> snap{};
+    uint64_t total = 0;
+    for (size_t i = 0; i < kTotalBuckets; ++i) {
+      snap[i] = buckets_[i].load(std::memory_order_acquire);
+      total += snap[i];
+    }
     if (total == 0) return 0;
     const double clamped = std::clamp(ratio, 0.0, 1.0);
-    const uint64_t target =
-        std::max<uint64_t>(1, static_cast<uint64_t>(clamped * total));
+    const uint64_t target = std::max<uint64_t>(
+        1, static_cast<uint64_t>(std::ceil(clamped * static_cast<double>(total))));
     uint64_t acc = 0;
     for (size_t i = 0; i < kTotalBuckets; ++i) {
-      acc += buckets_[i].load(std::memory_order_relaxed);
+      acc += snap[i];
       if (acc >= target) {
-        return std::min(BucketUpperBound(i), max_latency());
+        return BucketUpperBound(i);
       }
     }
-    return max_latency();
+    return BucketUpperBound(kTotalBuckets - 1);
   }
 
   void reset() {
@@ -148,7 +153,7 @@ class BuiltinLatencyRecorder {
     }
     const unsigned msb = 63u - static_cast<unsigned>(std::countl_zero(val));
     const unsigned exp = msb - kSubBucketBits + 1;
-    if (exp >= kMaxExponent) {
+    if (exp > kMaxExponent) {
       return kTotalBuckets - 1;
     }
     const uint64_t sub = (val >> (msb - kSubBucketBits)) & (kSubBuckets - 1);

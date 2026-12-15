@@ -46,6 +46,22 @@ find_package(fastrtps REQUIRED)
 find_package(fastcdr REQUIRED)
 find_package(glog REQUIRED)
 find_package(Protobuf REQUIRED)
+find_program(CYBER_PROTOC_EXECUTABLE protoc)
+if(NOT CYBER_PROTOC_EXECUTABLE)
+  set(CYBER_PROTOC_EXECUTABLE $<TARGET_FILE:protobuf::protoc>)
+endif()
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES ${glog_INCLUDE_DIRS})
+check_cxx_source_compiles("
+  #include <glog/logging.h>
+  struct ProbeLogger : google::base::Logger {
+    void Write(bool, time_t, const char*, size_t) override {}
+    void Flush() override {}
+    uint32_t LogSize() override { return 0; }
+  };
+  int main() { return 0; }
+" CYBER_GLOG_WRITE_USES_SIZE_T)
+
 find_package(Eigen3 REQUIRED)
 
 pkg_check_modules(Uuid REQUIRED IMPORTED_TARGET uuid)
@@ -96,7 +112,7 @@ foreach(PROTO_FILE ${CYBER_PROTO_FILES})
   add_custom_command(
     OUTPUT "${OUT_CC}" "${OUT_H}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_DIR}"
-    COMMAND protobuf::protoc
+    COMMAND ${CYBER_PROTOC_EXECUTABLE}
             -I "${CMAKE_CURRENT_SOURCE_DIR}"
             --cpp_out "${CYBER_GENERATED_DIR}"
             "${PROTO_FILE}"
@@ -188,17 +204,23 @@ target_link_libraries(${TARGET_NAME}
   PUBLIC
     cyber_proto
     ${CYBER_GLOG_TARGET}
+    fastrtps
+    fastcdr
+    Threads::Threads
+  PRIVATE
     PkgConfig::Gflags
     ${CYBER_JSON_TARGET}
     PkgConfig::Uuid
     Eigen3::Eigen
-    fastrtps
-    fastcdr
-    Threads::Threads
     atomic
     ${CMAKE_DL_LIBS}
     rt
 )
+if(CYBER_GLOG_WRITE_USES_SIZE_T)
+  target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_GLOG_WRITE_LEN_TYPE=size_t)
+else()
+  target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_GLOG_WRITE_LEN_TYPE=int)
+endif()
 
 if(CYBER_USE_BVAR)
   target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_USE_BVAR=1)
