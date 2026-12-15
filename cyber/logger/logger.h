@@ -1,3 +1,6 @@
+#ifndef CYBER_GLOG_WRITE_LEN_TYPE
+#define CYBER_GLOG_WRITE_LEN_TYPE size_t
+#endif
 /******************************************************************************
  * Copyright 2018 The Apollo Authors. All Rights Reserved.
  *
@@ -30,7 +33,7 @@ class Logger : public google::base::Logger {
   explicit Logger(google::base::Logger* wrapped);
   ~Logger();
   void Write(bool force_flush, time_t timestamp, const char* message,
-             size_t message_len) override;
+             CYBER_GLOG_WRITE_LEN_TYPE message_len) override;
   void Flush() override;
   uint32_t LogSize() override;
 

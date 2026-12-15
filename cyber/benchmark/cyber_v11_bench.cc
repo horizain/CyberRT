@@ -107,6 +107,23 @@ int main(int argc, char** argv) {
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
   std::string payload(std::max<size_t>(payload_bytes, sizeof(uint64_t)), 'x');
+  // Warmup 20 frames
+  for (int w = 0; w < 20; ++w) {
+    apollo::cyber::transport::WritableBlock wb;
+    if (segment->AcquireBlockToWrite(payload.size(), &wb)) {
+      uint64_t now_ns = MonotonicNowNs();
+      std::memcpy(wb.buf, &now_ns, sizeof(uint64_t));
+      wb.block->set_msg_size(payload.size());
+      wb.block->set_msg_info_size(0);
+      segment->ReleaseWrittenBlock(wb);
+      notifier->Notify(apollo::cyber::transport::ReadableInfo(0, wb.index, channel_id));
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  latency.reset();
+  received.store(0, std::memory_order_release);
+  int actual_sent = 0;
   const uint64_t start_ns = MonotonicNowNs();
   for (int i = 0; i < count; ++i) {
     apollo::cyber::transport::WritableBlock wb;
@@ -120,6 +137,7 @@ int main(int argc, char** argv) {
 
       apollo::cyber::transport::ReadableInfo info(0, wb.index, channel_id);
       notifier->Notify(info);
+      ++actual_sent;
     }
     std::this_thread::sleep_for(std::chrono::microseconds(500));
   }
@@ -135,7 +153,7 @@ int main(int argc, char** argv) {
   std::cout << "{\n"
             << "  \"mode\": \"" << mode << "\",\n"
             << "  \"payload_bytes\": " << payload_bytes << ",\n"
-            << "  \"sent\": " << count << ",\n"
+            << "  \"sent\": " << actual_sent << ",\n"
             << "  \"received\": " << received.load() << ",\n"
             << "  \"elapsed_ms\": " << (static_cast<double>(elapsed_ns) / 1e6) << ",\n"
             << "  \"latency_us\": {\n"
