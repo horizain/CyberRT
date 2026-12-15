@@ -16,7 +16,9 @@
 
 #include "cyber/scheduler/policy/scheduler_choreography.h"
 
+#include <algorithm>
 #include <memory>
+#include <thread>
 #include <string>
 #include <utility>
 
@@ -82,10 +84,12 @@ SchedulerChoreography::SchedulerChoreography()
   if (proc_num_ == 0) {
     auto& global_conf = GlobalData::Instance()->Config();
     if (global_conf.has_scheduler_conf() &&
-        global_conf.scheduler_conf().has_default_proc_num()) {
+        global_conf.scheduler_conf().has_default_proc_num() &&
+        global_conf.scheduler_conf().default_proc_num() > 0) {
       proc_num_ = global_conf.scheduler_conf().default_proc_num();
     } else {
-      proc_num_ = 2;
+      const uint32_t hw = std::thread::hardware_concurrency();
+      proc_num_ = hw > 0 ? std::clamp<uint32_t>(hw, 2U, 8U) : 2U;
     }
     task_pool_size_ = proc_num_;
   }

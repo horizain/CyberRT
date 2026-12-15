@@ -17,9 +17,9 @@
 #ifndef CYBER_CROUTINE_ROUTINE_CONTEXT_H_
 #define CYBER_CROUTINE_ROUTINE_CONTEXT_H_
 
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 
 #include "cyber/common/log.h"
 
@@ -31,7 +31,10 @@ namespace apollo {
 namespace cyber {
 namespace croutine {
 
-constexpr size_t STACK_SIZE = 2 * 1024 * 1024;
+// CyberRT V11: default coroutine stack reduced from 2 MB to 256 KB with
+// mmap + mprotect(PROT_NONE) guard page; configurable via
+// CYBER_CROUTINE_STACK_SIZE_KB (64..8192).
+constexpr size_t STACK_SIZE = 256 * 1024;
 #if defined __aarch64__
 constexpr size_t REGISTERS_SIZE = 160;
 #else
@@ -39,9 +42,23 @@ constexpr size_t REGISTERS_SIZE = 56;
 #endif
 
 typedef void (*func)(void*);
+
+size_t ResolveDefaultStackSize();
+
 struct RoutineContext {
-  char stack[STACK_SIZE];
+  RoutineContext();
+  explicit RoutineContext(size_t requested_stack_size);
+  ~RoutineContext();
+
+  RoutineContext(const RoutineContext&) = delete;
+  RoutineContext& operator=(const RoutineContext&) = delete;
+
+  char* stack = nullptr;
   char* sp = nullptr;
+  size_t stack_size = 0;
+  void* mmap_base = nullptr;
+  size_t mmap_size = 0;
+  bool has_guard_page = false;
 #if defined __aarch64__
 } __attribute__((aligned(16)));
 #else

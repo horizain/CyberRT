@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <thread>
 #include <utility>
 
 #include "cyber/common/environment.h"
@@ -65,10 +66,12 @@ SchedulerClassic::SchedulerClassic() {
   } else {
     // if do not set default_proc_num in scheduler conf
     // give a default value
-    uint32_t proc_num = 2;
+    const uint32_t hw = std::thread::hardware_concurrency();
+    uint32_t proc_num = hw > 0 ? std::clamp<uint32_t>(hw, 2U, 8U) : 2U;
     auto& global_conf = GlobalData::Instance()->Config();
     if (global_conf.has_scheduler_conf() &&
-        global_conf.scheduler_conf().has_default_proc_num()) {
+        global_conf.scheduler_conf().has_default_proc_num() &&
+        global_conf.scheduler_conf().default_proc_num() > 0) {
       proc_num = global_conf.scheduler_conf().default_proc_num();
     }
     task_pool_size_ = proc_num;

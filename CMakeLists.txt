@@ -290,6 +290,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_statistics_metrics_test cyber/statistics/metrics_test.cc)
   cyber_add_gtest(cyber_transport_futex_recovery_test cyber/transport/shm/futex_recovery_test.cc)
   cyber_add_gtest(cyber_transport_arena_safety_test cyber/transport/shm/arena_safety_test.cc)
+  cyber_add_gtest(cyber_scheduler_rt_test cyber/scheduler/rt_scheduler_test.cc)
 endif()
 
 # -----------------------------------------------------------------------------
