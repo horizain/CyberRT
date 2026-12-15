@@ -15,6 +15,7 @@ endif()
 
 option(CYBER_BUILD_TESTS "Build CyberRT unit tests and register with CTest" ON)
 option(CYBER_BUILD_TOOLS "Build CyberRT CLI tools (cyber_monitor, cyber_recorder)" ON)
+option(CYBER_BUILD_BENCHMARK "Build CyberRT V11 benchmark suite" ON)
 option(CYBER_BUILD_EXAMPLES "Build CyberRT examples" ON)
 option(CYBER_BUILD_PYTHON "Build CyberRT Python bindings" OFF)
 option(CYBER_BUILD_ROS_BRIDGE "Build CyberRT ROS bridge" OFF)
@@ -228,6 +229,10 @@ endif()
 
 if(CYBER_BUILD_TOOLS)
   add_subdirectory(cyber/tools)
+endif()
+
+if(CYBER_BUILD_BENCHMARK)
+  add_subdirectory(cyber/benchmark)
 endif()
 
 # -----------------------------------------------------------------------------
