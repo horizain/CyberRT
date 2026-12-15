@@ -12,6 +12,10 @@ find_package(tf2_msgs REQUIRED)
 # Optional PROJ for legacy GNSS/UTM converters
 find_package(PROJ QUIET)
 
+if(NOT CYBER_PROTOC_EXECUTABLE)
+  find_program(CYBER_PROTOC_EXECUTABLE NAMES protoc REQUIRED)
+endif()
+
 # Pure C++20 Jazzy converter header library
 add_library(cyber_ros2_jazzy_converters INTERFACE)
 target_include_directories(cyber_ros2_jazzy_converters INTERFACE
@@ -24,6 +28,11 @@ target_compile_definitions(cyber_ros2_jazzy_converters INTERFACE
 target_link_libraries(cyber_ros2_jazzy_converters INTERFACE
   cyber::core
   rclcpp::rclcpp
+  ${std_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  ${sensor_msgs_TARGETS}
+  ${nav_msgs_TARGETS}
+  ${tf2_msgs_TARGETS}
 )
 
 # Generate ros_bridge proto headers if protoc is available
@@ -37,14 +46,15 @@ foreach(PROTO_FILE ${ROS_BRIDGE_PROTOS})
   set(PB_H  "${ROS_BRIDGE_PROTO_GEN_DIR}/cyber/ros_bridge/proto/${PROTO_NAME}.pb.h")
   add_custom_command(
     OUTPUT "${PB_CC}" "${PB_H}"
-    COMMAND ${CYBER_PROTOC_EXECUTABLE}
-      --cpp_out=${ROS_BRIDGE_PROTO_GEN_DIR}
-      -I${CMAKE_SOURCE_DIR}
+    COMMAND "${CYBER_PROTOC_EXECUTABLE}"
+      "--cpp_out=${ROS_BRIDGE_PROTO_GEN_DIR}"
+      "-I${CMAKE_SOURCE_DIR}"
       "${PROTO_FILE}"
     DEPENDS "${PROTO_FILE}"
     COMMENT "Generating ROS 2 bridge proto ${PROTO_NAME}"
+    VERBATIM
   )
-  list(APPEND ROS_BRIDGE_PROTO_SRCS "${PB_CC}")
+  list(APPEND ROS_BRIDGE_PROTO_SRCS "${PB_CC}" "${PB_H}")
 endforeach()
 
 add_executable(ros_bridge
@@ -62,6 +72,7 @@ target_include_directories(ros_bridge PRIVATE
 target_link_libraries(ros_bridge PRIVATE
   cyber::core
   cyber_ros2_jazzy_converters
+  PkgConfig::Gflags
   rclcpp::rclcpp
   ${std_msgs_TARGETS}
   ${geometry_msgs_TARGETS}

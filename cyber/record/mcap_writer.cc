@@ -16,14 +16,18 @@
 
 #include "cyber/record/mcap_writer.h"
 
+#include <google/protobuf/descriptor.pb.h>
 #include <lz4frame.h>
 #include <zstd.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 
+#include "cyber/proto/proto_desc.pb.h"
 #include "cyber/record/record_reader.h"
 
 namespace apollo {
@@ -43,6 +47,10 @@ constexpr uint8_t kOpMessage = 0x05;
 constexpr uint8_t kOpChunk = 0x06;
 constexpr uint8_t kOpStatistics = 0x0B;
 constexpr uint8_t kOpDataEnd = 0x0F;
+
+// Hard upper bound on decompressed chunk size (256 MiB) to prevent OOM DoS
+// from crafted/corrupted MCAP chunk headers.
+constexpr uint64_t kMaxChunkUncompressedSize = 256ULL * 1024 * 1024;
 
 const std::array<uint32_t, 256>& GetCrc32Table() {
   static const std::array<uint32_t, 256> kTable = []() {
@@ -89,7 +97,7 @@ void AppendRecord(std::vector<uint8_t>* out, uint8_t opcode,
 }
 
 bool ReadU16(const uint8_t* p, std::size_t len, std::size_t* off, uint16_t* v) {
-  if (*off + 2 > len) return false;
+  if (len - *off < 2) return false;
   *v = static_cast<uint16_t>(p[*off]) |
        (static_cast<uint16_t>(p[*off + 1]) << 8);
   *off += 2;
@@ -97,7 +105,7 @@ bool ReadU16(const uint8_t* p, std::size_t len, std::size_t* off, uint16_t* v) {
 }
 
 bool ReadU32(const uint8_t* p, std::size_t len, std::size_t* off, uint32_t* v) {
-  if (*off + 4 > len) return false;
+  if (len - *off < 4) return false;
   *v = static_cast<uint32_t>(p[*off]) |
        (static_cast<uint32_t>(p[*off + 1]) << 8) |
        (static_cast<uint32_t>(p[*off + 2]) << 16) |
@@ -107,7 +115,7 @@ bool ReadU32(const uint8_t* p, std::size_t len, std::size_t* off, uint32_t* v) {
 }
 
 bool ReadU64(const uint8_t* p, std::size_t len, std::size_t* off, uint64_t* v) {
-  if (*off + 8 > len) return false;
+  if (len - *off < 8) return false;
   uint64_t acc = 0;
   for (int i = 0; i < 8; ++i) {
     acc |= static_cast<uint64_t>(p[*off + i]) << (i * 8);
@@ -121,10 +129,54 @@ bool ReadString(const uint8_t* p, std::size_t len, std::size_t* off,
                 std::string* s) {
   uint32_t n = 0;
   if (!ReadU32(p, len, off, &n)) return false;
-  if (*off + n > len) return false;
+  if (static_cast<std::size_t>(n) > len - *off) return false;
   s->assign(reinterpret_cast<const char*>(p + *off), n);
   *off += n;
   return true;
+}
+
+void CollectProtoDescFiles(const apollo::cyber::proto::ProtoDesc& desc,
+                           std::unordered_set<std::string>* seen,
+                           google::protobuf::FileDescriptorSet* fds) {
+  for (int i = 0; i < desc.dependencies_size(); ++i) {
+    CollectProtoDescFiles(desc.dependencies(i), seen, fds);
+  }
+  if (!desc.has_desc() || desc.desc().empty()) {
+    return;
+  }
+  google::protobuf::FileDescriptorProto fdp;
+  if (!fdp.ParseFromString(desc.desc()) || fdp.name().empty()) {
+    return;
+  }
+  if (seen->insert(fdp.name()).second) {
+    *fds->add_file() = std::move(fdp);
+  }
+}
+
+// Convert an Apollo ProtoDesc tree into a standard Protobuf FileDescriptorSet
+// (as required by the MCAP "protobuf" schema encoding for Foxglove Studio).
+// If |raw| is already a valid FileDescriptorSet, pass it through verbatim.
+bool ProtoDescToFileDescriptorSet(const std::string& raw,
+                                  std::string* out_fds) {
+  if (raw.empty() || !out_fds) {
+    return false;
+  }
+  apollo::cyber::proto::ProtoDesc root;
+  if (root.ParseFromString(raw)) {
+    google::protobuf::FileDescriptorSet fds;
+    std::unordered_set<std::string> seen;
+    CollectProtoDescFiles(root, &seen, &fds);
+    if (fds.file_size() > 0) {
+      return fds.SerializeToString(out_fds);
+    }
+  }
+  google::protobuf::FileDescriptorSet direct_fds;
+  if (direct_fds.ParseFromString(raw) && direct_fds.file_size() > 0 &&
+      !direct_fds.file(0).name().empty()) {
+    *out_fds = raw;
+    return true;
+  }
+  return false;
 }
 
 std::vector<uint8_t> EncodeSchemaBody(const McapSchema& schema) {
@@ -208,11 +260,18 @@ bool CompressBuffer(McapCompression comp, const std::vector<uint8_t>& in,
 }
 
 bool DecompressBuffer(const std::string& comp_name, const uint8_t* in,
-                      std::size_t in_len, std::size_t expected_size,
+                      std::size_t in_len, uint64_t expected_size_u64,
                       std::vector<uint8_t>* out) {
+  if (expected_size_u64 > kMaxChunkUncompressedSize) {
+    return false;
+  }
+  const std::size_t expected_size = static_cast<std::size_t>(expected_size_u64);
   if (comp_name.empty()) {
+    if (in_len != expected_size) {
+      return false;
+    }
     out->assign(in, in + in_len);
-    return out->size() == expected_size;
+    return true;
   }
   if (comp_name == "zstd") {
     out->resize(expected_size);
@@ -228,6 +287,7 @@ bool DecompressBuffer(const std::string& comp_name, const uint8_t* in,
     size_t src_off = 0;
     size_t dst_off = 0;
     bool ok = true;
+    bool frame_done = false;
     while (src_off < in_len && dst_off <= expected_size) {
       size_t src_sz = in_len - src_off;
       size_t dst_sz = expected_size - dst_off;
@@ -240,6 +300,7 @@ bool DecompressBuffer(const std::string& comp_name, const uint8_t* in,
       src_off += src_sz;
       dst_off += dst_sz;
       if (ret == 0) {
+        frame_done = true;
         break;
       }
       if (src_sz == 0 && dst_sz == 0) {
@@ -248,7 +309,7 @@ bool DecompressBuffer(const std::string& comp_name, const uint8_t* in,
       }
     }
     LZ4F_freeDecompressionContext(dctx);
-    return ok && dst_off == expected_size;
+    return ok && frame_done && dst_off == expected_size && src_off == in_len;
   }
   return false;
 }
@@ -553,7 +614,13 @@ bool McapWriter::Close() {
   }
 
   out_.flush();
+  if (!out_.good()) {
+    ok = false;
+  }
   out_.close();
+  if (out_.fail()) {
+    ok = false;
+  }
   is_open_ = false;
   return ok;
 }
@@ -562,40 +629,46 @@ bool McapReader::ParseInnerRecords(const uint8_t* data, std::size_t len,
                                    std::string* error) {
   std::size_t pos = 0;
   while (pos < len) {
-    if (pos + 9 > len) {
+    if (len - pos < 9) {
       if (error) *error = "truncated inner record header";
       return false;
     }
     const uint8_t op = data[pos++];
     uint64_t rlen = 0;
-    if (!ReadU64(data, len, &pos, &rlen) || pos + rlen > len) {
+    if (!ReadU64(data, len, &pos, &rlen) || rlen > len - pos) {
       if (error) *error = "truncated inner record body";
       return false;
     }
+    const std::size_t rlen_sz = static_cast<std::size_t>(rlen);
     const uint8_t* body = data + pos;
     std::size_t boff = 0;
     if (op == kOpSchema) {
       McapSchema s;
-      if (!ReadU16(body, rlen, &boff, &s.id) ||
-          !ReadString(body, rlen, &boff, &s.name) ||
-          !ReadString(body, rlen, &boff, &s.encoding) ||
-          !ReadString(body, rlen, &boff, &s.data)) {
+      if (!ReadU16(body, rlen_sz, &boff, &s.id) ||
+          !ReadString(body, rlen_sz, &boff, &s.name) ||
+          !ReadString(body, rlen_sz, &boff, &s.encoding) ||
+          !ReadString(body, rlen_sz, &boff, &s.data)) {
         if (error) *error = "invalid Schema record";
+        return false;
+      }
+      if (s.id == 0) {
+        if (error) *error = "invalid Schema record: id 0 is reserved";
         return false;
       }
       schemas_[s.id] = std::move(s);
     } else if (op == kOpChannel) {
       McapChannel c;
       uint32_t meta_len = 0;
-      if (!ReadU16(body, rlen, &boff, &c.id) ||
-          !ReadU16(body, rlen, &boff, &c.schema_id) ||
-          !ReadString(body, rlen, &boff, &c.topic) ||
-          !ReadString(body, rlen, &boff, &c.message_encoding) ||
-          !ReadU32(body, rlen, &boff, &meta_len) || boff + meta_len > rlen) {
+      if (!ReadU16(body, rlen_sz, &boff, &c.id) ||
+          !ReadU16(body, rlen_sz, &boff, &c.schema_id) ||
+          !ReadString(body, rlen_sz, &boff, &c.topic) ||
+          !ReadString(body, rlen_sz, &boff, &c.message_encoding) ||
+          !ReadU32(body, rlen_sz, &boff, &meta_len) ||
+          static_cast<std::size_t>(meta_len) > rlen_sz - boff) {
         if (error) *error = "invalid Channel record";
         return false;
       }
-      const std::size_t meta_end = boff + meta_len;
+      const std::size_t meta_end = boff + static_cast<std::size_t>(meta_len);
       while (boff < meta_end) {
         std::string k, v;
         if (!ReadString(body, meta_end, &boff, &k) ||
@@ -608,17 +681,17 @@ bool McapReader::ParseInnerRecords(const uint8_t* data, std::size_t len,
       channels_[c.id] = std::move(c);
     } else if (op == kOpMessage) {
       McapMessage m;
-      if (!ReadU16(body, rlen, &boff, &m.channel_id) ||
-          !ReadU32(body, rlen, &boff, &m.sequence) ||
-          !ReadU64(body, rlen, &boff, &m.log_time) ||
-          !ReadU64(body, rlen, &boff, &m.publish_time)) {
+      if (!ReadU16(body, rlen_sz, &boff, &m.channel_id) ||
+          !ReadU32(body, rlen_sz, &boff, &m.sequence) ||
+          !ReadU64(body, rlen_sz, &boff, &m.log_time) ||
+          !ReadU64(body, rlen_sz, &boff, &m.publish_time)) {
         if (error) *error = "invalid Message record";
         return false;
       }
-      m.data.assign(reinterpret_cast<const char*>(body + boff), rlen - boff);
+      m.data.assign(reinterpret_cast<const char*>(body + boff), rlen_sz - boff);
       messages_.push_back(std::move(m));
     }
-    pos += rlen;
+    pos += rlen_sz;
   }
   return true;
 }
@@ -660,32 +733,54 @@ bool McapReader::OpenAndReadAll(const std::string& file_path,
   std::size_t pos = 8;
   const std::size_t end_pos = buf.size() - 8;
   bool in_summary = false;
+  bool has_header = false;
+  bool has_data_end = false;
+  bool has_footer = false;
+  bool is_first_record = true;
   uint64_t summary_start = 0;
 
   while (pos < end_pos) {
-    if (pos + 9 > end_pos) {
+    if (has_footer) {
+      if (error) *error = "unexpected trailing record after Footer";
+      return false;
+    }
+    if (end_pos - pos < 9) {
       if (error) *error = "truncated record header";
       return false;
     }
     const std::size_t rec_start = pos;
     const uint8_t op = buf[pos++];
     uint64_t rlen = 0;
-    if (!ReadU64(buf.data(), end_pos, &pos, &rlen) || pos + rlen > end_pos) {
+    if (!ReadU64(buf.data(), end_pos, &pos, &rlen) || rlen > end_pos - pos) {
       if (error) *error = "truncated record body";
       return false;
     }
+    const std::size_t rlen_sz = static_cast<std::size_t>(rlen);
     const uint8_t* body = buf.data() + pos;
     std::size_t boff = 0;
 
+    if (is_first_record) {
+      if (op != kOpHeader) {
+        if (error) *error = "first MCAP record must be Header";
+        return false;
+      }
+      is_first_record = false;
+    }
+
     if (op == kOpHeader) {
-      if (!ReadString(body, rlen, &boff, &profile_) ||
-          !ReadString(body, rlen, &boff, &library_)) {
+      if (has_header) {
+        if (error) *error = "duplicate Header record";
+        return false;
+      }
+      if (!ReadString(body, rlen_sz, &boff, &profile_) ||
+          !ReadString(body, rlen_sz, &boff, &library_)) {
         if (error) *error = "invalid Header";
         return false;
       }
+      has_header = true;
     } else if (op == kOpSchema || op == kOpChannel || op == kOpMessage) {
       if (!in_summary) {
-        if (!ParseInnerRecords(buf.data() + rec_start, 9 + rlen, error)) {
+        if (!ParseInnerRecords(buf.data() + rec_start, 9 + rlen_sz, error)) {
           return false;
         }
       }
@@ -693,17 +788,23 @@ bool McapReader::OpenAndReadAll(const std::string& file_path,
       uint64_t t_start = 0, t_end = 0, uncomp_size = 0, rec_len = 0;
       uint32_t uncomp_crc = 0;
       std::string comp;
-      if (!ReadU64(body, rlen, &boff, &t_start) ||
-          !ReadU64(body, rlen, &boff, &t_end) ||
-          !ReadU64(body, rlen, &boff, &uncomp_size) ||
-          !ReadU32(body, rlen, &boff, &uncomp_crc) ||
-          !ReadString(body, rlen, &boff, &comp) ||
-          !ReadU64(body, rlen, &boff, &rec_len) || boff + rec_len > rlen) {
+      if (!ReadU64(body, rlen_sz, &boff, &t_start) ||
+          !ReadU64(body, rlen_sz, &boff, &t_end) ||
+          !ReadU64(body, rlen_sz, &boff, &uncomp_size) ||
+          !ReadU32(body, rlen_sz, &boff, &uncomp_crc) ||
+          !ReadString(body, rlen_sz, &boff, &comp) ||
+          !ReadU64(body, rlen_sz, &boff, &rec_len) ||
+          rec_len > rlen_sz - boff) {
         if (error) *error = "invalid Chunk record";
         return false;
       }
+      if (uncomp_size > kMaxChunkUncompressedSize) {
+        if (error) *error = "chunk uncompressed_size exceeds safety limit";
+        return false;
+      }
       std::vector<uint8_t> raw;
-      if (!DecompressBuffer(comp, body + boff, rec_len, uncomp_size, &raw)) {
+      if (!DecompressBuffer(comp, body + boff, static_cast<std::size_t>(rec_len),
+                            uncomp_size, &raw)) {
         if (error) *error = "chunk decompression failed for codec: " + comp;
         return false;
       }
@@ -718,7 +819,7 @@ bool McapReader::OpenAndReadAll(const std::string& file_path,
       }
     } else if (op == kOpDataEnd) {
       uint32_t expected_crc = 0;
-      if (!ReadU32(body, rlen, &boff, &expected_crc)) {
+      if (!ReadU32(body, rlen_sz, &boff, &expected_crc)) {
         if (error) *error = "invalid DataEnd";
         return false;
       }
@@ -730,22 +831,24 @@ bool McapReader::OpenAndReadAll(const std::string& file_path,
         return false;
       }
       in_summary = true;
-      summary_start = pos + rlen;
+      has_data_end = true;
+      summary_start = pos + rlen_sz;
     } else if (op == kOpStatistics) {
       uint32_t map_len = 0;
-      if (!ReadU64(body, rlen, &boff, &stats_.message_count) ||
-          !ReadU16(body, rlen, &boff, &stats_.schema_count) ||
-          !ReadU32(body, rlen, &boff, &stats_.channel_count) ||
-          !ReadU32(body, rlen, &boff, &stats_.attachment_count) ||
-          !ReadU32(body, rlen, &boff, &stats_.metadata_count) ||
-          !ReadU32(body, rlen, &boff, &stats_.chunk_count) ||
-          !ReadU64(body, rlen, &boff, &stats_.message_start_time) ||
-          !ReadU64(body, rlen, &boff, &stats_.message_end_time) ||
-          !ReadU32(body, rlen, &boff, &map_len) || boff + map_len > rlen) {
+      if (!ReadU64(body, rlen_sz, &boff, &stats_.message_count) ||
+          !ReadU16(body, rlen_sz, &boff, &stats_.schema_count) ||
+          !ReadU32(body, rlen_sz, &boff, &stats_.channel_count) ||
+          !ReadU32(body, rlen_sz, &boff, &stats_.attachment_count) ||
+          !ReadU32(body, rlen_sz, &boff, &stats_.metadata_count) ||
+          !ReadU32(body, rlen_sz, &boff, &stats_.chunk_count) ||
+          !ReadU64(body, rlen_sz, &boff, &stats_.message_start_time) ||
+          !ReadU64(body, rlen_sz, &boff, &stats_.message_end_time) ||
+          !ReadU32(body, rlen_sz, &boff, &map_len) ||
+          static_cast<std::size_t>(map_len) > rlen_sz - boff) {
         if (error) *error = "invalid Statistics";
         return false;
       }
-      const std::size_t map_end = boff + map_len;
+      const std::size_t map_end = boff + static_cast<std::size_t>(map_len);
       while (boff < map_end) {
         uint16_t cid = 0;
         uint64_t cnt = 0;
@@ -757,19 +860,27 @@ bool McapReader::OpenAndReadAll(const std::string& file_path,
         stats_.channel_message_counts[cid] = cnt;
       }
     } else if (op == kOpFooter) {
+      if (rlen_sz != 20) {
+        if (error) *error = "invalid Footer length (must be 20 bytes)";
+        return false;
+      }
       uint64_t f_summary_start = 0, f_summary_off_start = 0;
       uint32_t f_summary_crc = 0;
-      if (!ReadU64(body, rlen, &boff, &f_summary_start) ||
-          !ReadU64(body, rlen, &boff, &f_summary_off_start) ||
-          !ReadU32(body, rlen, &boff, &f_summary_crc)) {
+      if (!ReadU64(body, rlen_sz, &boff, &f_summary_start) ||
+          !ReadU64(body, rlen_sz, &boff, &f_summary_off_start) ||
+          !ReadU32(body, rlen_sz, &boff, &f_summary_crc)) {
         if (error) *error = "invalid Footer";
         return false;
       }
-      if (f_summary_start > 0 && f_summary_start <= rec_start) {
+      if (f_summary_start > rec_start) {
+        if (error) *error = "Footer summary_start exceeds Footer offset";
+        return false;
+      }
+      if (f_summary_start > 0) {
         const std::size_t crc_end = rec_start + 9 + 16;
         const uint32_t calc = McapCrc32Final(McapCrc32Update(
             0xFFFFFFFFu, buf.data() + f_summary_start,
-            crc_end - f_summary_start));
+            crc_end - static_cast<std::size_t>(f_summary_start)));
         footer_crc_valid_ = (f_summary_crc == 0 || calc == f_summary_crc);
       } else {
         footer_crc_valid_ = (f_summary_crc == 0);
@@ -778,12 +889,19 @@ bool McapReader::OpenAndReadAll(const std::string& file_path,
         if (error) *error = "Footer summary CRC32 mismatch";
         return false;
       }
+      has_footer = true;
     }
 
-    pos += rlen;
+    pos += rlen_sz;
   }
 
   (void)summary_start;
+  if (!has_header || !has_data_end || !has_footer) {
+    if (error) {
+      *error = "incomplete MCAP file: missing mandatory Header/DataEnd/Footer";
+    }
+    return false;
+  }
   return true;
 }
 
@@ -803,6 +921,13 @@ bool ConvertRecordToMcap(const std::string& record_path,
     return false;
   }
 
+  auto fail_and_cleanup = [&](const std::string& msg) {
+    if (error) *error = msg;
+    writer.Close();
+    std::remove(mcap_path.c_str());
+    return false;
+  };
+
   std::unordered_map<std::string, uint16_t> schema_ids;
   std::unordered_map<std::string, uint16_t> channel_ids;
   std::unordered_map<uint16_t, uint32_t> channel_seq;
@@ -810,23 +935,27 @@ bool ConvertRecordToMcap(const std::string& record_path,
   const auto channels = reader.GetChannelList();
   for (const auto& topic : channels) {
     const std::string msg_type = reader.GetMessageType(topic);
-    const std::string proto_desc = reader.GetProtoDesc(topic);
+    const std::string raw_desc = reader.GetProtoDesc(topic);
+    std::string fds_bytes;
+    ProtoDescToFileDescriptorSet(raw_desc, &fds_bytes);
+
     uint16_t sid = 0;
-    auto sit = schema_ids.find(msg_type);
-    if (sit != schema_ids.end()) {
-      sid = sit->second;
-    } else {
-      sid = writer.AddSchema(msg_type, "protobuf", proto_desc);
-      if (sid == 0) {
-        if (error) *error = "failed to write schema for " + msg_type;
-        return false;
+    if (!msg_type.empty() && !fds_bytes.empty()) {
+      const std::string schema_key = msg_type + '\0' + fds_bytes;
+      auto sit = schema_ids.find(schema_key);
+      if (sit != schema_ids.end()) {
+        sid = sit->second;
+      } else {
+        sid = writer.AddSchema(msg_type, "protobuf", fds_bytes);
+        if (sid == 0) {
+          return fail_and_cleanup("failed to write schema for " + msg_type);
+        }
+        schema_ids[schema_key] = sid;
       }
-      schema_ids[msg_type] = sid;
     }
     const uint16_t cid = writer.AddChannel(topic, "protobuf", sid);
     if (cid == 0) {
-      if (error) *error = "failed to write channel for " + topic;
-      return false;
+      return fail_and_cleanup("failed to write channel for " + topic);
     }
     channel_ids[topic] = cid;
   }
@@ -837,8 +966,8 @@ bool ConvertRecordToMcap(const std::string& record_path,
     if (cit == channel_ids.end()) {
       const uint16_t cid = writer.AddChannel(msg.channel_name, "protobuf", 0);
       if (cid == 0) {
-        if (error) *error = "failed to add dynamic channel " + msg.channel_name;
-        return false;
+        return fail_and_cleanup("failed to add dynamic channel " +
+                                msg.channel_name);
       }
       cit = channel_ids.emplace(msg.channel_name, cid).first;
     }
@@ -846,12 +975,13 @@ bool ConvertRecordToMcap(const std::string& record_path,
     const uint32_t seq = ++channel_seq[cid];
     if (!writer.WriteMessage(cid, seq, msg.time, msg.time, msg.content.data(),
                              msg.content.size())) {
-      if (error) *error = "failed to write MCAP message on " + msg.channel_name;
-      return false;
+      return fail_and_cleanup("failed to write MCAP message on " +
+                              msg.channel_name);
     }
   }
 
   if (!writer.Close()) {
+    std::remove(mcap_path.c_str());
     if (error) *error = "failed to finalize MCAP file";
     return false;
   }
