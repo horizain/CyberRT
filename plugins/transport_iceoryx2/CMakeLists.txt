@@ -13,9 +13,17 @@ target_link_libraries(cyber_transport_iceoryx2
     cyber::core
 )
 
+set_target_properties(cyber_transport_iceoryx2 PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  INSTALL_RPATH "$ORIGIN;$ORIGIN/.."
+  INSTALL_RPATH_USE_LINK_PATH TRUE
+)
+
 if(iceoryx2-cxx_FOUND)
   target_compile_definitions(cyber_transport_iceoryx2 PRIVATE CYBER_HAS_ICEORYX2=1)
   target_link_libraries(cyber_transport_iceoryx2 PRIVATE iceoryx2-cxx::static-lib-cxx)
+  target_link_options(cyber_transport_iceoryx2 PRIVATE -Wl,--exclude-libs,ALL)
   message(STATUS "CyberRT iceoryx2 plugin: linked against iceoryx2-cxx")
 else()
   message(STATUS "CyberRT iceoryx2 plugin: iceoryx2-cxx not found, building pure C++20 SHM-compatible plugin shim")

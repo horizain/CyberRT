@@ -13,6 +13,13 @@ target_link_libraries(cyber_transport_zenoh
     cyber::core
 )
 
+set_target_properties(cyber_transport_zenoh PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  INSTALL_RPATH "$ORIGIN;$ORIGIN/.."
+  INSTALL_RPATH_USE_LINK_PATH TRUE
+)
+
 if(zenohc_FOUND)
   target_compile_definitions(cyber_transport_zenoh PRIVATE CYBER_HAS_ZENOHC=1)
   target_link_libraries(cyber_transport_zenoh PRIVATE zenohc::lib)
