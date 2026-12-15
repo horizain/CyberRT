@@ -21,6 +21,7 @@
 #include "cyber/common/global_data.h"
 #include "cyber/common/log.h"
 #include "cyber/transport/shm/condition_notifier.h"
+#include "cyber/transport/shm/futex_notifier.h"
 #include "cyber/transport/shm/multicast_notifier.h"
 
 namespace apollo {
@@ -30,7 +31,7 @@ namespace transport {
 using common::GlobalData;
 
 auto NotifierFactory::CreateNotifier() -> NotifierPtr {
-  std::string notifier_type(ConditionNotifier::Type());
+  std::string notifier_type(FutexNotifier::Type());
   auto& g_conf = GlobalData::Instance()->Config();
   if (g_conf.has_transport_conf() && g_conf.transport_conf().has_shm_conf() &&
       g_conf.transport_conf().shm_conf().has_notifier_type()) {
@@ -39,14 +40,21 @@ auto NotifierFactory::CreateNotifier() -> NotifierPtr {
 
   ADEBUG << "notifier type: " << notifier_type;
 
-  if (notifier_type == MulticastNotifier::Type()) {
+  if (notifier_type == FutexNotifier::Type()) {
+    return CreateFutexNotifier();
+  } else if (notifier_type == MulticastNotifier::Type()) {
     return CreateMulticastNotifier();
   } else if (notifier_type == ConditionNotifier::Type()) {
     return CreateConditionNotifier();
   }
 
-  AINFO << "unknown notifier, we use default notifier: " << notifier_type;
-  return CreateConditionNotifier();
+  AINFO << "unknown notifier '" << notifier_type
+        << "', falling back to default futex notifier.";
+  return CreateFutexNotifier();
+}
+
+auto NotifierFactory::CreateFutexNotifier() -> NotifierPtr {
+  return FutexNotifier::Instance();
 }
 
 auto NotifierFactory::CreateConditionNotifier() -> NotifierPtr {

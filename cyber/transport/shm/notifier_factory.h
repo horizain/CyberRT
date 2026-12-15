@@ -30,6 +30,7 @@ class NotifierFactory {
   static NotifierPtr CreateNotifier();
 
  private:
+  static NotifierPtr CreateFutexNotifier();
   static NotifierPtr CreateConditionNotifier();
   static NotifierPtr CreateMulticastNotifier();
 };

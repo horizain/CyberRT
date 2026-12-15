@@ -287,6 +287,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_transport_identity_test cyber/transport/common/identity_test.cc)
   cyber_add_gtest(cyber_transport_message_info_test cyber/transport/message/message_info_test.cc)
   cyber_add_gtest(cyber_statistics_metrics_test cyber/statistics/metrics_test.cc)
+  cyber_add_gtest(cyber_transport_futex_recovery_test cyber/transport/shm/futex_recovery_test.cc)
 endif()
 
 # -----------------------------------------------------------------------------
