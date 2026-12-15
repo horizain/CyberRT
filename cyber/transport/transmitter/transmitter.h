@@ -61,7 +61,7 @@ class Transmitter : public Endpoint {
 
  protected:
   MessageInfo msg_info_;
-  std::shared_ptr<::bvar::Adder<int>> seq_num_;
+  std::shared_ptr<statistics::AdderType<int>> seq_num_;
 };
 
 template <typename M>

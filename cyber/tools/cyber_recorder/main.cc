@@ -34,9 +34,15 @@
 #include "cyber/tools/cyber_recorder/spliter.h"
 
 #include "gflags/gflags.h"
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
 #include "gperftools/heap-profiler.h"
+#endif
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
 #include "gperftools/malloc_extension.h"
+#endif
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
 #include "gperftools/profiler.h"
+#endif
 
 using apollo::cyber::common::GetFileName;
 using apollo::cyber::common::StringToUnixSeconds;
@@ -488,31 +494,47 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, [](int sig) {
       apollo::cyber::OnShutdown(sig);
       if (enable_cpu_profile) {
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
         ProfilerStop();
+#endif
       }
       if (enable_heap_profile) {
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
         HeapProfilerDump("Befor shutdown");
+#endif
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
         HeapProfilerStop();
+#endif
       }
     });
 
     std::signal(SIGINT, [](int sig) {
       apollo::cyber::OnShutdown(sig);
       if (enable_cpu_profile) {
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
         ProfilerStop();
+#endif
       }
       if (enable_heap_profile) {
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
         HeapProfilerDump("Befor shutdown");
+#endif
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
         HeapProfilerStop();
+#endif
       }
     });
 
     auto base_name = std::string(argv[0]) + std::string(".prof");
     if (enable_cpu_profile) {
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
       ProfilerStart(base_name.c_str());
+#endif
     }
     if (enable_heap_profile) {
+#if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
       HeapProfilerStart(base_name.c_str());
+#endif
     }
     bool record_result = recorder->Start();
     if (record_result) {

@@ -1,15 +1,15 @@
 project(examples VERSION 1.0.0)
 
-add_executable(cyber_example_talker talker.cc proto/examples.pb.cc)
+add_executable(cyber_example_talker talker.cc)
 target_link_libraries(cyber_example_talker
     ${TARGET_NAME}
-    pthread
+    Threads::Threads
 )
 
-add_executable(cyber_example_listener listener.cc proto/examples.pb.cc)
+add_executable(cyber_example_listener listener.cc)
 target_link_libraries(cyber_example_listener
     ${TARGET_NAME}
-    pthread
+    Threads::Threads
 )
 
 add_executable(cyber_example_paramserver paramserver.cc)
@@ -22,7 +22,7 @@ target_link_libraries(cyber_example_record
     ${TARGET_NAME}
 )
 
-add_executable(cyber_example_service service.cc proto/examples.pb.cc)
+add_executable(cyber_example_service service.cc)
 target_link_libraries(cyber_example_service
     ${TARGET_NAME}
 )

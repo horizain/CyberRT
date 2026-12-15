@@ -1,40 +1,43 @@
-cmake_minimum_required(VERSION 3.5.1)
+cmake_minimum_required(VERSION 3.22)
 
-project(cyber VERSION 10.0.0) # Apollo Version
+project(cyber VERSION 11.0.0 LANGUAGES C CXX ASM)
 
-set(CMAKE_CXX_STANDARD 17)   # Apollo v10
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(TARGET_NAME ${PROJECT_NAME})
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Debug)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Choose the build type" FORCE)
 endif()
 
-enable_language(ASM)
+option(CYBER_BUILD_TESTS "Build CyberRT unit tests and register with CTest" ON)
+option(CYBER_BUILD_TOOLS "Build CyberRT CLI tools (cyber_monitor, cyber_recorder)" ON)
+option(CYBER_BUILD_EXAMPLES "Build CyberRT examples" ON)
+option(CYBER_BUILD_PYTHON "Build CyberRT Python bindings" OFF)
+option(CYBER_BUILD_ROS_BRIDGE "Build CyberRT ROS bridge" OFF)
+option(CYBER_USE_BVAR "Link legacy external bvar library instead of built-in metrics" OFF)
+option(CYBER_ENABLE_GPERFTOOLS "Enable gperftools CPU/Heap profiler support" OFF)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
-# ccache
+
+# Optional ccache
 find_program(CCACHE_FOUND ccache)
 if(CCACHE_FOUND)
-  message(STATUS "### use ccache")
-  set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE ccache)
-  set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK ccache)
+  message(STATUS "CyberRT: using ccache")
+  set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_FOUND}")
+  set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_FOUND}")
 endif()
 
-# fix for gcc 9
-#set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-#set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -pie")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
-
-set(CROUTINE_FILE "cyber/croutine/detail/swap_x86_64.S")
-if(${CMAKE_SYSTEM_PROCESSOR} STREQUAL "x86_64")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   set(CROUTINE_FILE "cyber/croutine/detail/swap_x86_64.S")
-  message("### SYSTEM_PROCESSOR: ${CMAKE_SYSTEM_PROCESSOR} ${CROUTINE_FILE}")
 else()
   set(CROUTINE_FILE "cyber/croutine/detail/swap_aarch64.S")
-  message("### SYSTEM_PROCESSOR: ${CMAKE_SYSTEM_PROCESSOR} ${CROUTINE_FILE}")
 endif()
+message(STATUS "CyberRT: processor=${CMAKE_SYSTEM_PROCESSOR}, croutine=${CROUTINE_FILE}")
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -43,200 +46,252 @@ find_package(fastcdr REQUIRED)
 find_package(glog REQUIRED)
 find_package(Protobuf REQUIRED)
 find_package(Eigen3 REQUIRED)
-# find_package(Python REQUIRED COMPONENTS Interpreter Development)
-pkg_check_modules(Python REQUIRED python3)
-pkg_check_modules(Uuid REQUIRED uuid)
-pkg_check_modules(Gflags REQUIRED gflags)
-pkg_check_modules(NlohmannJson REQUIRED nlohmann_json)
-pkg_check_modules(GperfTools REQUIRED libtcmalloc) # libtcmalloc_minimal
 
-# set(Python_VERSION "${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}")
-set(Python_VERSION "${Python_VERSION}")
-set(CYBER_PYTHON_PATH "lib/python${Python_VERSION}/site-packages/cyber/python")
-set(CYBER_PYTHON_INTERNAL_PATH "${CYBER_PYTHON_PATH}/internal")
-set(CYBER_PYTHON_PROTOBUF_PATH "lib/python${Python_VERSION}/site-packages/cyber/proto")
-set(CYBER_MSGS_CACHE ON CACHE BOOL "generate cyber proto msgs flag.")
+pkg_check_modules(Uuid REQUIRED IMPORTED_TARGET uuid)
+pkg_check_modules(Gflags REQUIRED IMPORTED_TARGET gflags)
 
-if(NOT DEFINED glog_LIBRARIES)
-  set(glog_LIBRARIES "glog")
+find_package(nlohmann_json QUIET)
+if(NOT nlohmann_json_FOUND)
+  pkg_check_modules(NlohmannJson REQUIRED IMPORTED_TARGET nlohmann_json)
+  set(CYBER_JSON_TARGET PkgConfig::NlohmannJson)
+else()
+  set(CYBER_JSON_TARGET nlohmann_json::nlohmann_json)
 endif()
 
-if(NOT DEFINED Uuid_LIBRARIES)
-  set(Uuid_LIBRARIES "uuid")
+if(CYBER_ENABLE_GPERFTOOLS)
+  pkg_check_modules(GperfTools REQUIRED IMPORTED_TARGET libtcmalloc)
 endif()
 
-set(DEPENCENCY_INCLUDE_DIRS
-  ${fastcdr_INCLUDE_DIR}
-  ${fastrtps_INCLUDE_DIR}
-  ${EIGEN3_INCLUDE_DIRS}
-  ${Python_INCLUDE_DIRS}
-  ${Uuid_INCLUDE_DIRS}
-  ${glog_INCLUDE_DIRS}
-  ${Gflags_INCLUDE_DIRS}
-  ${NlohmannJson_INCLUDE_DIRS}
-  ${GperfTools_INCLUDE_DIRS}
-)
-
-set(DEPENCENCY_LIB_DIRS
-  ${fastcdr_LIB_DIR}
-  ${fastrtps_LIB_DIR}
-  ${Python_LIBRARIES_DIRS}
-  ${Uuid_LIBRARIES_DIRS}
-  ${glog_LIBRARY_DIRS}
-  ${Gflags_LIBRARY_DIRS}
-  ${NlohmannJson_LIBRARY_DIRS}
-  ${GperfTools_LIBRARY_DIRS}
-)
-
-set(DEPENCENCY_LIBS
-  ${glog_LIBRARIES}
-  ${Gflags_LIBRARIES}
-)
-
-include_directories(
-  ${CMAKE_CURRENT_SOURCE_DIR}
-  ${DEPENCENCY_INCLUDE_DIRS}
-)
-
-link_directories(${DEPENCENCY_LIB_DIRS})
-
-file(GLOB_RECURSE CYBER_PROTO_FILES
-  "${CMAKE_CURRENT_SOURCE_DIR}/modules/*.proto"
-  "${CMAKE_CURRENT_SOURCE_DIR}/cyber/*.proto"
-)
-
-if(${CYBER_MSGS_CACHE})
-  set(CYBER_MSGS_CACHE OFF CACHE BOOL "generate cyber proto msgs flag." FORCE)
-  foreach(FIL ${CYBER_PROTO_FILES})
-    message("### generate proto file: ${FIL}")
-    get_filename_component(FIL_WE ${FIL} NAME_WE)
-    string(REGEX REPLACE ".+/(.+)\\..*" "\\1" FILE_NAME ${FIL})
-    string(REGEX REPLACE "(.+)\\${FILE_NAME}.*" "\\1" FILE_PATH ${FIL})
-    execute_process(
-      COMMAND
-      ${PROTOBUF_PROTOC_EXECUTABLE}
-      -I${CMAKE_CURRENT_SOURCE_DIR}
-      --cpp_out=${CMAKE_CURRENT_SOURCE_DIR}
-      --python_out=${CMAKE_CURRENT_SOURCE_DIR}
-      ${FIL}
-    )
-  endforeach()
+if(CYBER_BUILD_PYTHON)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+  set(CYBER_PYTHON_PATH "lib/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages/cyber/python")
+  set(CYBER_PYTHON_INTERNAL_PATH "${CYBER_PYTHON_PATH}/internal")
+  set(CYBER_PYTHON_PROTOBUF_PATH "lib/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages/cyber/proto")
 endif()
 
-file(GLOB CYBER_PROTO_SRCS
-    "cyber/proto/*.pb.cc"
-    "cyber/proto/*.pb.h"
-    "cyber/examples/proto/*.pb.cc"
-    "cyber/examples/proto/*.pb.h"
-    "modules/common_msgs/**/*.pb.cc"
-    "modules/common_msgs/**/*.pb.h"
+# -----------------------------------------------------------------------------
+# Out-of-tree Protobuf code generation (zero source-tree pollution)
+# -----------------------------------------------------------------------------
+set(CYBER_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${CYBER_GENERATED_DIR}")
+
+file(GLOB_RECURSE CYBER_PROTO_FILES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/cyber/proto/*.proto"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cyber/examples/proto/*.proto"
+  "${CMAKE_CURRENT_SOURCE_DIR}/modules/common_msgs/*.proto"
 )
 
-file(GLOB CYBER_SRCS
-    "cyber/base/*.cc"
-    "cyber/blocker/*.cc"
-    "cyber/class_loader/*.cc"
-    "cyber/class_loader/*/*.cc"
-    "cyber/common/*.cc"
-    "cyber/component/*.cc"
-    "cyber/croutine/*.cc"
-    "cyber/croutine/*/*.cc"
-    "cyber/data/*.cc"
-    "cyber/event/*.cc"
-    "cyber/io/*.cc"
-    "cyber/logger/*.cc"
-    "cyber/message/*.cc"
-    "cyber/node/*.cc"
-    "cyber/parameter/*.cc"
-    "cyber/plugin_manager/*.cc"
-    "cyber/record/*.cc"
-    "cyber/record/*/*.cc"
-    "cyber/scheduler/*.cc"
-    "cyber/scheduler/*/*.cc"
-    "cyber/service/*.cc"
-    "cyber/service_discovery/*.cc"
-    "cyber/service_discovery/*/*.cc"
-    "cyber/task/*.cc"
-    "cyber/time/*.cc"
-    "cyber/timer/*.cc"
-    "cyber/transport/*.cc"
-    "cyber/transport/*/*.cc"
-    "cyber/*.cc"
-    "cyber/sysmo/*.cc"
-    "cyber/statistics/*.cc"
-    ${CROUTINE_FILE}
+set(CYBER_PROTO_SRCS "")
+set(CYBER_PROTO_HDRS "")
+
+foreach(PROTO_FILE ${CYBER_PROTO_FILES})
+  file(RELATIVE_PATH REL_PROTO "${CMAKE_CURRENT_SOURCE_DIR}" "${PROTO_FILE}")
+  string(REGEX REPLACE "\\.proto$" ".pb.cc" GEN_CC "${REL_PROTO}")
+  string(REGEX REPLACE "\\.proto$" ".pb.h" GEN_H "${REL_PROTO}")
+  set(OUT_CC "${CYBER_GENERATED_DIR}/${GEN_CC}")
+  set(OUT_H "${CYBER_GENERATED_DIR}/${GEN_H}")
+  get_filename_component(OUT_DIR "${OUT_CC}" DIRECTORY)
+
+  add_custom_command(
+    OUTPUT "${OUT_CC}" "${OUT_H}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_DIR}"
+    COMMAND protobuf::protoc
+            -I "${CMAKE_CURRENT_SOURCE_DIR}"
+            --cpp_out "${CYBER_GENERATED_DIR}"
+            "${PROTO_FILE}"
+    DEPENDS "${PROTO_FILE}"
+    COMMENT "Generating protobuf C++ sources for ${REL_PROTO}"
+    VERBATIM
+  )
+  list(APPEND CYBER_PROTO_SRCS "${OUT_CC}")
+  list(APPEND CYBER_PROTO_HDRS "${OUT_H}")
+endforeach()
+
+add_library(cyber_proto STATIC ${CYBER_PROTO_SRCS} ${CYBER_PROTO_HDRS})
+add_library(cyber::proto ALIAS cyber_proto)
+target_include_directories(cyber_proto
+  PUBLIC
+    $<BUILD_INTERFACE:${CYBER_GENERATED_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(cyber_proto PUBLIC protobuf::libprotobuf)
+
+# -----------------------------------------------------------------------------
+# Core & Record libraries
+# -----------------------------------------------------------------------------
+file(GLOB CYBER_CORE_SRCS CONFIGURE_DEPENDS
+  "cyber/base/*.cc"
+  "cyber/blocker/*.cc"
+  "cyber/class_loader/*.cc"
+  "cyber/class_loader/*/*.cc"
+  "cyber/common/*.cc"
+  "cyber/component/*.cc"
+  "cyber/croutine/*.cc"
+  "cyber/croutine/*/*.cc"
+  "cyber/data/*.cc"
+  "cyber/event/*.cc"
+  "cyber/io/*.cc"
+  "cyber/logger/*.cc"
+  "cyber/message/*.cc"
+  "cyber/node/*.cc"
+  "cyber/parameter/*.cc"
+  "cyber/plugin_manager/*.cc"
+  "cyber/scheduler/*.cc"
+  "cyber/scheduler/*/*.cc"
+  "cyber/service/*.cc"
+  "cyber/service_discovery/*.cc"
+  "cyber/service_discovery/*/*.cc"
+  "cyber/task/*.cc"
+  "cyber/time/*.cc"
+  "cyber/timer/*.cc"
+  "cyber/transport/*.cc"
+  "cyber/transport/*/*.cc"
+  "cyber/*.cc"
+  "cyber/sysmo/*.cc"
+  "cyber/statistics/*.cc"
+  "${CROUTINE_FILE}"
 )
 
-list(FILTER CYBER_SRCS EXCLUDE REGEX .*test[.]cc)
-list(FILTER CYBER_SRCS EXCLUDE REGEX .*/cyber/class_loader/test/*)
-list(REMOVE_ITEM CYBER_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/cyber/class_loader/shared_library/sample.cc")
+file(GLOB CYBER_RECORD_SRCS CONFIGURE_DEPENDS
+  "cyber/record/*.cc"
+  "cyber/record/*/*.cc"
+)
+
+list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*test\\.cc$")
+list(FILTER CYBER_CORE_SRCS EXCLUDE REGEX ".*/cyber/class_loader/test/.*")
+list(REMOVE_ITEM CYBER_CORE_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/cyber/class_loader/shared_library/sample.cc")
+list(FILTER CYBER_RECORD_SRCS EXCLUDE REGEX ".*test\\.cc$")
 
 add_library(${TARGET_NAME} SHARED
-    ${CYBER_PROTO_SRCS}
-    ${CYBER_SRCS}
+  ${CYBER_CORE_SRCS}
+  ${CYBER_RECORD_SRCS}
 )
+add_library(cyber::core ALIAS ${TARGET_NAME})
+add_library(cyber::record ALIAS ${TARGET_NAME})
+
+target_include_directories(${TARGET_NAME}
+  PUBLIC
+    $<BUILD_INTERFACE:${CYBER_GENERATED_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+
+if(TARGET glog::glog)
+  set(CYBER_GLOG_TARGET glog::glog)
+else()
+  set(CYBER_GLOG_TARGET glog)
+endif()
+
 target_link_libraries(${TARGET_NAME}
-    ${glog_LIBRARIES}
-    ${Gflags_LIBRARIES}
-    ${NlohmannJson_LIBRARIES}
-    protobuf::libprotobuf
-    ${Uuid_LIBRARIES}
-    ${GperfTools_LIBRARIES} # gperftools
-    profiler                # gperftools
+  PUBLIC
+    cyber_proto
+    ${CYBER_GLOG_TARGET}
+    PkgConfig::Gflags
+    ${CYBER_JSON_TARGET}
+    PkgConfig::Uuid
+    Eigen3::Eigen
     fastrtps
     fastcdr
-    bvar
+    Threads::Threads
     atomic
-    dl
+    ${CMAKE_DL_LIBS}
     rt
 )
 
+if(CYBER_USE_BVAR)
+  target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_USE_BVAR=1)
+  target_link_libraries(${TARGET_NAME} PUBLIC bvar)
+endif()
+
+if(CYBER_ENABLE_GPERFTOOLS)
+  target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_ENABLE_GPERFTOOLS=1)
+  target_link_libraries(${TARGET_NAME} PUBLIC PkgConfig::GperfTools profiler)
+endif()
+
+# -----------------------------------------------------------------------------
+# Subdirectories
+# -----------------------------------------------------------------------------
 add_subdirectory(cyber/mainboard)
-add_subdirectory(cyber/ros_bridge)
-add_subdirectory(cyber/examples)
-add_subdirectory(cyber/python)
-add_subdirectory(cyber/tools)
-# --------------------------------------------------------------
-#                      CPack
-# --------------------------------------------------------------
-# 打包方式
+
+if(CYBER_BUILD_ROS_BRIDGE)
+  add_subdirectory(cyber/ros_bridge)
+endif()
+
+if(CYBER_BUILD_EXAMPLES)
+  add_subdirectory(cyber/examples)
+endif()
+
+if(CYBER_BUILD_PYTHON)
+  add_subdirectory(cyber/python)
+endif()
+
+if(CYBER_BUILD_TOOLS)
+  add_subdirectory(cyber/tools)
+endif()
+
+# -----------------------------------------------------------------------------
+# Unit Tests (CTest)
+# -----------------------------------------------------------------------------
+if(CYBER_BUILD_TESTS)
+  enable_testing()
+  find_package(GTest REQUIRED)
+
+  function(cyber_add_gtest TEST_NAME TEST_SRC)
+    add_executable(${TEST_NAME} ${TEST_SRC})
+    target_link_libraries(${TEST_NAME}
+      PRIVATE
+        ${TARGET_NAME}
+        GTest::gtest
+        GTest::gtest_main
+    )
+    add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+  endfunction()
+
+  cyber_add_gtest(cyber_base_bounded_queue_test cyber/base/bounded_queue_test.cc)
+  cyber_add_gtest(cyber_base_unbounded_queue_test cyber/base/unbounded_queue_test.cc)
+  cyber_add_gtest(cyber_base_atomic_hash_map_test cyber/base/atomic_hash_map_test.cc)
+  cyber_add_gtest(cyber_base_atomic_rw_lock_test cyber/base/atomic_rw_lock_test.cc)
+  cyber_add_gtest(cyber_common_environment_test cyber/common/environment_test.cc)
+  cyber_add_gtest(cyber_common_macros_test cyber/common/macros_test.cc)
+  cyber_add_gtest(cyber_time_test cyber/time/time_test.cc)
+  cyber_add_gtest(cyber_time_duration_test cyber/time/duration_test.cc)
+  cyber_add_gtest(cyber_blocker_test cyber/blocker/blocker_test.cc)
+  cyber_add_gtest(cyber_transport_identity_test cyber/transport/common/identity_test.cc)
+  cyber_add_gtest(cyber_transport_message_info_test cyber/transport/message/message_info_test.cc)
+endif()
+
+# -----------------------------------------------------------------------------
+# Packaging & Install
+# -----------------------------------------------------------------------------
 include(InstallRequiredSystemLibraries)
 set(CPACK_GENERATOR DEB)
 set(CPACK_SOURCE_GENERATOR TGZ ZIP)
-set(CPACK_PACKAGE_NAME   "${TARGET_NAME}")
-set(CPACK_PACKAGE_CONTACT "job@minhang.me")
+set(CPACK_PACKAGE_NAME "${TARGET_NAME}")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
 set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
 set(CPACK_PACKAGE_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
-set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Apollo CyberRT")
-set(CPACK_INSTALL_PREFIX              "${CMAKE_INSTALL_PREFIX}")
-set(CPACK_OUTPUT_FILE_PREFIX          "packages")
-set(CPACK_PACKAGE_RELOCATABLE         TRUE)
-set(CPACK_MONOLITHIC_INSTALL          TRUE)
-set(CPACK_PACKAGING_INSTALL_PREFIX ${CMAKE_INSTALL_PREFIX})
-set(CPACK_RPM_PACKAGE_GROUP "Development/Libraries")
-set(CPACK_RPM_PACKAGE_LICENSE "MIT")
-set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/minhanghuang/CyberRT")
-set(CPACK_PACKAGE_FILE_NAME   "lib${CPACK_PACKAGE_NAME}")
-set(CPACK_PACKAGE_FILE_NAME   "${CPACK_PACKAGE_FILE_NAME}_${CPACK_PACKAGE_VERSION}_${CMAKE_SYSTEM_PROCESSOR}")
-
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "CyberRT V11 High-Performance Real-Time Robotics Middleware")
+set(CPACK_OUTPUT_FILE_PREFIX "packages")
+set(CPACK_PACKAGE_RELOCATABLE TRUE)
+set(CPACK_MONOLITHIC_INSTALL TRUE)
+set(CPACK_PACKAGE_FILE_NAME "lib${CPACK_PACKAGE_NAME}_${CPACK_PACKAGE_VERSION}_${CMAKE_SYSTEM_PROCESSOR}")
 include(CPack)
-# --------------------------------------------------------------
-#                       package
-# --------------------------------------------------------------
+
 configure_file("cmake/${TARGET_NAME}.pc.in"
   "${PROJECT_BINARY_DIR}/pkgconfig/${TARGET_NAME}.pc" @ONLY)
 
 configure_package_config_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/${TARGET_NAME}-config.cmake.in"
-  "cmake/${TARGET_NAME}-config.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config.cmake"
   INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${TARGET_NAME}"
   NO_CHECK_REQUIRED_COMPONENTS_MACRO
   PATH_VARS CMAKE_INSTALL_INCLUDEDIR CMAKE_INSTALL_LIBDIR TARGET_NAME
 )
 
-write_basic_package_version_file(cmake/${TARGET_NAME}-config-version.cmake
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config-version.cmake"
   VERSION ${PROJECT_VERSION}
   COMPATIBILITY AnyNewerVersion
 )
@@ -245,67 +300,33 @@ install(FILES
   "${PROJECT_BINARY_DIR}/pkgconfig/${TARGET_NAME}.pc"
   DESTINATION "${CMAKE_INSTALL_DATADIR}/pkgconfig"
 )
-
 install(FILES
-  "${PROJECT_BINARY_DIR}/cmake/${TARGET_NAME}-config.cmake"
-  "${PROJECT_BINARY_DIR}/cmake/${TARGET_NAME}-config-version.cmake"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/cmake/${TARGET_NAME}"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config-version.cmake"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${TARGET_NAME}"
 )
-
+install(TARGETS ${TARGET_NAME} cyber_proto
+  EXPORT ${TARGET_NAME}-targets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
 install(EXPORT ${TARGET_NAME}-targets
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/cmake/${TARGET_NAME}"
+  NAMESPACE cyber::
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${TARGET_NAME}"
 )
-
-# cyber .h files
 install(DIRECTORY cyber/
-    DESTINATION include/cyber/
-    FILES_MATCHING
-    PATTERN "*.h"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/cyber"
+  FILES_MATCHING PATTERN "*.h"
+)
+install(DIRECTORY "${CYBER_GENERATED_DIR}/"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  FILES_MATCHING PATTERN "*.pb.h"
 )
 
-# apollo conf
-file(COPY cyber/conf/
-  DESTINATION ${CMAKE_BINARY_DIR}/share/conf/
-)
-install(DIRECTORY ${CMAKE_BINARY_DIR}/share/conf/
-  DESTINATION share/conf/
-)
+file(COPY cyber/conf/ DESTINATION "${CMAKE_BINARY_DIR}/share/conf/")
+install(DIRECTORY "${CMAKE_BINARY_DIR}/share/conf/" DESTINATION share/conf)
 
-# setup.zsh
 configure_file("setup.bash.in" "${CMAKE_BINARY_DIR}/setup.bash" @ONLY)
 configure_file("setup.zsh.in" "${CMAKE_BINARY_DIR}/setup.zsh" @ONLY)
-install(FILES ${CMAKE_BINARY_DIR}/setup.zsh ${CMAKE_BINARY_DIR}/setup.bash
-  DESTINATION .
-)
-
-# cyber python api
-file(COPY cyber/python/
-  DESTINATION ${CMAKE_BINARY_DIR}/${CYBER_PYTHON_PATH}
-)
-install(DIRECTORY ${CMAKE_BINARY_DIR}/${CYBER_PYTHON_PATH}/
-  DESTINATION ${CYBER_PYTHON_PATH}
-  FILES_MATCHING
-  PATTERN "*.py"
-)
-
-# cyber python protobuf
-file(WRITE ${CMAKE_BINARY_DIR}/${CYBER_PYTHON_PROTOBUF_PATH}/__init__.py "import os\n")
-file(APPEND ${CMAKE_BINARY_DIR}/${CYBER_PYTHON_PROTOBUF_PATH}/__init__.py "import sys\n")
-file(APPEND ${CMAKE_BINARY_DIR}/${CYBER_PYTHON_PROTOBUF_PATH}/__init__.py "sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))\n")
-file(COPY cyber/proto/
-  DESTINATION ${CMAKE_BINARY_DIR}/${CYBER_PYTHON_PROTOBUF_PATH}
-  FILES_MATCHING
-  PATTERN "*.py"
-)
-
-install(DIRECTORY ${CMAKE_BINARY_DIR}/${CYBER_PYTHON_PROTOBUF_PATH}/
-  DESTINATION ${CYBER_PYTHON_PROTOBUF_PATH}
-)
-
-# install
-install(TARGETS ${TARGET_NAME}
-    EXPORT ${TARGET_NAME}-targets
-    ARCHIVE DESTINATION lib
-    LIBRARY DESTINATION lib
-    RUNTIME DESTINATION bin
-)
+install(FILES "${CMAKE_BINARY_DIR}/setup.zsh" "${CMAKE_BINARY_DIR}/setup.bash" DESTINATION .)

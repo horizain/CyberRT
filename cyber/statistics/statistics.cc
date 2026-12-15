@@ -42,28 +42,28 @@ bool Statistics::RegisterChanVar(const proto::RoleAttributes& role_attr) {
   }
 
   latency_map_[GetProcLatencyKey(role_attr)] =
-          std::make_shared<::bvar::LatencyRecorder>(
+          std::make_shared<LatencyRecorderType>(
                   role_attr.node_name() + "-"
                   + role_attr.channel_name(), "proc");
   if (role_attr.channel_name() != TIMER_COMPONENT_CHAN_NAME) {
     latency_map_[GetTranLatencyKey(role_attr)] =
-          std::make_shared<::bvar::LatencyRecorder>(
+          std::make_shared<LatencyRecorderType>(
                   role_attr.node_name() + "-" +
                   role_attr.channel_name(), "tran");
     latency_map_[GetCyberLatencyKey(role_attr)] =
-          std::make_shared<::bvar::LatencyRecorder>(
+          std::make_shared<LatencyRecorderType>(
                   role_attr.node_name() + "-" +
                   role_attr.channel_name(), "cyber");
     status_map_[GetStartProcessStatusKey(role_attr)] =
-          std::make_shared<::bvar::Status<uint64_t>>(
+          std::make_shared<StatusType<uint64_t>>(
                   role_attr.node_name() + "-" +
                   role_attr.channel_name() + "-process", 0);
     status_map_[GetTotalMsgsStatusKey(role_attr)] =
-          std::make_shared<::bvar::Status<uint64_t>>(
+          std::make_shared<StatusType<uint64_t>>(
                   role_attr.node_name() + "-" +
                   role_attr.channel_name() + "-total-msgs-nums", 0);
     adder_map_[GetTotalRecvStatusKey(role_attr)] =
-          std::make_shared<::bvar::Adder<int32_t>>(
+          std::make_shared<AdderType<int32_t>>(
                   role_attr.node_name() +
                   "-" + role_attr.channel_name() + "-recv-msgs-nums");
   }

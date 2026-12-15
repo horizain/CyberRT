@@ -32,21 +32,39 @@
 #include "cyber/proto/role_attributes.pb.h"
 #include "cyber/common/macros.h"
 #include "cyber/time/time.h"
+#ifdef CYBER_USE_BVAR
 #include "third_party/var/bvar/bvar.h"
+#else
+#include "cyber/statistics/metrics.h"
+#endif
 
 namespace apollo {
 namespace cyber {
 namespace statistics {
 
-using LatencyVarPtr = std::shared_ptr<::bvar::LatencyRecorder>;
-using StatusVarPtr = std::shared_ptr<::bvar::Status<uint64_t>>;
-using AdderVarPtr = std::shared_ptr<::bvar::Adder<int32_t>>;
+#ifdef CYBER_USE_BVAR
+using LatencyRecorderType = ::bvar::LatencyRecorder;
+template <typename T>
+using StatusType = ::bvar::Status<T>;
+template <typename T>
+using AdderType = ::bvar::Adder<T>;
+#else
+using LatencyRecorderType = BuiltinLatencyRecorder;
+template <typename T>
+using StatusType = AtomicStatus<T>;
+template <typename T>
+using AdderType = AtomicAdder<T>;
+#endif
+
+using LatencyVarPtr = std::shared_ptr<LatencyRecorderType>;
+using StatusVarPtr = std::shared_ptr<StatusType<uint64_t>>;
+using AdderVarPtr = std::shared_ptr<AdderType<int32_t>>;
 
 struct SpanHandler {
   std::string name;
   uint64_t start_time;
   uint64_t end_time;
-  std::shared_ptr<::bvar::LatencyRecorder> span_trace_node;
+  LatencyVarPtr span_trace_node;
   uint64_t min_ns = 0;
 };
 
@@ -66,11 +84,11 @@ class Statistics {
   }
 
   template <typename SampleT>
-  std::shared_ptr<::bvar::Adder<SampleT>> CreateAdder(
+  std::shared_ptr<AdderType<SampleT>> CreateAdder(
                         const proto::RoleAttributes& role_attr) {
     std::string expose_name =
       role_attr.node_name() + "-" + role_attr.channel_name();
-    return std::make_shared<::bvar::Adder<SampleT>>(expose_name);
+    return std::make_shared<AdderType<SampleT>>(expose_name);
   }
 
   template <typename SampleT>
@@ -268,7 +286,7 @@ inline bool Statistics::CreateSpan(std::string name, uint64_t min_ns) {
   auto handler = std::make_shared<SpanHandler>();
   handler->name = name;
   handler->span_trace_node = std::move(
-          std::make_shared<::bvar::LatencyRecorder>(name, "user", 1200));
+          std::make_shared<LatencyRecorderType>(name, "user", 1200));
   handler->min_ns = min_ns;
 
   span_handlers_[name] = std::move(handler);
