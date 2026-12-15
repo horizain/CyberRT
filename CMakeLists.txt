@@ -306,6 +306,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_scheduler_rt_test cyber/scheduler/rt_scheduler_test.cc)
   cyber_add_gtest(cyber_timer_rt_test cyber/timer/rt_timer_test.cc)
   cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
+  cyber_add_gtest(cyber_transport_loaned_message_test cyber/transport/shm/loaned_message_test.cc)
 endif()
 
 # -----------------------------------------------------------------------------
