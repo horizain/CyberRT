@@ -16,7 +16,9 @@
 
 #include "cyber/record/mcap_writer.h"
 
+#include <google/protobuf/descriptor.h>
 #include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/message.h>
 #include <lz4frame.h>
 #include <zstd.h>
 
@@ -135,48 +137,104 @@ bool ReadString(const uint8_t* p, std::size_t len, std::size_t* off,
   return true;
 }
 
-void CollectProtoDescFiles(const apollo::cyber::proto::ProtoDesc& desc,
+constexpr int kMaxProtoDescDepth = 128;
+
+bool CollectProtoDescFiles(const apollo::cyber::proto::ProtoDesc& desc,
                            std::unordered_set<std::string>* seen,
-                           google::protobuf::FileDescriptorSet* fds) {
-  for (int i = 0; i < desc.dependencies_size(); ++i) {
-    CollectProtoDescFiles(desc.dependencies(i), seen, fds);
-  }
-  if (!desc.has_desc() || desc.desc().empty()) {
-    return;
+                           google::protobuf::FileDescriptorSet* fds,
+                           int depth = 0) {
+  if (depth > kMaxProtoDescDepth) {
+    return false;
   }
   google::protobuf::FileDescriptorProto fdp;
-  if (!fdp.ParseFromString(desc.desc()) || fdp.name().empty()) {
-    return;
+  bool has_valid_fdp = false;
+  if (desc.has_desc() && !desc.desc().empty()) {
+    if (!fdp.ParseFromString(desc.desc()) || fdp.name().empty()) {
+      return false;
+    }
+    if (!seen->insert(fdp.name()).second) {
+      return true;  // Already visited along with its transitive deps.
+    }
+    has_valid_fdp = true;
   }
-  if (seen->insert(fdp.name()).second) {
+  for (int i = 0; i < desc.dependencies_size(); ++i) {
+    if (!CollectProtoDescFiles(desc.dependencies(i), seen, fds, depth + 1)) {
+      return false;
+    }
+  }
+  if (has_valid_fdp) {
     *fds->add_file() = std::move(fdp);
   }
+  return true;
 }
 
 // Convert an Apollo ProtoDesc tree into a standard Protobuf FileDescriptorSet
 // (as required by the MCAP "protobuf" schema encoding for Foxglove Studio).
-// If |raw| is already a valid FileDescriptorSet, pass it through verbatim.
+// Disambiguates FileDescriptorSet first (since both use field 1 wire type 2)
+// using unknown fields: a ProtoDesc with dependencies populates unknown field 2
+// on FileDescriptorSet and falls through to the ProtoDesc tree walker.
 bool ProtoDescToFileDescriptorSet(const std::string& raw,
                                   std::string* out_fds) {
   if (raw.empty() || !out_fds) {
     return false;
   }
+  google::protobuf::FileDescriptorSet direct_fds;
+  if (direct_fds.ParseFromString(raw) &&
+      direct_fds.GetReflection()->GetUnknownFields(direct_fds).empty() &&
+      direct_fds.file_size() > 0) {
+    bool all_named = true;
+    for (int i = 0; i < direct_fds.file_size(); ++i) {
+      if (direct_fds.file(i).name().empty()) {
+        all_named = false;
+        break;
+      }
+    }
+    if (all_named) {
+      *out_fds = raw;
+      return true;
+    }
+  }
   apollo::cyber::proto::ProtoDesc root;
   if (root.ParseFromString(raw)) {
     google::protobuf::FileDescriptorSet fds;
     std::unordered_set<std::string> seen;
-    CollectProtoDescFiles(root, &seen, &fds);
-    if (fds.file_size() > 0) {
+    if (CollectProtoDescFiles(root, &seen, &fds) && fds.file_size() > 0) {
       return fds.SerializeToString(out_fds);
     }
   }
-  google::protobuf::FileDescriptorSet direct_fds;
-  if (direct_fds.ParseFromString(raw) && direct_fds.file_size() > 0 &&
-      !direct_fds.file(0).name().empty()) {
-    *out_fds = raw;
+  return false;
+}
+
+bool CollectFileDescriptorDeps(const google::protobuf::FileDescriptor* file,
+                               std::unordered_set<std::string>* visited,
+                               google::protobuf::FileDescriptorSet* fds,
+                               int depth = 0) {
+  if (file == nullptr || depth > kMaxProtoDescDepth) {
+    return false;
+  }
+  const std::string name(file->name());
+  if (name.empty()) {
+    return false;
+  }
+  if (!visited->insert(name).second) {
     return true;
   }
-  return false;
+  std::unordered_set<const google::protobuf::FileDescriptor*> weak_deps;
+  for (int i = 0; i < file->weak_dependency_count(); ++i) {
+    weak_deps.insert(file->weak_dependency(i));
+  }
+  for (int i = 0; i < file->dependency_count(); ++i) {
+    const auto* dep = file->dependency(i);
+    if (dep == nullptr || dep->is_placeholder()) {
+      if (weak_deps.count(dep) > 0) continue;
+      return false;
+    }
+    if (!CollectFileDescriptorDeps(dep, visited, fds, depth + 1)) {
+      return false;
+    }
+  }
+  file->CopyTo(fds->add_file());
+  return true;
 }
 
 std::vector<uint8_t> EncodeSchemaBody(const McapSchema& schema) {
@@ -351,6 +409,7 @@ bool McapWriter::Open(const std::string& file_path,
   schemas_.clear();
   channels_.clear();
   known_channels_.clear();
+  protobuf_schema_ids_.clear();
   chunk_buf_.clear();
   chunk_min_time_ = 0;
   chunk_max_time_ = 0;
@@ -424,22 +483,106 @@ uint16_t McapWriter::AddSchema(const std::string& name,
     return 0;
   }
   McapSchema s;
-  s.id = next_schema_id_++;
+  s.id = next_schema_id_;
   s.name = name;
   s.encoding = encoding;
   s.data = data;
-  schemas_.push_back(s);
-  stats_.schema_count = static_cast<uint16_t>(schemas_.size());
 
   const auto body = EncodeSchemaBody(s);
   if (options_.chunk_size_bytes > 0) {
     AppendRecord(&chunk_buf_, kOpSchema, body);
-  } else {
-    if (!WriteRecord(kOpSchema, body, true)) {
-      return 0;
-    }
+  } else if (!WriteRecord(kOpSchema, body, true)) {
+    return 0;
   }
-  return s.id;
+  ++next_schema_id_;
+  schemas_.push_back(std::move(s));
+  stats_.schema_count = static_cast<uint16_t>(schemas_.size());
+  return schemas_.back().id;
+}
+
+bool BuildProtobufFileDescriptorSet(
+    const google::protobuf::Descriptor* descriptor, std::string* out_fds) {
+  if (descriptor == nullptr || descriptor->file() == nullptr ||
+      out_fds == nullptr) {
+    return false;
+  }
+  google::protobuf::FileDescriptorSet fds;
+  std::unordered_set<std::string> visited;
+  if (!CollectFileDescriptorDeps(descriptor->file(), &visited, &fds) ||
+      fds.file_size() == 0) {
+    return false;
+  }
+  return fds.SerializeToString(out_fds);
+}
+
+bool BuildProtobufFileDescriptorSetByName(const std::string& full_type_name,
+                                          std::string* out_fds) {
+  if (full_type_name.empty() || out_fds == nullptr) {
+    return false;
+  }
+  const auto* pool = google::protobuf::DescriptorPool::generated_pool();
+  if (pool == nullptr) {
+    return false;
+  }
+  const auto* desc = pool->FindMessageTypeByName(full_type_name);
+  if (desc == nullptr) {
+    return false;
+  }
+  return BuildProtobufFileDescriptorSet(desc, out_fds);
+}
+
+uint16_t McapWriter::AddProtobufSchema(
+    const google::protobuf::Descriptor* descriptor) {
+  if (!is_open_ || descriptor == nullptr) {
+    return 0;
+  }
+  const std::string full_name(descriptor->full_name());
+  if (full_name.empty()) {
+    return 0;
+  }
+  auto it = protobuf_schema_ids_.find(full_name);
+  if (it != protobuf_schema_ids_.end()) {
+    return it->second;
+  }
+  std::string fds_bytes;
+  if (!BuildProtobufFileDescriptorSet(descriptor, &fds_bytes)) {
+    return 0;
+  }
+  const uint16_t sid = AddSchema(full_name, "protobuf", fds_bytes);
+  if (sid != 0) {
+    protobuf_schema_ids_[full_name] = sid;
+  }
+  return sid;
+}
+
+uint16_t McapWriter::AddProtobufSchemaByName(
+    const std::string& full_type_name) {
+  if (!is_open_ || full_type_name.empty()) {
+    return 0;
+  }
+  auto it = protobuf_schema_ids_.find(full_type_name);
+  if (it != protobuf_schema_ids_.end()) {
+    return it->second;
+  }
+  const auto* pool = google::protobuf::DescriptorPool::generated_pool();
+  if (pool == nullptr) {
+    return 0;
+  }
+  return AddProtobufSchema(pool->FindMessageTypeByName(full_type_name));
+}
+
+bool McapWriter::WriteProtobufMessage(uint16_t channel_id, uint32_t sequence,
+                                      uint64_t log_time, uint64_t publish_time,
+                                      const google::protobuf::Message& msg) {
+  if (!is_open_ || known_channels_.count(channel_id) == 0) {
+    return false;
+  }
+  std::string serialized;
+  if (!msg.SerializeToString(&serialized)) {
+    return false;
+  }
+  return WriteMessage(channel_id, sequence, log_time, publish_time,
+                      serialized.data(), serialized.size());
 }
 
 uint16_t McapWriter::AddChannel(
@@ -449,24 +592,23 @@ uint16_t McapWriter::AddChannel(
     return 0;
   }
   McapChannel c;
-  c.id = next_channel_id_++;
+  c.id = next_channel_id_;
   c.schema_id = schema_id;
   c.topic = topic;
   c.message_encoding = message_encoding;
   c.metadata = metadata;
-  channels_.push_back(c);
-  known_channels_[c.id] = true;
-  stats_.channel_count = static_cast<uint32_t>(channels_.size());
 
   const auto body = EncodeChannelBody(c);
   if (options_.chunk_size_bytes > 0) {
     AppendRecord(&chunk_buf_, kOpChannel, body);
-  } else {
-    if (!WriteRecord(kOpChannel, body, true)) {
-      return 0;
-    }
+  } else if (!WriteRecord(kOpChannel, body, true)) {
+    return 0;
   }
-  return c.id;
+  ++next_channel_id_;
+  known_channels_[c.id] = true;
+  channels_.push_back(std::move(c));
+  stats_.channel_count = static_cast<uint32_t>(channels_.size());
+  return channels_.back().id;
 }
 
 bool McapWriter::WriteMessage(uint16_t channel_id, uint32_t sequence,

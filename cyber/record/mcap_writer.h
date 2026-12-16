@@ -22,8 +22,12 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 
 namespace apollo {
 namespace cyber {
@@ -81,6 +85,14 @@ struct McapStatistics {
 uint32_t McapCrc32Update(uint32_t crc, const uint8_t* data, std::size_t len);
 uint32_t McapCrc32Final(uint32_t crc);
 
+// Build a self-contained, dependency-ordered google::protobuf::FileDescriptorSet
+// (dependencies emitted before dependents, deduplicated by file name) suitable
+// for MCAP "protobuf" schema records (Foxglove Studio / mcap CLI compatible).
+bool BuildProtobufFileDescriptorSet(
+    const google::protobuf::Descriptor* descriptor, std::string* out_fds);
+bool BuildProtobufFileDescriptorSetByName(const std::string& full_type_name,
+                                          std::string* out_fds);
+
 /**
  * @brief Native spec-compliant MCAP v0 writer (supports none / zstd / lz4
  *        chunk compression, Protobuf schemas, Statistics, DataEnd & Footer CRC).
@@ -106,6 +118,20 @@ class McapWriter {
   bool WriteMessage(uint16_t channel_id, uint32_t sequence, uint64_t log_time,
                     uint64_t publish_time, const void* data, std::size_t size);
 
+  // Register a Protobuf message schema with its full transitive
+  // FileDescriptorSet (deduplicated by full message name within this writer).
+  uint16_t AddProtobufSchema(const google::protobuf::Descriptor* descriptor);
+  uint16_t AddProtobufSchemaByName(const std::string& full_type_name);
+  template <typename MessageT>
+  uint16_t AddProtobufSchema() {
+    static_assert(std::is_base_of<google::protobuf::Message, MessageT>::value,
+                  "MessageT must derive from google::protobuf::Message");
+    return AddProtobufSchema(MessageT::descriptor());
+  }
+  bool WriteProtobufMessage(uint16_t channel_id, uint32_t sequence,
+                            uint64_t log_time, uint64_t publish_time,
+                            const google::protobuf::Message& msg);
+
   const McapStatistics& statistics() const { return stats_; }
 
  private:
@@ -127,6 +153,7 @@ class McapWriter {
   std::vector<McapSchema> schemas_;
   std::vector<McapChannel> channels_;
   std::unordered_map<uint16_t, bool> known_channels_;
+  std::unordered_map<std::string, uint16_t> protobuf_schema_ids_;
 
   std::vector<uint8_t> chunk_buf_;
   uint64_t chunk_min_time_ = 0;
