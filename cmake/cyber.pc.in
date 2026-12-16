@@ -7,5 +7,5 @@ plugindir=${libdir}/cyber/plugins
 Name: @PROJECT_NAME@
 Description: CyberRT V11 High-Performance Real-Time Robotics Middleware
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -Wl,-rpath,${libdir} -l@TARGET_NAME@ -lcyber_proto -pthread
+Libs: -L${libdir} -Wl,-rpath,${libdir} -l@TARGET_NAME@ -lcyber_proto -lglog -lprotobuf @CYBER_PC_EXTRA_LIBS@ -pthread
 Cflags: -I${includedir} -std=c++20 -DCYBER_GLOG_WRITE_LEN_TYPE=@CYBER_GLOG_WRITE_LEN_TYPE_VAL@ @CYBER_PC_EXTRA_CFLAGS@

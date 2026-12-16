@@ -267,9 +267,9 @@ add_subdirectory(cyber/mainboard)
 if(CYBER_BUILD_TOOLS OR CYBER_BUILD_TESTS)
   add_executable(cyber_v11_ctl cyber/tools/cyber_v11_ctl/cyber_v11_ctl.cc)
   target_link_libraries(cyber_v11_ctl PRIVATE ${TARGET_NAME})
-  file(RELATIVE_PATH _cyber_ctl_rel_libdir "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
+  file(RELATIVE_PATH _cyber_ctl_rel_libdir "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
   set_target_properties(cyber_v11_ctl PROPERTIES
-    INSTALL_RPATH "$ORIGIN/${_cyber_ctl_rel_libdir}"
+    INSTALL_RPATH "$ORIGIN/${_cyber_ctl_rel_libdir}:$ORIGIN/${_cyber_ctl_rel_libdir}/cyber/plugins"
     INSTALL_RPATH_USE_LINK_PATH TRUE
   )
 endif()
@@ -606,8 +606,10 @@ else()
   set(CYBER_GLOG_WRITE_LEN_TYPE_VAL "int")
 endif()
 set(CYBER_PC_EXTRA_CFLAGS "")
+set(CYBER_PC_EXTRA_LIBS "")
 if(CYBER_ENABLE_DDS)
   set(CYBER_PC_EXTRA_CFLAGS "-DCYBER_ENABLE_DDS=1")
+  set(CYBER_PC_EXTRA_LIBS "-lfastrtps -lfastcdr")
 endif()
 configure_file("cmake/${TARGET_NAME}.pc.in"
   "${PROJECT_BINARY_DIR}/pkgconfig/${TARGET_NAME}.pc" @ONLY)

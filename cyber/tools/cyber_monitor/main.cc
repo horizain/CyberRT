@@ -22,6 +22,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -256,7 +257,35 @@ int main(int argc, char* argv[]) {
       if (env_plugin != nullptr && env_plugin[0] != '\0') {
         plugin_path = env_plugin;
       } else {
-        plugin_path = "libcyber_transport_zenoh.so";
+        std::error_code ec;
+        const auto exe_path =
+            std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec && !exe_path.empty()) {
+          const auto bin_dir = exe_path.parent_path();
+          const std::vector<std::filesystem::path> candidates = {
+              bin_dir / "libcyber_transport_zenoh.so",
+              bin_dir / "plugins" / "transport_zenoh" /
+                  "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib" / "cyber" / "plugins" /
+                  "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib64" / "cyber" / "plugins" /
+                  "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib" / "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib64" / "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "plugins" /
+                  "libcyber_transport_zenoh.so",
+          };
+          for (const auto& c : candidates) {
+            std::error_code fec;
+            if (std::filesystem::is_regular_file(c, fec) && !fec) {
+              plugin_path = c.string();
+              break;
+            }
+          }
+        }
+        if (plugin_path.empty()) {
+          plugin_path = "libcyber_transport_zenoh.so";
+        }
       }
     }
     std::string zenoh_cfg = opts.zenoh_config;

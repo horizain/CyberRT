@@ -31,7 +31,9 @@
 #include <cstring>
 #include <deque>
 #include <iomanip>
+#include <filesystem>
 #include <iostream>
+#include <map>
 #include <limits>
 #include <locale>
 #include <memory>
@@ -119,6 +121,8 @@ struct CliOptions {
   bool type_explicit = false;
   uint64_t watch_count = 0;
   bool count_explicit = false;
+  uint64_t stale_ms = 0;
+  bool stale_explicit = false;
   std::vector<std::string> positional;
 };
 
@@ -135,7 +139,7 @@ void PrintUsage(std::ostream& os) {
      << "  cyber_v11_ctl [options] lifecycle get <node_name>\n"
      << "  cyber_v11_ctl [options] lifecycle set <node_name> "
         "<configure|activate|deactivate|cleanup|shutdown>\n"
-     << "  cyber_v11_ctl [options] health watch [node_name] [--count N]\n"
+     << "  cyber_v11_ctl [options] health watch [node_name] [--count N] [--stale-ms MS]\n"
      << "  cyber_v11_ctl [options] security check <role> <resource> <action> "
         "<target>\n\n"
      << "Options:\n"
@@ -154,8 +158,10 @@ void PrintUsage(std::ostream& os) {
         "auto|int|double|bool|string (default: auto)\n"
      << "  --count <N>             Stop 'param watch' / 'health watch' after N updates "
         "(0 = unlimited)\n"
+     << "  --stale-ms <ms>         For 'health watch': mark silent seen nodes STALE after "
+        "<ms> and DEAD after 2*<ms> (0 = disabled)\n"
      << "  --json                  Emit machine-readable JSON (NDJSON for "
-        "param watch)\n"
+        "param/health watch)\n"
      << "  -h, --help              Show this help message\n";
 }
 
@@ -302,6 +308,18 @@ bool ParseArgs(int argc, char** argv, CliOptions* opts, std::string* err) {
       }
       opts->watch_count = val;
       opts->count_explicit = true;
+      continue;
+    }
+    if (!end_of_flags && arg == "--stale-ms") {
+      std::string raw;
+      if (!require_value(arg, &raw)) return false;
+      uint64_t val = 0;
+      if (!ParseUint64Strict(raw, &val) || val > kMaxTimeoutMs) {
+        *err = "Invalid --stale-ms value (expected 0..600000): " + raw;
+        return false;
+      }
+      opts->stale_ms = val;
+      opts->stale_explicit = true;
       continue;
     }
     if (!end_of_flags && arg == "--type") {
@@ -688,7 +706,35 @@ class RuntimeSession {
       if (env_plugin != nullptr && env_plugin[0] != '\0') {
         plugin_path = env_plugin;
       } else {
-        plugin_path = "libcyber_transport_zenoh.so";
+        std::error_code ec;
+        const auto exe_path =
+            std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec && !exe_path.empty()) {
+          const auto bin_dir = exe_path.parent_path();
+          const std::vector<std::filesystem::path> candidates = {
+              bin_dir / "libcyber_transport_zenoh.so",
+              bin_dir / "plugins" / "transport_zenoh" /
+                  "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib" / "cyber" / "plugins" /
+                  "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib64" / "cyber" / "plugins" /
+                  "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib" / "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "lib64" / "libcyber_transport_zenoh.so",
+              bin_dir.parent_path() / "plugins" /
+                  "libcyber_transport_zenoh.so",
+          };
+          for (const auto& c : candidates) {
+            std::error_code fec;
+            if (std::filesystem::is_regular_file(c, fec) && !fec) {
+              plugin_path = c.string();
+              break;
+            }
+          }
+        }
+        if (plugin_path.empty()) {
+          plugin_path = "libcyber_transport_zenoh.so";
+        }
       }
     }
 
@@ -1430,6 +1476,7 @@ int CmdHealthWatch(const RuntimeSession& session, const CliOptions& opts,
     uint8_t lifecycle_state = 0;
     uint64_t seq = 0;
     uint64_t uptime_ms = 0;
+    std::chrono::steady_clock::time_point received_at;
   };
   struct WatchState {
     std::mutex mtx;
@@ -1457,6 +1504,7 @@ int CmdHealthWatch(const RuntimeSession& session, const CliOptions& opts,
         item.lifecycle_state = frame.lifecycle_state;
         item.seq = frame.seq;
         item.uptime_ms = frame.uptime_ms;
+        item.received_at = std::chrono::steady_clock::now();
         {
           std::lock_guard<std::mutex> lk(state->mtx);
           if (state->queue.size() >= kMaxWatchQueueDepth) {
@@ -1488,6 +1536,46 @@ int CmdHealthWatch(const RuntimeSession& session, const CliOptions& opts,
              std::chrono::milliseconds(opts.timeout_ms))
           : std::chrono::steady_clock::time_point::max();
 
+  struct TrackedNode {
+    std::chrono::steady_clock::time_point last_seen;
+    uint8_t last_lifecycle_state = 0;
+    uint64_t last_seq = 0;
+    uint64_t last_uptime_ms = 0;
+    std::string health_state = "HEALTHY";
+  };
+  std::map<std::string, TrackedNode> tracked;
+
+  auto emit_item = [&](const HealthItem& item) -> bool {
+    const char* lc_name =
+        apollo::cyber::IsValidLifecycleState(item.lifecycle_state)
+            ? apollo::cyber::LifecycleStateName(
+                  static_cast<apollo::cyber::LifecycleState>(
+                      item.lifecycle_state))
+            : "NONE";
+    if (opts.json_output) {
+      std::cout << "{\"node\":" << JsonEscape(item.node_name)
+                << ",\"health\":" << JsonEscape(item.health_state)
+                << ",\"lifecycle_state\":" << JsonEscape(lc_name)
+                << ",\"seq\":" << item.seq
+                << ",\"uptime_ms\":" << item.uptime_ms << "}\n"
+                << std::flush;
+    } else {
+      std::cout << SanitizeTextField(item.node_name)
+                << " health=" << item.health_state
+                << " lifecycle=" << lc_name << " seq=" << item.seq
+                << " uptime_ms=" << item.uptime_ms << "\n"
+                << std::flush;
+    }
+    return std::cout.good();
+  };
+
+  constexpr size_t kMaxTrackedNodes = 4096;
+  const uint64_t wake_ms =
+      opts.stale_ms > 0
+          ? std::min<uint64_t>(50, std::max<uint64_t>(1, opts.stale_ms / 2))
+          : 50;
+  auto last_sweep = std::chrono::steady_clock::now();
+
   uint64_t received = 0;
   bool stdout_broken = false;
   while (!StopRequested()) {
@@ -1505,8 +1593,9 @@ int CmdHealthWatch(const RuntimeSession& session, const CliOptions& opts,
       std::unique_lock<std::mutex> lk(state->mtx);
       if (state->queue.empty()) {
         const auto next_wake =
-            has_timeout ? std::min(deadline, now + std::chrono::milliseconds(50))
-                        : (now + std::chrono::milliseconds(50));
+            has_timeout
+                ? std::min(deadline, now + std::chrono::milliseconds(wake_ms))
+                : (now + std::chrono::milliseconds(wake_ms));
         state->cv.wait_until(lk, next_wake,
                              [&]() { return !state->queue.empty(); });
       }
@@ -1518,29 +1607,69 @@ int CmdHealthWatch(const RuntimeSession& session, const CliOptions& opts,
     }
 
     if (got) {
-      ++received;
-      const char* lc_name =
-          apollo::cyber::IsValidLifecycleState(item.lifecycle_state)
-              ? apollo::cyber::LifecycleStateName(
-                    static_cast<apollo::cyber::LifecycleState>(
-                        item.lifecycle_state))
-              : "NONE";
-      if (opts.json_output) {
-        std::cout << "{\"node\":" << JsonEscape(item.node_name)
-                  << ",\"health\":" << JsonEscape(item.health_state)
-                  << ",\"lifecycle_state\":" << JsonEscape(lc_name)
-                  << ",\"seq\":" << item.seq
-                  << ",\"uptime_ms\":" << item.uptime_ms << "}\n"
-                  << std::flush;
-      } else {
-        std::cout << SanitizeTextField(item.node_name) << " health=" << item.health_state
-                  << " lifecycle=" << lc_name << " seq=" << item.seq
-                  << " uptime_ms=" << item.uptime_ms << "\n"
-                  << std::flush;
+      if (opts.stale_ms > 0) {
+        auto it = tracked.find(item.node_name);
+        if (it != tracked.end() || tracked.size() < kMaxTrackedNodes) {
+          auto& rec = (it != tracked.end()) ? it->second
+                                            : tracked[item.node_name];
+          rec.last_seen = item.received_at;
+          rec.last_lifecycle_state = item.lifecycle_state;
+          rec.last_seq = item.seq;
+          rec.last_uptime_ms = item.uptime_ms;
+          rec.health_state = "HEALTHY";
+        }
       }
-      if (!std::cout.good()) {
+      ++received;
+      if (!emit_item(item)) {
         stdout_broken = true;
         break;
+      }
+    }
+
+    if (opts.stale_ms > 0 && !stdout_broken) {
+      const auto check_now = std::chrono::steady_clock::now();
+      const auto since_sweep_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              check_now - last_sweep)
+              .count();
+      if (!got || since_sweep_ms >= static_cast<int64_t>(wake_ms)) {
+        last_sweep = check_now;
+        for (auto it = tracked.begin(); it != tracked.end();) {
+          if (opts.watch_count > 0 && received >= opts.watch_count) {
+            break;
+          }
+          const auto raw_elapsed =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  check_now - it->second.last_seen)
+                  .count();
+          const uint64_t elapsed_ms =
+              raw_elapsed > 0 ? static_cast<uint64_t>(raw_elapsed) : 0;
+          std::string next_state = it->second.health_state;
+          if (elapsed_ms >= opts.stale_ms * 2) {
+            next_state = "DEAD";
+          } else if (elapsed_ms >= opts.stale_ms) {
+            next_state = "STALE";
+          }
+          if (next_state != it->second.health_state) {
+            it->second.health_state = next_state;
+            HealthItem alert;
+            alert.node_name = it->first;
+            alert.health_state = next_state;
+            alert.lifecycle_state = it->second.last_lifecycle_state;
+            alert.seq = it->second.last_seq;
+            alert.uptime_ms = it->second.last_uptime_ms;
+            ++received;
+            if (!emit_item(alert)) {
+              stdout_broken = true;
+              break;
+            }
+            if (next_state == "DEAD") {
+              it = tracked.erase(it);
+              continue;
+            }
+          }
+          ++it;
+        }
       }
     }
   }
@@ -1608,6 +1737,10 @@ int main(int argc, char** argv) {
   if (opts.count_explicit && !is_watch_cmd) {
     std::cerr
         << "Error: --count is only valid for 'param watch' and 'health watch'\n";
+    return kExitUsageError;
+  }
+  if (opts.stale_explicit && !is_health_watch) {
+    std::cerr << "Error: --stale-ms is only valid for 'health watch'\n";
     return kExitUsageError;
   }
   if (opts.timeout_explicit && opts.timeout_ms == 0 && !is_watch_cmd) {

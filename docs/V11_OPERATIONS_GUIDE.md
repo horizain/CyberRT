@@ -38,7 +38,7 @@ export PATH=/opt/cyberrt-v11/bin:$PATH
 export LD_LIBRARY_PATH=/opt/cyberrt-v11/lib:$LD_LIBRARY_PATH
 export CYBER_ZENOH_PLUGIN_PATH=/opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
 ```
-> 若以 `CYBER_BUILD_TOOLS=ON` 构建安装，也可直接执行 `source /opt/cyberrt-v11/setup.bash` 初始化上述环境（`CYBER_BUILD_TOOLS=OFF` 的极简构建未安装 `cyber_tools_auto_complete.bash`，请直接使用上述显式 `export`）。
+> 也可直接执行 `source /opt/cyberrt-v11/setup.bash` 自动初始化上述环境与 `CYBER_ZENOH_PLUGIN_PATH`（已兼容 `CYBER_BUILD_TOOLS=OFF` 极简安装）。
 
 ### 1.3 下游 CMake 工程接入
 
@@ -53,10 +53,10 @@ add_executable(my_node main.cc)
 target_link_libraries(my_node PRIVATE CyberRT::cyber)
 ```
 
-使用 `pkg-config` 编译验证（若 `main.cc` 直接调用 `glog`/`protobuf` 符号，在 `--no-copy-dt-needed-entries` 链接器下需显式附带 `-lglog -lprotobuf`）：
+使用 `pkg-config` 编译验证：
 ```shell
 export PKG_CONFIG_PATH=/opt/cyberrt-v11/lib/pkgconfig
-g++ main.cc $(pkg-config --cflags --libs cyber) -lglog -lprotobuf -o my_node
+g++ main.cc $(pkg-config --cflags --libs cyber) -o my_node
 ```
 
 ---
@@ -133,7 +133,7 @@ cyber_v11_ctl lifecycle set e2e_fusion_node activate
 ```shell
 # 持续订阅 /cyber/health/heartbeat (ZHB1 心跳帧与 lifecycle_state；Ctrl+C 退出，--count N 限定采样次数)
 cyber_v11_ctl health watch --json
-cyber_v11_ctl health watch e2e_fusion_node --count 10
+cyber_v11_ctl health watch e2e_fusion_node --count 10 --stale-ms 1500  # 仅对已观测到心跳的节点在 1x/2x 超时后输出 STALE/DEAD
 ```
 
 `V11Watchdog` 内部维护四级健康状态与回调：`kHealthy` → `kSuspect` → `kDegraded`（`SetOnDegrade`）→ `kDead`（`SetOnDead` + 按指数退避窗口触发 `SetOnRestart`）→ 恢复（`SetOnRecover`）；聚合后的节点状态由 `V11MetricsExporter` 通过 `/metrics` 与 `/healthz` 对外暴露。
@@ -194,7 +194,7 @@ cyber_recorder play -f run.mcap --zero-dds -r 1.0 --clock --clock-hz 100 --clock
 
 1. **下游程序启动报 `File [/apollo/cyber/conf/cyber.pb.conf] does not exist!`**
    - 原因：未设置 `CYBER_PATH`。
-   - 处理：执行 `export CYBER_PATH=/opt/cyberrt-v11/share`（`CYBER_BUILD_TOOLS=ON` 时也可 `source /opt/cyberrt-v11/setup.bash`）。
+   - 处理：执行 `export CYBER_PATH=/opt/cyberrt-v11/share` 或 `source /opt/cyberrt-v11/setup.bash`。
 2. **`cyber_v11_ctl` / `cyber_monitor` / `cyber_recorder` 无法发现跨进程节点或 Topic**
    - 检查 `--plugin` 或 `CYBER_ZENOH_PLUGIN_PATH` 是否指向有效的 `libcyber_transport_zenoh.so`（安装路径通常在 `lib/cyber/plugins/` 下，不在默认 `LD_LIBRARY_PATH` 中）。
    - 检查 `--zenoh-config`（默认 `mode=peer;multicast=1;shm=0`）：若宿主机/容器禁用 UDP 组播，改为 `mode=peer;multicast=0;shm=0;connect=tcp/127.0.0.1:7447`。

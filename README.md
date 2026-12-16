@@ -253,8 +253,8 @@ ctest --preset default --output-on-failure
 
 # 2. 边缘无 DDS 构建（libcyber.so 零 FastDDS/FastCDR 依赖）
 cmake --preset edge-no-dds
-cmake --build build/edge-no-dds -j$(nproc)
-ctest --test-dir build/edge-no-dds --output-on-failure
+cmake --build --preset edge-no-dds -j$(nproc)
+ctest --preset edge-no-dds --output-on-failure
 
 # 3. 启用原生 Zenoh / iceoryx2 动态传输插件（需提前安装 zenohc / iceoryx2-cxx）
 cmake -G Ninja -S . -B build/edge-plugins \

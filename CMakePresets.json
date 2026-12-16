@@ -86,6 +86,10 @@
       "configurePreset": "edge-minimal"
     },
     {
+      "name": "edge-no-dds",
+      "configurePreset": "edge-no-dds"
+    },
+    {
       "name": "arm64-cross",
       "configurePreset": "arm64-cross"
     }
@@ -94,6 +98,13 @@
     {
       "name": "default",
       "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "edge-no-dds",
+      "configurePreset": "edge-no-dds",
       "output": {
         "outputOnFailure": true
       }
