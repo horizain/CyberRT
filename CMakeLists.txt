@@ -341,6 +341,13 @@ if(CYBER_BUILD_TESTS)
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
     CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
   )
+  cyber_add_gtest(cyber_zenoh_ros2_bridge_test cyber/ros_bridge/zenoh_ros2_bridge_test.cc)
+  add_dependencies(cyber_zenoh_ros2_bridge_test cyber_transport_zenoh cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_zenoh_ros2_bridge_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
+  set_tests_properties(cyber_zenoh_ros2_bridge_test PROPERTIES RESOURCE_LOCK cyber_plugins)
 endif()
 
 # -----------------------------------------------------------------------------

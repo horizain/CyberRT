@@ -19,3 +19,14 @@ target_link_libraries(cyber_mixed_isolation_bench
 set_target_properties(cyber_mixed_isolation_bench PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/cyber/benchmark"
 )
+
+add_executable(cyber_ros2_zenoh_bridge_bench
+  ros2_zenoh_bridge_bench.cc
+)
+target_link_libraries(cyber_ros2_zenoh_bridge_bench PRIVATE
+  cyber::core
+  Threads::Threads
+)
+set_target_properties(cyber_ros2_zenoh_bridge_bench PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/cyber/benchmark"
+)
