@@ -1,0 +1,759 @@
+/******************************************************************************
+ * Copyright 2026 The CyberRT V11 Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *****************************************************************************/
+
+#include <gtest/gtest.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "cyber/cyber.h"
+#include "cyber/message/raw_message.h"
+#include "cyber/node/node.h"
+#include "cyber/proto/qos_profile.pb.h"
+#include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/backend/transport_qos.h"
+#include "cyber/transport/backend/transport_qos_proto.h"
+
+namespace apollo {
+namespace cyber {
+namespace transport {
+namespace {
+
+class ScopedPluginUnload {
+ public:
+  ~ScopedPluginUnload() {
+    auto* reg = TransportRegistry::Instance();
+    if (reg) {
+      reg->UnloadAllPlugins();
+    }
+  }
+};
+
+// Mock ABI v3 backend that intentionally does NOT support v4 virtuals
+// (and records a violation if SupportsQos is ever invoked on it).
+class MockV3Backend final : public ITransportBackend {
+ public:
+  std::string Name() const override { return "mock_v3"; }
+  bool Init(const std::string& = "") override { return true; }
+  void Shutdown() override {}
+
+  bool Publish(const std::string& channel, const void* data, size_t size,
+               const MessageInfo& info) override {
+    RawMessageCallback cb;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = subs_.find(channel);
+      if (it != subs_.end()) cb = it->second;
+    }
+    if (cb) {
+      cb(data, size, info);
+    }
+    return true;
+  }
+
+  bool Subscribe(const std::string& channel, RawMessageCallback cb) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    subs_[channel] = std::move(cb);
+    return true;
+  }
+
+  void Unsubscribe(const std::string& channel) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    subs_.erase(channel);
+  }
+
+  // If the router ever calls this on a v3-registered backend, record a violation.
+  bool SupportsQos() const override {
+    v4_called_.store(true);
+    return true;
+  }
+
+  bool WasV4MethodCalled() const { return v4_called_.load(); }
+
+ private:
+  mutable std::atomic<bool> v4_called_{false};
+  std::mutex mu_;
+  std::unordered_map<std::string, RawMessageCallback> subs_;
+};
+
+TEST(CyberV11QosTest, ProtoToTransportQosConversion) {
+  proto::QosProfile p;
+  p.set_reliability(proto::RELIABILITY_BEST_EFFORT);
+  p.set_durability(proto::DURABILITY_TRANSIENT_LOCAL);
+  p.set_history(proto::HISTORY_KEEP_ALL);
+  p.set_depth(16);
+  p.set_deadline_ms(100);
+  p.set_liveliness_lease_ms(250);
+
+  TransportQos qos = TransportQosFromProto(p);
+  EXPECT_EQ(qos.reliability, QosReliability::kBestEffort);
+  EXPECT_EQ(qos.durability, QosDurability::kTransientLocal);
+  EXPECT_EQ(qos.history, QosHistory::kKeepAll);
+  EXPECT_EQ(qos.depth, 16u);
+  EXPECT_EQ(qos.EffectiveDepth(), TransportQos::kMaxDepth);
+  EXPECT_EQ(qos.deadline_ms, 100u);
+  EXPECT_EQ(qos.liveliness_lease_ms, 250u);
+  EXPECT_TRUE(qos.IsTransientLocal());
+  EXPECT_TRUE(qos.IsBestEffort());
+  EXPECT_TRUE(qos.HasTimers());
+
+  TransportQos clamp_low;
+  clamp_low.depth = 0;
+  EXPECT_EQ(clamp_low.EffectiveDepth(), TransportQos::kMinDepth);
+
+  TransportQos clamp_high;
+  clamp_high.depth = 999999;
+  EXPECT_EQ(clamp_high.EffectiveDepth(), TransportQos::kMaxDepth);
+}
+
+TEST(CyberV11QosTest, AbiV3BackwardCompatAndRouterLatchCache) {
+  auto* reg = TransportRegistry::Instance();
+  auto mock = std::make_shared<MockV3Backend>();
+  ASSERT_TRUE(reg->RegisterBackendWithAbi(mock, 3));
+
+  EXPECT_EQ(reg->GetBackendAbiVersion("mock_v3"), 3u);
+  EXPECT_FALSE(reg->IsV4Capable(mock.get()));
+
+  auto* router = HybridTransportRouter::Global();
+  const std::string ch = "/v11/qos/mock_v3_latch";
+
+  TransportQos pub_qos;
+  pub_qos.durability = QosDurability::kTransientLocal;
+  pub_qos.depth = 3;
+  EXPECT_TRUE(router->ConfigurePublisher(ch, pub_qos, mock));
+
+  // Publish 5 messages before any subscriber joins.
+  for (int i = 1; i <= 5; ++i) {
+    std::string payload = "msg_" + std::to_string(i);
+    MessageInfo info;
+    info.set_seq_num(static_cast<uint64_t>(i));
+    EXPECT_TRUE(router->PublishOnBackend(mock, ch, payload.data(),
+                                         payload.size(), info));
+  }
+
+  // Late joiner with TRANSIENT_LOCAL should receive last 3 messages (msg_3..5).
+  std::vector<std::string> received;
+  std::mutex mu;
+  TransportQos sub_qos;
+  sub_qos.durability = QosDurability::kTransientLocal;
+  sub_qos.depth = 3;
+  uint64_t sid = router->SubscribeScoped(
+      ch,
+      [&](const void* data, size_t size, const MessageInfo&) {
+        std::lock_guard<std::mutex> lk(mu);
+        received.emplace_back(static_cast<const char*>(data), size);
+      },
+      sub_qos, nullptr, mock);
+  EXPECT_GT(sid, 0u);
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    ASSERT_EQ(received.size(), 3u);
+    EXPECT_EQ(received[0], "msg_3");
+    EXPECT_EQ(received[1], "msg_4");
+    EXPECT_EQ(received[2], "msg_5");
+  }
+
+  // VOLATILE late joiner should NOT receive latched messages.
+  std::vector<std::string> volatile_rx;
+  TransportQos vol_qos;
+  vol_qos.durability = QosDurability::kVolatile;
+  uint64_t vid = router->SubscribeScoped(
+      ch,
+      [&](const void* data, size_t size, const MessageInfo&) {
+        volatile_rx.emplace_back(static_cast<const char*>(data), size);
+      },
+      vol_qos, nullptr, mock);
+  EXPECT_GT(vid, 0u);
+  EXPECT_TRUE(volatile_rx.empty());
+
+  // Critical ABI safety guarantee: router must never invoke v4 virtuals on a v3
+  // backend.
+  EXPECT_FALSE(mock->WasV4MethodCalled());
+
+  router->UnsubscribeScoped(sid);
+  router->UnsubscribeScoped(vid);
+  router->ReleasePublisher(ch, mock);
+  reg->UnregisterBackend("mock_v3");
+}
+
+TEST(CyberV11QosTest, DeadlineAndLivelinessCallbacks) {
+  auto* router = HybridTransportRouter::Global();
+  auto local_backend = TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local_backend, nullptr);
+  const std::string ch = "/v11/qos/deadline_liveliness";
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int deadline_missed = 0;
+  int liveliness_lost = 0;
+  int liveliness_restored = 0;
+
+  TransportQos sub_qos;
+  sub_qos.deadline_ms = 60;
+  sub_qos.liveliness_lease_ms = 120;
+
+  uint64_t sid = router->SubscribeScoped(
+      ch, [](const void*, size_t, const MessageInfo&) {}, sub_qos,
+      [&](const QosEvent& ev) {
+        std::lock_guard<std::mutex> lk(mu);
+        EXPECT_EQ(ev.channel, ch);
+        if (ev.type == QosEventType::kDeadlineMissed) {
+          ++deadline_missed;
+        } else if (ev.type == QosEventType::kLivelinessLost) {
+          ++liveliness_lost;
+        } else if (ev.type == QosEventType::kLivelinessRestored) {
+          ++liveliness_restored;
+        }
+        cv.notify_all();
+      },
+      local_backend);
+  EXPECT_GT(sid, 0u);
+
+  // Wait for both deadline missed and liveliness lost to fire.
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(1500), [&] {
+      return deadline_missed >= 1 && liveliness_lost >= 1;
+    }));
+  }
+
+  // Publish a message -> liveliness should be restored!
+  const std::string ping = "alive";
+  MessageInfo info;
+  info.set_seq_num(1);
+  router->PublishOnBackend(local_backend, ch, ping.data(), ping.size(), info);
+
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(1000),
+                            [&] { return liveliness_restored >= 1; }));
+  }
+
+  router->UnsubscribeScoped(sid);
+}
+
+TEST(CyberV11QosTest, ZenohPluginQosTransientLocalAndBestEffort) {
+#ifdef CYBER_ZENOH_PLUGIN_PATH
+  ScopedPluginUnload unload_guard;
+  auto* reg = TransportRegistry::Instance();
+  std::string loaded_name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &loaded_name, true));
+  EXPECT_EQ(reg->GetBackendAbiVersion("zenoh"), kTransportPluginAbiVersion);
+
+  auto backend = reg->GetBackend("zenoh");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->Init());
+  EXPECT_TRUE(reg->IsV4Capable(backend.get()));
+  EXPECT_TRUE(backend->SupportsQos());
+
+  auto* router = HybridTransportRouter::Global();
+  const std::string ch = "/v11/qos/zenoh_latch";
+
+  TransportQos pub_qos;
+  pub_qos.durability = QosDurability::kTransientLocal;
+  pub_qos.reliability = QosReliability::kReliable;
+  pub_qos.depth = 2;
+  EXPECT_TRUE(router->ConfigurePublisher(ch, pub_qos, backend));
+
+  for (int i = 1; i <= 4; ++i) {
+    std::string payload = "zmsg_" + std::to_string(i);
+    MessageInfo info;
+    info.set_seq_num(static_cast<uint64_t>(i));
+    EXPECT_TRUE(router->PublishOnBackend(backend, ch, payload.data(),
+                                         payload.size(), info));
+  }
+
+  // Late joiner should get zmsg_3 and zmsg_4.
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<std::string> rx;
+  TransportQos sub_qos;
+  sub_qos.durability = QosDurability::kTransientLocal;
+  sub_qos.depth = 2;
+
+  uint64_t sid = router->SubscribeScoped(
+      ch,
+      [&](const void* data, size_t size, const MessageInfo&) {
+        std::lock_guard<std::mutex> lk(mu);
+        rx.emplace_back(static_cast<const char*>(data), size);
+        cv.notify_all();
+      },
+      sub_qos, nullptr, backend);
+  EXPECT_GT(sid, 0u);
+
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                            [&] { return rx.size() >= 2u; }));
+    EXPECT_EQ(rx[0], "zmsg_3");
+    EXPECT_EQ(rx[1], "zmsg_4");
+  }
+
+  // BEST_EFFORT channel test.
+  const std::string be_ch = "/v11/qos/zenoh_best_effort";
+  TransportQos be_qos;
+  be_qos.reliability = QosReliability::kBestEffort;
+  be_qos.durability = QosDurability::kVolatile;
+  EXPECT_TRUE(router->ConfigurePublisher(be_ch, be_qos, backend));
+
+  int be_count = 0;
+  uint64_t be_sid = router->SubscribeScoped(
+      be_ch,
+      [&](const void*, size_t, const MessageInfo&) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++be_count;
+        cv.notify_all();
+      },
+      be_qos, nullptr, backend);
+  EXPECT_GT(be_sid, 0u);
+
+  const std::string be_msg = "fast_frame";
+  MessageInfo info;
+  info.set_seq_num(1);
+  EXPECT_TRUE(router->PublishOnBackend(backend, be_ch, be_msg.data(),
+                                       be_msg.size(), info));
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                            [&] { return be_count >= 1; }));
+  }
+
+  router->UnsubscribeScoped(be_sid);
+  router->ReleasePublisher(be_ch, backend);
+  router->UnsubscribeScoped(sid);
+  router->ReleasePublisher(ch, backend);
+  backend.reset();
+#else
+  GTEST_SKIP() << "CYBER_ZENOH_PLUGIN_PATH not defined";
+#endif
+}
+
+TEST(CyberV11QosTest, Iceoryx2PluginQosTransientLocal) {
+#ifdef CYBER_ICEORYX2_PLUGIN_PATH
+  ScopedPluginUnload unload_guard;
+  auto* reg = TransportRegistry::Instance();
+  std::string loaded_name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &loaded_name, true));
+  EXPECT_EQ(reg->GetBackendAbiVersion("iceoryx2"), kTransportPluginAbiVersion);
+
+  auto backend = reg->GetBackend("iceoryx2");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->Init());
+  EXPECT_TRUE(reg->IsV4Capable(backend.get()));
+  EXPECT_TRUE(backend->SupportsQos());
+
+  auto* router = HybridTransportRouter::Global();
+  const std::string ch =
+      "/v11/qos/iox2_latch_" + std::to_string(static_cast<int>(getpid()));
+
+  TransportQos pub_qos;
+  pub_qos.durability = QosDurability::kTransientLocal;
+  pub_qos.depth = 2;
+  EXPECT_TRUE(router->ConfigurePublisher(ch, pub_qos, backend));
+
+  for (int i = 1; i <= 3; ++i) {
+    std::string payload = "iox_" + std::to_string(i);
+    MessageInfo info;
+    info.set_seq_num(static_cast<uint64_t>(i));
+    EXPECT_TRUE(router->PublishOnBackend(backend, ch, payload.data(),
+                                         payload.size(), info));
+  }
+
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<std::string> rx;
+  TransportQos sub_qos;
+  sub_qos.durability = QosDurability::kTransientLocal;
+  sub_qos.depth = 2;
+
+  uint64_t sid = router->SubscribeScoped(
+      ch,
+      [&](const void* data, size_t size, const MessageInfo&) {
+        std::lock_guard<std::mutex> lk(mu);
+        rx.emplace_back(static_cast<const char*>(data), size);
+        cv.notify_all();
+      },
+      sub_qos, nullptr, backend);
+  EXPECT_GT(sid, 0u);
+
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                            [&] { return rx.size() >= 2u; }));
+    EXPECT_EQ(rx[0], "iox_2");
+    EXPECT_EQ(rx[1], "iox_3");
+  }
+
+  router->UnsubscribeScoped(sid);
+  router->ReleasePublisher(ch, backend);
+  backend.reset();
+#else
+  GTEST_SKIP() << "CYBER_ICEORYX2_PLUGIN_PATH not defined";
+#endif
+}
+
+TEST(CyberV11QosTest, WriterReaderEndToEndQosAndDeadline) {
+#ifdef CYBER_ZENOH_PLUGIN_PATH
+  ScopedPluginUnload unload_guard;
+  auto* reg = TransportRegistry::Instance();
+  std::string loaded_name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &loaded_name, true));
+  auto zbackend = reg->GetBackend("zenoh");
+  ASSERT_NE(zbackend, nullptr);
+  ASSERT_TRUE(zbackend->Init());
+
+  auto* router = HybridTransportRouter::Global();
+  const std::string ch = "/v11/qos/writer_reader_e2e";
+  router->AddRoute(ch, "zenoh");
+
+  auto node = CreateNode("qos_e2e_node");
+  ASSERT_NE(node, nullptr);
+
+  proto::RoleAttributes writer_attr;
+  writer_attr.set_channel_name(ch);
+  writer_attr.mutable_qos_profile()->set_durability(
+      proto::DURABILITY_TRANSIENT_LOCAL);
+  writer_attr.mutable_qos_profile()->set_depth(2);
+
+  auto writer = node->CreateWriter<message::RawMessage>(writer_attr);
+  ASSERT_NE(writer, nullptr);
+
+  EXPECT_TRUE(writer->Write(std::make_shared<message::RawMessage>("alpha")));
+  EXPECT_TRUE(writer->Write(std::make_shared<message::RawMessage>("beta")));
+  EXPECT_TRUE(writer->Write(std::make_shared<message::RawMessage>("gamma")));
+
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<std::string> rx;
+  int deadline_events = 0;
+
+  ReaderConfig reader_cfg;
+  reader_cfg.channel_name = ch;
+  reader_cfg.qos_profile.set_durability(proto::DURABILITY_TRANSIENT_LOCAL);
+  reader_cfg.qos_profile.set_depth(2);
+  reader_cfg.qos_profile.set_deadline_ms(80);
+
+  auto reader = node->CreateReader<message::RawMessage>(
+      reader_cfg, [&](const std::shared_ptr<message::RawMessage>& msg) {
+        std::lock_guard<std::mutex> lk(mu);
+        rx.push_back(msg->message);
+        cv.notify_all();
+      });
+  ASSERT_NE(reader, nullptr);
+
+  reader->SetQosEventCallback([&](const QosEvent& ev) {
+    if (ev.type == QosEventType::kDeadlineMissed) {
+      std::lock_guard<std::mutex> lk(mu);
+      ++deadline_events;
+      cv.notify_all();
+    }
+  });
+
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(1500),
+                            [&] { return rx.size() >= 2u; }));
+    EXPECT_EQ(rx[0], "beta");
+    EXPECT_EQ(rx[1], "gamma");
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(1500),
+                            [&] { return deadline_events >= 1; }));
+  }
+
+  reader->Shutdown();
+  writer->Shutdown();
+  reader.reset();
+  writer.reset();
+  node.reset();
+  router->RemoveRoute(ch);
+  zbackend.reset();
+#else
+  GTEST_SKIP() << "CYBER_ZENOH_PLUGIN_PATH not defined";
+#endif
+}
+
+TEST(CyberV11QosTest, VolatileReleasePreservesTransientLocalAndSecondSubReplays) {
+  auto* router = HybridTransportRouter::Global();
+  auto local_backend = TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local_backend, nullptr);
+  const std::string ch = "/v11/qos/coexisting_writers";
+
+  TransportQos tl_qos;
+  tl_qos.durability = QosDurability::kTransientLocal;
+  tl_qos.depth = 2;
+  TransportQos vol_qos;
+  vol_qos.durability = QosDurability::kVolatile;
+
+  EXPECT_TRUE(router->ConfigurePublisher(ch, tl_qos, local_backend));
+  EXPECT_TRUE(router->ConfigurePublisher(ch, vol_qos, local_backend));
+
+  // Releasing the VOLATILE writer must NOT destroy the TRANSIENT_LOCAL cache.
+  router->ReleasePublisher(ch, local_backend);
+
+  MessageInfo info;
+  info.set_seq_num(1);
+  EXPECT_TRUE(router->PublishOnBackend(local_backend, ch, "k1", 2, info));
+  info.set_seq_num(2);
+  EXPECT_TRUE(router->PublishOnBackend(local_backend, ch, "k2", 2, info));
+
+  std::vector<std::string> sub1_rx;
+  uint64_t s1 = router->SubscribeScoped(
+      ch,
+      [&](const void* d, size_t n, const MessageInfo&) {
+        sub1_rx.emplace_back(static_cast<const char*>(d), n);
+      },
+      tl_qos, nullptr, local_backend);
+  ASSERT_EQ(sub1_rx.size(), 2u);
+  EXPECT_EQ(sub1_rx[0], "k1");
+  EXPECT_EQ(sub1_rx[1], "k2");
+
+  // 2nd late-joining TRANSIENT_LOCAL subscriber on the active channel.
+  std::vector<std::string> sub2_rx;
+  uint64_t s2 = router->SubscribeScoped(
+      ch,
+      [&](const void* d, size_t n, const MessageInfo&) {
+        sub2_rx.emplace_back(static_cast<const char*>(d), n);
+      },
+      tl_qos, nullptr, local_backend);
+  ASSERT_EQ(sub2_rx.size(), 2u);
+  EXPECT_EQ(sub2_rx[0], "k1");
+  EXPECT_EQ(sub2_rx[1], "k2");
+
+  router->UnsubscribeScoped(s1);
+  router->UnsubscribeScoped(s2);
+  router->ReleasePublisher(ch, local_backend);
+}
+
+TEST(CyberV11QosTest, ReentrantUnsubscribeInsideQosEventCallback) {
+  auto* router = HybridTransportRouter::Global();
+  auto local_backend = TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local_backend, nullptr);
+  const std::string ch = "/v11/qos/reentrant_unsub";
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool unsubscribed = false;
+  std::atomic<uint64_t> sid_holder{0};
+
+  TransportQos sub_qos;
+  sub_qos.deadline_ms = 50;
+
+  uint64_t sid = router->SubscribeScoped(
+      ch, [](const void*, size_t, const MessageInfo&) {}, sub_qos,
+      [&](const QosEvent& ev) {
+        if (ev.type == QosEventType::kDeadlineMissed) {
+          uint64_t id = sid_holder.exchange(0);
+          if (id != 0) {
+            router->UnsubscribeScoped(id);
+            std::lock_guard<std::mutex> lk(mu);
+            unsubscribed = true;
+            cv.notify_all();
+          }
+        }
+      },
+      local_backend);
+  ASSERT_GT(sid, 0u);
+  sid_holder.store(sid);
+
+  std::unique_lock<std::mutex> lk(mu);
+  ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(1500),
+                          [&] { return unsubscribed; }));
+}
+
+#ifdef CYBER_TEST_NATIVE_ZENOH
+std::string g_self_exe;
+
+uint16_t PickFreeTcpPort() {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return 0;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  uint16_t port = 0;
+  if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+      port = ntohs(addr.sin_port);
+    }
+  }
+  close(fd);
+  return port;
+}
+
+TEST(CyberV11QosTest, NativeZenohCrossProcessTransientLocalReplay) {
+  ASSERT_FALSE(g_self_exe.empty());
+  const uint16_t port = PickFreeTcpPort();
+  ASSERT_GT(port, 0u);
+  const std::string ch =
+      "/v11/qos/xproc_zenoh_" + std::to_string(static_cast<int>(getpid()));
+  const std::string port_str = std::to_string(port);
+
+  int ready_pipe[2] = {-1, -1};
+  int done_pipe[2] = {-1, -1};
+  ASSERT_EQ(pipe(ready_pipe), 0);
+  ASSERT_EQ(pipe(done_pipe), 0);
+
+  pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    close(ready_pipe[0]);
+    close(done_pipe[1]);
+    std::string rfd = std::to_string(ready_pipe[1]);
+    std::string dfd = std::to_string(done_pipe[0]);
+    char* args[] = {
+        const_cast<char*>(g_self_exe.c_str()),
+        const_cast<char*>("--xproc-latch-pub"),
+        const_cast<char*>(ch.c_str()),
+        const_cast<char*>(port_str.c_str()),
+        const_cast<char*>(rfd.c_str()),
+        const_cast<char*>(dfd.c_str()),
+        nullptr,
+    };
+    execv(g_self_exe.c_str(), args);
+    _exit(127);
+  }
+
+  close(ready_pipe[1]);
+  close(done_pipe[0]);
+  char ready = 0;
+  ASSERT_EQ(read(ready_pipe[0], &ready, 1), 1);
+  close(ready_pipe[0]);
+  ASSERT_EQ(ready, 'R');
+
+  {
+    ScopedPluginUnload guard;
+    auto* reg = TransportRegistry::Instance();
+    std::string name;
+    ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &name, true));
+    auto zb = reg->GetBackend("zenoh");
+    ASSERT_NE(zb, nullptr);
+    ASSERT_TRUE(zb->Init("connect=tcp/127.0.0.1:" + port_str));
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> rx;
+    TransportQos sq;
+    sq.durability = QosDurability::kTransientLocal;
+    sq.depth = 2;
+
+    for (int attempt = 0; attempt < 10; ++attempt) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        rx.clear();
+      }
+      ASSERT_TRUE(zb->SubscribeWithQos(
+          ch, sq,
+          [&](const void* d, size_t n, const MessageInfo&) {
+            std::lock_guard<std::mutex> lk(mu);
+            rx.emplace_back(static_cast<const char*>(d), n);
+            cv.notify_all();
+          }));
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        if (cv.wait_for(lk, std::chrono::milliseconds(300),
+                        [&] { return rx.size() >= 2u; })) {
+          break;
+        }
+      }
+      zb->Unsubscribe(ch);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      ASSERT_EQ(rx.size(), 2u);
+      EXPECT_EQ(rx[0], "xp_2");
+      EXPECT_EQ(rx[1], "xp_3");
+    }
+    zb->Unsubscribe(ch);
+    zb.reset();
+  }
+
+  char done = 'D';
+  (void)write(done_pipe[1], &done, 1);
+  close(done_pipe[1]);
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
+}  // namespace
+}  // namespace transport
+}  // namespace cyber
+}  // namespace apollo
+
+int main(int argc, char** argv) {
+#ifdef CYBER_TEST_NATIVE_ZENOH
+  if (argc == 6 && std::string(argv[1]) == "--xproc-latch-pub") {
+    const std::string ch = argv[2];
+    const std::string port_str = argv[3];
+    const int ready_fd = std::stoi(argv[4]);
+    const int done_fd = std::stoi(argv[5]);
+    int rc = 1;
+    {
+      auto* reg = apollo::cyber::transport::TransportRegistry::Instance();
+      std::string name;
+      if (reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &name, true)) {
+        auto zb = reg->GetBackend("zenoh");
+        if (zb && zb->Init("listen=tcp/127.0.0.1:" + port_str)) {
+          apollo::cyber::transport::TransportQos pq;
+          pq.durability = apollo::cyber::transport::QosDurability::kTransientLocal;
+          pq.depth = 2;
+          if (zb->ConfigurePublisher(ch, pq)) {
+            for (int i = 1; i <= 3; ++i) {
+              std::string p = "xp_" + std::to_string(i);
+              apollo::cyber::transport::MessageInfo info;
+              info.set_seq_num(static_cast<uint64_t>(i));
+              zb->Publish(ch, p.data(), p.size(), info);
+            }
+            char sig = 'R';
+            (void)write(ready_fd, &sig, 1);
+            char done = 0;
+            (void)read(done_fd, &done, 1);
+            zb->ReleasePublisher(ch);
+            rc = 0;
+          }
+        }
+        zb.reset();
+      }
+      reg->UnloadAllPlugins();
+    }
+    close(ready_fd);
+    close(done_fd);
+    return rc;
+  }
+  apollo::cyber::transport::g_self_exe = argv[0];
+#endif
+  testing::InitGoogleTest(&argc, argv);
+  apollo::cyber::Init(argv[0]);
+  int rc = RUN_ALL_TESTS();
+  return rc;
+}

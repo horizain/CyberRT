@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <sys/resource.h>
 
@@ -76,6 +77,124 @@ std::string NormalizeZenohRpcKeyExpr(const std::string& service_name) {
   const std::string norm = NormalizeZenohKeyExpr(service_name);
   if (norm.empty()) return "";
   return "cyber/rpc/" + norm;
+}
+
+struct LatchSample {
+  std::string payload;
+  MessageInfo info;
+};
+
+struct ChannelLatchCache {
+  uint32_t max_depth = 1;
+  uint32_t ref_count = 0;
+  size_t total_bytes = 0;
+  bool queryable_registered = false;
+  std::deque<LatchSample> samples;
+};
+
+void AppendU32Le(std::string* out, uint32_t v) {
+  uint8_t b[4] = {
+      static_cast<uint8_t>(v & 0xFFu),
+      static_cast<uint8_t>((v >> 8) & 0xFFu),
+      static_cast<uint8_t>((v >> 16) & 0xFFu),
+      static_cast<uint8_t>((v >> 24) & 0xFFu),
+  };
+  out->append(reinterpret_cast<const char*>(b), 4);
+}
+
+bool ReadU32Le(const uint8_t* p, size_t len, size_t* off, uint32_t* out) {
+  if (*off > len || len - *off < 4) return false;
+  *out = static_cast<uint32_t>(p[*off]) |
+         (static_cast<uint32_t>(p[*off + 1]) << 8) |
+         (static_cast<uint32_t>(p[*off + 2]) << 16) |
+         (static_cast<uint32_t>(p[*off + 3]) << 24);
+  *off += 4;
+  return true;
+}
+
+void AppendU64Le(std::string* out, uint64_t v) {
+  uint8_t b[8];
+  for (int i = 0; i < 8; ++i) {
+    b[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+  }
+  out->append(reinterpret_cast<const char*>(b), 8);
+}
+
+bool ReadU64Le(const uint8_t* p, size_t len, size_t* off, uint64_t* out) {
+  if (*off > len || len - *off < 8) return false;
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) {
+    v |= (static_cast<uint64_t>(p[*off + i]) << (i * 8));
+  }
+  *off += 8;
+  *out = v;
+  return true;
+}
+
+std::string EncodeLatchBatch(const std::vector<LatchSample>& samples) {
+  std::string out;
+  out.append("ZLCH", 4);
+  AppendU32Le(&out, static_cast<uint32_t>(samples.size()));
+  for (const auto& s : samples) {
+    std::string meta(MessageInfo::kSize, static_cast<char>(0));
+    s.info.SerializeTo(meta.data(), MessageInfo::kSize);
+    AppendU64Le(&meta, s.info.send_time());
+    AppendU32Le(&out, static_cast<uint32_t>(meta.size()));
+    out.append(meta);
+    AppendU32Le(&out, static_cast<uint32_t>(s.payload.size()));
+    out.append(s.payload);
+  }
+  return out;
+}
+
+bool DecodeLatchBatch(const std::string& bytes,
+                      std::vector<LatchSample>* out) {
+  if (bytes.size() < 8 || std::memcmp(bytes.data(), "ZLCH", 4) != 0) {
+    return false;
+  }
+  const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
+  const size_t len = bytes.size();
+  size_t off = 4;
+  uint32_t count = 0;
+  if (!ReadU32Le(p, len, &off, &count) || count > TransportQos::kMaxDepth) {
+    return false;
+  }
+  std::vector<LatchSample> decoded;
+  decoded.reserve(count);
+  size_t total_payload_bytes = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t mlen = 0;
+    if (!ReadU32Le(p, len, &off, &mlen) || mlen > len - off ||
+        mlen < MessageInfo::kSize) {
+      return false;
+    }
+    LatchSample s;
+    if (!s.info.DeserializeFrom(reinterpret_cast<const char*>(p + off),
+                                MessageInfo::kSize)) {
+      return false;
+    }
+    if (mlen >= MessageInfo::kSize + sizeof(uint64_t)) {
+      size_t st_off = off + MessageInfo::kSize;
+      uint64_t st = 0;
+      if (!ReadU64Le(p, off + mlen, &st_off, &st)) {
+        return false;
+      }
+      s.info.set_send_time(st);
+    }
+    off += mlen;
+    uint32_t plen = 0;
+    if (!ReadU32Le(p, len, &off, &plen) || plen > len - off) return false;
+    if (plen > TransportQos::kMaxLatchBytesPerChannel - total_payload_bytes) {
+      return false;
+    }
+    total_payload_bytes += plen;
+    s.payload.assign(reinterpret_cast<const char*>(p + off), plen);
+    off += plen;
+    decoded.push_back(std::move(s));
+  }
+  if (off != len) return false;
+  *out = std::move(decoded);
+  return true;
 }
 
 #ifdef CYBER_HAS_ZENOHC
@@ -389,6 +508,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     std::unordered_map<std::string, std::vector<std::shared_ptr<SubscriberHolder>>>
         subs;
     std::vector<std::shared_ptr<SubscriberHolder>> retired;
+    std::vector<std::shared_ptr<PublisherHolder>> retired_pubs;
     std::unordered_map<std::string, std::shared_ptr<QueryableHolder>> qbls;
     std::vector<std::shared_ptr<QueryableHolder>> retired_qbls;
 #if defined(Z_FEATURE_UNSTABLE_API)
@@ -413,8 +533,15 @@ class ZenohTransportBackend final : public ITransportBackend {
       }
 #endif
       pubs.swap(publishers_);
+      channel_qos_.clear();
+      pub_qos_refs_.clear();
+      {
+        std::lock_guard<std::mutex> llk(latch_mtx_);
+        latch_caches_.clear();
+      }
       subs.swap(subscribers_);
       retired.swap(retired_subscribers_);
+      retired_pubs.swap(retired_publishers_);
       qbls.swap(queryables_);
       retired_qbls.swap(retired_queryables_);
       for (auto& kv : qbls) {
@@ -435,6 +562,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     // Drop subscribers & queryables outside mtx_ to avoid callback lock-order inversions.
     subs.clear();
     retired.clear();
+    retired_pubs.clear();
     qbls.clear();
     retired_qbls.clear();
 
@@ -510,6 +638,16 @@ class ZenohTransportBackend final : public ITransportBackend {
         z_publisher_options_default(&opts);
         opts.is_express = express_;
         opts.congestion_control = congestion_;
+        auto qit = channel_qos_.find(key);
+        if (qit != channel_qos_.end()) {
+          if (qit->second.reliability == QosReliability::kBestEffort) {
+            opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
+            opts.is_express = true;
+          } else if (qit->second.reliability == QosReliability::kReliable) {
+            opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
+            opts.is_express = false;
+          }
+        }
         if (z_declare_publisher(z_loan(session_), &holder->pub, z_loan(ke),
                                 &opts) != Z_OK) {
           return false;
@@ -581,6 +719,9 @@ class ZenohTransportBackend final : public ITransportBackend {
     const z_result_t rc =
         z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
     pub.reset();
+    if (rc == Z_OK) {
+      RecordNativeLatch(key, data, size, info);
+    }
     return rc == Z_OK;
   }
 
@@ -698,6 +839,16 @@ class ZenohTransportBackend final : public ITransportBackend {
         z_publisher_options_default(&opts);
         opts.is_express = express_;
         opts.congestion_control = congestion_;
+        auto qit = channel_qos_.find(key);
+        if (qit != channel_qos_.end()) {
+          if (qit->second.reliability == QosReliability::kBestEffort) {
+            opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
+            opts.is_express = true;
+          } else if (qit->second.reliability == QosReliability::kReliable) {
+            opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
+            opts.is_express = false;
+          }
+        }
         if (z_declare_publisher(z_loan(session_), &holder->pub, z_loan(ke),
                                 &opts) != Z_OK) {
           return false;
@@ -708,6 +859,12 @@ class ZenohTransportBackend final : public ITransportBackend {
       }
     }
 
+    std::string latch_copy;
+    bool need_latch = HasNativeLatch(key);
+    if (need_latch && logical_size <= TransportQos::kMaxLatchBytesPerChannel &&
+        raw_data != nullptr && logical_size > 0) {
+      latch_copy.assign(reinterpret_cast<const char*>(raw_data), logical_size);
+    }
     z_owned_bytes_t payload;
     state->consumed = true;
     if (z_bytes_from_shm_mut(&payload, z_move(state->shm_buf)) != Z_OK) {
@@ -734,6 +891,10 @@ class ZenohTransportBackend final : public ITransportBackend {
     const z_result_t rc =
         z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
     pub.reset();
+    if (rc == Z_OK && need_latch &&
+        logical_size <= TransportQos::kMaxLatchBytesPerChannel) {
+      RecordNativeLatch(key, latch_copy.data(), latch_copy.size(), info);
+    }
     return rc == Z_OK;
 #else
     return ITransportBackend::PublishLoaned(channel, std::move(buffer), info);
@@ -1288,10 +1449,221 @@ class ZenohTransportBackend final : public ITransportBackend {
   std::unordered_map<std::string, std::vector<std::shared_ptr<SubscriberHolder>>>
       subscribers_;
   std::vector<std::shared_ptr<SubscriberHolder>> retired_subscribers_;
+  std::vector<std::shared_ptr<PublisherHolder>> retired_publishers_;
 #if defined(Z_FEATURE_UNSTABLE_API)
   z_owned_cancellation_token_t shutdown_cancel_{};
   bool shutdown_cancel_valid_ = false;
 #endif
+ public:
+  bool SupportsQos() const override { return true; }
+
+  bool ConfigurePublisher(const std::string& channel,
+                          const TransportQos& qos) override {
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) return false;
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    std::shared_ptr<PublisherHolder> dropped_pub;
+    bool need_register_queryable = false;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (state_ != LifecycleState::kRunning) return false;
+      channel_qos_[key] = qos;
+      ++pub_qos_refs_[key];
+      // Extract cached publisher under mtx_ and drop it outside mtx_.
+      auto pit = publishers_.find(key);
+      if (pit != publishers_.end()) {
+        if (g_zenoh_callback_depth > 0) {
+          retired_publishers_.push_back(std::move(pit->second));
+        } else {
+          dropped_pub = std::move(pit->second);
+        }
+        publishers_.erase(pit);
+      }
+    }
+    dropped_pub.reset();
+
+    if (qos.IsTransientLocal()) {
+      {
+        std::lock_guard<std::mutex> llk(latch_mtx_);
+        auto& c = latch_caches_[key];
+        if (!c) {
+          c = std::make_shared<ChannelLatchCache>();
+          c->max_depth = qos.EffectiveDepth();
+        } else {
+          c->max_depth = std::max(c->max_depth, qos.EffectiveDepth());
+        }
+        if (!c->queryable_registered) {
+          c->queryable_registered = true;
+          need_register_queryable = true;
+        }
+      }
+      if (need_register_queryable) {
+        const std::string svc = "__latch/" + key;
+        const std::string kcopy = key;
+        const bool reg_ok = RegisterService(
+            svc, [this, kcopy](const void*, size_t, std::string* out_resp) {
+              std::vector<LatchSample> snap;
+              {
+                std::lock_guard<std::mutex> llk(latch_mtx_);
+                auto it = latch_caches_.find(kcopy);
+                if (it != latch_caches_.end() && it->second) {
+                  snap.assign(it->second->samples.begin(),
+                              it->second->samples.end());
+                }
+              }
+              *out_resp = EncodeLatchBatch(snap);
+              return true;
+            });
+        bool need_cleanup = false;
+        {
+          std::lock_guard<std::mutex> llk(latch_mtx_);
+          auto it = latch_caches_.find(kcopy);
+          if (!reg_ok) {
+            if (it != latch_caches_.end() && it->second) {
+              it->second->queryable_registered = false;
+            }
+          } else if (it == latch_caches_.end()) {
+            // Cache was released concurrently while RegisterService was running.
+            need_cleanup = true;
+          }
+        }
+        if (need_cleanup) {
+          UnregisterService(svc);
+        }
+      }
+    }
+    return true;
+  }
+
+  void ReleasePublisher(const std::string& channel) override {
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) return;
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    std::shared_ptr<PublisherHolder> dropped_pub;
+    bool all_pubs_released = false;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = pub_qos_refs_.find(key);
+      if (it != pub_qos_refs_.end()) {
+        if (it->second > 1) {
+          --it->second;
+        } else {
+          pub_qos_refs_.erase(it);
+          channel_qos_.erase(key);
+          all_pubs_released = true;
+          auto pit = publishers_.find(key);
+          if (pit != publishers_.end()) {
+            if (g_zenoh_callback_depth > 0) {
+              retired_publishers_.push_back(std::move(pit->second));
+            } else {
+              dropped_pub = std::move(pit->second);
+            }
+            publishers_.erase(pit);
+          }
+        }
+      }
+    }
+    dropped_pub.reset();
+
+    if (all_pubs_released) {
+      bool unregister_queryable = false;
+      {
+        std::lock_guard<std::mutex> llk(latch_mtx_);
+        auto it = latch_caches_.find(key);
+        if (it != latch_caches_.end() && it->second) {
+          unregister_queryable = it->second->queryable_registered;
+          latch_caches_.erase(it);
+        }
+      }
+      if (unregister_queryable) {
+        UnregisterService("__latch/" + key);
+      }
+    }
+  }
+
+  bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
+                        RawMessageCallback callback,
+                        QosEventCallback /*event_cb*/ = nullptr) override {
+    if (!callback) return false;
+    auto cb_copy = qos.IsTransientLocal() ? callback : nullptr;
+    if (!Subscribe(channel, std::move(callback))) {
+      return false;
+    }
+    if (qos.IsTransientLocal() && cb_copy) {
+      const std::string key = NormalizeZenohKeyExpr(channel);
+      if (!key.empty()) {
+        std::vector<LatchSample> snap;
+        bool found_local = false;
+        {
+          std::lock_guard<std::mutex> llk(latch_mtx_);
+          auto it = latch_caches_.find(key);
+          if (it != latch_caches_.end() && it->second) {
+            found_local = true;
+            const auto& samples = it->second->samples;
+            const uint32_t lim = qos.EffectiveDepth();
+            const size_t start =
+                (samples.size() > lim) ? (samples.size() - lim) : 0;
+            snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
+                        samples.end());
+          }
+        }
+        if (!found_local && g_zenoh_callback_depth == 0) {
+          std::string resp;
+          if (CallService("__latch/" + key, nullptr, 0, /*timeout_ms=*/200,
+                          &resp)) {
+            std::vector<LatchSample> remote;
+            if (DecodeLatchBatch(resp, &remote)) {
+              const uint32_t lim = qos.EffectiveDepth();
+              const size_t start =
+                  (remote.size() > lim) ? (remote.size() - lim) : 0;
+              snap.assign(
+                  std::make_move_iterator(remote.begin() +
+                                          static_cast<std::ptrdiff_t>(start)),
+                  std::make_move_iterator(remote.end()));
+            }
+          }
+        }
+        for (const auto& s : snap) {
+          cb_copy(s.payload.data(), s.payload.size(), s.info);
+        }
+      }
+    }
+    return true;
+  }
+
+ private:
+  bool HasNativeLatch(const std::string& key) const {
+    std::lock_guard<std::mutex> llk(latch_mtx_);
+    return latch_caches_.count(key) > 0;
+  }
+
+  void RecordNativeLatch(const std::string& key, const void* data, size_t size,
+                         const MessageInfo& info) {
+    if (size > TransportQos::kMaxLatchBytesPerChannel) return;
+    std::lock_guard<std::mutex> llk(latch_mtx_);
+    auto it = latch_caches_.find(key);
+    if (it == latch_caches_.end() || !it->second) return;
+    auto& c = *it->second;
+    LatchSample s;
+    if (data != nullptr && size > 0) {
+      s.payload.assign(static_cast<const char*>(data), size);
+    }
+    s.info = info;
+    c.total_bytes += s.payload.size();
+    c.samples.push_back(std::move(s));
+    while (c.samples.size() > c.max_depth ||
+           (c.samples.size() > 1 &&
+            c.total_bytes > TransportQos::kMaxLatchBytesPerChannel)) {
+      c.total_bytes -= c.samples.front().payload.size();
+      c.samples.pop_front();
+    }
+  }
+
+  std::unordered_map<std::string, TransportQos> channel_qos_;
+  std::unordered_map<std::string, uint32_t> pub_qos_refs_;
+  mutable std::mutex latch_mtx_;
+  std::unordered_map<std::string, std::shared_ptr<ChannelLatchCache>>
+      latch_caches_;
   std::unordered_map<std::string, std::shared_ptr<QueryableHolder>> queryables_;
   std::vector<std::shared_ptr<QueryableHolder>> retired_queryables_;
 #else
@@ -1307,6 +1679,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     initialized_.store(false, std::memory_order_release);
     subscribers_.clear();
     services_.clear();
+    latch_caches_.clear();
   }
 
   bool Publish(const std::string& channel, const void* data, size_t size,
@@ -1322,6 +1695,24 @@ class ZenohTransportBackend final : public ITransportBackend {
       auto it = subscribers_.find(key);
       if (it != subscribers_.end()) {
         cbs = it->second;
+      }
+      auto lit = latch_caches_.find(key);
+      if (lit != latch_caches_.end() && lit->second &&
+          size <= TransportQos::kMaxLatchBytesPerChannel) {
+        auto& c = *lit->second;
+        LatchSample s;
+        if (data != nullptr && size > 0) {
+          s.payload.assign(static_cast<const char*>(data), size);
+        }
+        s.info = info;
+        c.total_bytes += s.payload.size();
+        c.samples.push_back(std::move(s));
+        while (c.samples.size() > c.max_depth ||
+               (c.samples.size() > 1 &&
+                c.total_bytes > TransportQos::kMaxLatchBytesPerChannel)) {
+          c.total_bytes -= c.samples.front().payload.size();
+          c.samples.pop_front();
+        }
       }
     }
     for (const auto& cb : cbs) {
@@ -1411,7 +1802,77 @@ class ZenohTransportBackend final : public ITransportBackend {
   std::atomic<bool> initialized_{false};
   std::string config_;
   std::unordered_map<std::string, std::vector<RawMessageCallback>> subscribers_;
+
+ public:
+  bool SupportsQos() const override { return true; }
+
+  bool ConfigurePublisher(const std::string& channel,
+                          const TransportQos& qos) override {
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) return false;
+    ++pub_qos_refs_[key];
+    if (qos.IsTransientLocal()) {
+      auto& c = latch_caches_[key];
+      if (!c) {
+        c = std::make_shared<ChannelLatchCache>();
+        c->max_depth = qos.EffectiveDepth();
+      } else {
+        c->max_depth = std::max(c->max_depth, qos.EffectiveDepth());
+      }
+    }
+    return true;
+  }
+
+  void ReleasePublisher(const std::string& channel) override {
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto pit = pub_qos_refs_.find(key);
+    if (pit != pub_qos_refs_.end()) {
+      if (pit->second > 1) {
+        --pit->second;
+        return;
+      }
+      pub_qos_refs_.erase(pit);
+    }
+    latch_caches_.erase(key);
+  }
+
+  bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
+                        RawMessageCallback callback,
+                        QosEventCallback /*event_cb*/ = nullptr) override {
+    if (!callback) return false;
+    auto cb_copy = qos.IsTransientLocal() ? callback : nullptr;
+    if (!Subscribe(channel, std::move(callback))) return false;
+    if (qos.IsTransientLocal() && cb_copy) {
+      const std::string key = NormalizeZenohKeyExpr(channel);
+      std::vector<LatchSample> snap;
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = latch_caches_.find(key);
+        if (it != latch_caches_.end() && it->second) {
+          const auto& samples = it->second->samples;
+          const uint32_t lim = qos.EffectiveDepth();
+          const size_t start =
+              (samples.size() > lim) ? (samples.size() - lim) : 0;
+          snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
+                      samples.end());
+        }
+      }
+      for (const auto& s : snap) {
+        cb_copy(s.payload.data(), s.payload.size(), s.info);
+      }
+    }
+    return true;
+  }
+
+ private:
   std::unordered_map<std::string, RpcRequestHandler> services_;
+  std::unordered_map<std::string, std::shared_ptr<ChannelLatchCache>>
+      latch_caches_;
+  std::unordered_map<std::string, uint32_t> pub_qos_refs_;
 #endif
 };
 

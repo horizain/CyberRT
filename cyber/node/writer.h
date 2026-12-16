@@ -31,6 +31,7 @@
 #include "cyber/node/writer_base.h"
 #include "cyber/service_discovery/topology_manager.h"
 #include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/backend/transport_qos_proto.h"
 #include "cyber/transport/common/identity.h"
 #include "cyber/transport/transport.h"
 
@@ -78,6 +79,7 @@ class Writer : public WriterBase {
 
   TransmitterPtr transmitter_;
   transport::TransportBackendPtr plugin_backend_;
+  bool plugin_pub_configured_ = false;
   transport::Identity plugin_sender_id_;
   std::atomic<uint64_t> plugin_seq_num_{1};
 
@@ -121,6 +123,10 @@ bool Writer<MessageT>::Init() {
       }
       plugin_backend_ = std::move(routed_backend);
       this->role_attr_.set_id(plugin_sender_id_.HashValue());
+      auto qos = transport::TransportQosFromProto(role_attr_.qos_profile());
+      plugin_pub_configured_ =
+          transport::HybridTransportRouter::Global()->ConfigurePublisher(
+              role_attr_.channel_name(), qos, plugin_backend_);
       init_ = true;
       return true;
     }
@@ -149,6 +155,7 @@ bool Writer<MessageT>::Init() {
 template <typename MessageT>
 void Writer<MessageT>::Shutdown() {
   transport::TransportBackendPtr plugin_to_release;
+  bool was_configured = false;
   TransmitterPtr transmitter_to_release;
   service_discovery::ChannelManagerPtr manager_to_leave;
   {
@@ -158,8 +165,14 @@ void Writer<MessageT>::Shutdown() {
     }
     init_ = false;
     plugin_to_release = std::move(plugin_backend_);
+    was_configured = plugin_pub_configured_;
+    plugin_pub_configured_ = false;
     transmitter_to_release = std::move(transmitter_);
     manager_to_leave = std::move(channel_manager_);
+  }
+  if (plugin_to_release != nullptr && was_configured) {
+    transport::HybridTransportRouter::Global()->ReleasePublisher(
+        role_attr_.channel_name(), plugin_to_release);
   }
   if (manager_to_leave != nullptr) {
     LeaveTheTopology(std::move(manager_to_leave));
@@ -181,7 +194,7 @@ bool Writer<MessageT>::WriteToPlugin(
       if (buf.valid() && buf.data() != nullptr && buf.capacity() >= alloc_size &&
           (buf.size() >= alloc_size || buf.resize(alloc_size)) &&
           message::WritePodInBuffer<MessageT>(buf.data(), buf.size(), msg)) {
-        return backend->PublishLoaned(channel, std::move(buf), info);
+        return transport::HybridTransportRouter::Global()->PublishLoanedOnBackend(backend, channel, std::move(buf), info);
       }
     }
     std::vector<uint8_t> framed(alloc_size);
@@ -189,7 +202,7 @@ bool Writer<MessageT>::WriteToPlugin(
                                              msg)) {
       return false;
     }
-    return backend->Publish(channel, framed.data(), framed.size(), info);
+    return transport::HybridTransportRouter::Global()->PublishOnBackend(backend, channel, framed.data(), framed.size(), info);
   } else {
     if (backend->SupportsZeroCopyLoan()) {
       const int byte_size = message::ByteSize(msg);
@@ -199,7 +212,7 @@ bool Writer<MessageT>::WriteToPlugin(
             buf.capacity() >= static_cast<size_t>(byte_size) &&
             buf.resize(static_cast<size_t>(byte_size)) &&
             message::SerializeToArray(msg, buf.data(), byte_size)) {
-          return backend->PublishLoaned(channel, std::move(buf), info);
+          return transport::HybridTransportRouter::Global()->PublishLoanedOnBackend(backend, channel, std::move(buf), info);
         }
       }
     }
@@ -207,8 +220,7 @@ bool Writer<MessageT>::WriteToPlugin(
     if (!message::SerializeToString(msg, &serialized)) {
       return false;
     }
-    return backend->Publish(channel, serialized.data(), serialized.size(),
-                            info);
+    return transport::HybridTransportRouter::Global()->PublishOnBackend(backend, channel, serialized.data(), serialized.size(), info);
   }
 }
 
@@ -299,8 +311,8 @@ bool Writer<MessageT>::WriteLoaned(transport::LoanedBuffer&& buffer) {
       plugin_sender_id_,
       plugin_seq_num_.fetch_add(1, std::memory_order_relaxed),
       transport::Identity(false));
-  return backend->PublishLoaned(role_attr_.channel_name(), std::move(buffer),
-                                info);
+  return transport::HybridTransportRouter::Global()->PublishLoanedOnBackend(
+      backend, role_attr_.channel_name(), std::move(buffer), info);
 }
 
 template <typename MessageT>

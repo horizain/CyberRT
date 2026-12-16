@@ -29,6 +29,10 @@
 #include <utility>
 #include <vector>
 
+#include <deque>
+#include <thread>
+
+#include "cyber/transport/backend/transport_qos.h"
 #include "cyber/transport/message/message_info.h"
 
 namespace apollo {
@@ -234,6 +238,28 @@ class ITransportBackend {
     return false;
   }
 
+  // Optional QoS contract API (ABI v4). Defined inline so hidden-visibility
+  // plugins that do not override these methods never hit missing host symbols.
+  virtual bool SupportsQos() const { return false; }
+
+  virtual bool ConfigurePublisher(const std::string& channel,
+                                  const TransportQos& qos) {
+    (void)channel;
+    (void)qos;
+    return false;
+  }
+
+  virtual void ReleasePublisher(const std::string& channel) { (void)channel; }
+
+  virtual bool SubscribeWithQos(const std::string& channel,
+                                const TransportQos& qos,
+                                RawMessageCallback callback,
+                                QosEventCallback event_cb = nullptr) {
+    (void)qos;
+    (void)event_cb;
+    return Subscribe(channel, std::move(callback));
+  }
+
  protected:
   LoanedBuffer MakeLoanedBuffer(uint8_t* data, size_t size, size_t capacity,
                                 bool is_zero_copy, std::shared_ptr<void> owner,
@@ -258,7 +284,8 @@ class ITransportBackend {
 
 using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 
-inline constexpr uint32_t kTransportPluginAbiVersion = 3;
+inline constexpr uint32_t kMinTransportPluginAbiVersion = 3;
+inline constexpr uint32_t kTransportPluginAbiVersion = 4;
 
 using PluginAbiVersionFn = uint32_t (*)();
 using CreateBackendFn = ITransportBackend* (*)();
@@ -289,6 +316,11 @@ class TransportRegistry {
   bool RegisterBackend(TransportBackendPtr backend);
   bool UnregisterBackend(const std::string& name);
   TransportBackendPtr GetBackend(const std::string& name) const;
+  uint32_t GetBackendAbiVersion(const std::string& name) const;
+  bool IsV4Capable(const ITransportBackend* backend) const;
+  // Registers an explicit ABI version for testing backward compatibility.
+  bool RegisterBackendWithAbi(TransportBackendPtr backend,
+                              uint32_t abi_version);
   std::vector<std::string> ListBackends() const;
 
   // Dynamically load a transport plugin .so exporting
@@ -304,6 +336,7 @@ class TransportRegistry {
   struct Entry {
     TransportBackendPtr backend;
     bool is_plugin = false;
+    uint32_t abi_version = kTransportPluginAbiVersion;
   };
 
   TransportRegistry();
@@ -311,6 +344,7 @@ class TransportRegistry {
 
   mutable std::mutex mtx_;
   std::unordered_map<std::string, Entry> backends_;
+  std::unordered_map<uint64_t, uint32_t> backend_abi_by_id_;
 };
 
 class HybridTransportRouter {
@@ -342,6 +376,13 @@ class HybridTransportRouter {
                      const MessageInfo& info) const;
   bool Publish(const std::string& channel, const void* data, size_t size,
                const MessageInfo& info) const;
+  bool PublishOnBackend(const TransportBackendPtr& backend,
+                        const std::string& channel, const void* data,
+                        size_t size, const MessageInfo& info) const;
+  bool PublishLoanedOnBackend(const TransportBackendPtr& backend,
+                              const std::string& channel,
+                              LoanedBuffer&& buffer,
+                              const MessageInfo& info) const;
   bool Subscribe(const std::string& channel, RawMessageCallback callback) const;
   void Unsubscribe(const std::string& channel) const;
 
@@ -349,13 +390,27 @@ class HybridTransportRouter {
   // If `pinned_backend` is non-null, subscribes on that exact backend (avoiding
   // TOCTOU with concurrent route updates); otherwise resolves via route table.
   // Returns 0 on failure.
+  // Configure publisher QoS (Reliability, Durability/TRANSIENT_LOCAL latch,
+  // History depth). Refcounted per (backend, channel).
+  bool ConfigurePublisher(const std::string& channel, const TransportQos& qos,
+                          TransportBackendPtr pinned_backend = nullptr);
+  void ReleasePublisher(const std::string& channel,
+                        TransportBackendPtr pinned_backend = nullptr);
+
   SubscriptionId SubscribeScoped(const std::string& channel,
                                  RawMessageCallback callback,
+                                 TransportBackendPtr pinned_backend = nullptr);
+  SubscriptionId SubscribeScoped(const std::string& channel,
+                                 RawMessageCallback callback,
+                                 const TransportQos& qos,
+                                 QosEventCallback event_cb = nullptr,
                                  TransportBackendPtr pinned_backend = nullptr);
   void UnsubscribeScoped(SubscriptionId id);
 
  private:
   struct ScopedChannelEntry;
+  struct LatchCache;
+  struct MonitoredSub;
 
   struct ScopedSubHandle {
     std::string key;
@@ -364,6 +419,17 @@ class HybridTransportRouter {
   };
 
   bool LoadFromEnvLocked();
+  bool BackendSupportsNativeQos(const ITransportBackend* backend) const;
+  void RecordLatchSample(const ITransportBackend* backend,
+                         const std::string& channel, const void* data,
+                         size_t size, const MessageInfo& info) const;
+  void ReplayLatchSamples(const ITransportBackend* backend,
+                          const std::string& channel, uint32_t max_depth,
+                          const RawMessageCallback& callback) const;
+  void RegisterMonitoredSub(std::shared_ptr<MonitoredSub> mon);
+  void UnregisterMonitoredSub(SubscriptionId id);
+  void EnsureQosWatchdogStartedLocked();
+  void QosWatchdogLoop();
 
   TransportRegistry* registry_ = nullptr;
   mutable std::mutex mtx_;
@@ -379,6 +445,22 @@ class HybridTransportRouter {
   std::unordered_map<std::string, std::shared_ptr<ScopedChannelEntry>>
       scoped_channels_;
   std::unordered_map<SubscriptionId, ScopedSubHandle> scoped_handles_;
+
+  // Router-level TRANSIENT_LOCAL latch cache (used for local/v3/non-QoS backends).
+  mutable std::mutex latch_mtx_;
+  mutable std::unordered_map<std::string, std::shared_ptr<LatchCache>>
+      latch_caches_;
+  std::unordered_map<std::string, uint32_t> pub_refs_;
+
+  // Lazy-started QoS deadline & liveliness watchdog.
+  std::mutex qos_mtx_;
+  std::condition_variable qos_cv_;
+  bool qos_stop_ = false;
+  uint64_t qos_generation_ = 0;
+  bool qos_thread_started_ = false;
+  std::thread qos_thread_;
+  std::unordered_map<SubscriptionId, std::shared_ptr<MonitoredSub>>
+      monitored_subs_;
 };
 
 }  // namespace transport

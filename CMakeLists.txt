@@ -495,6 +495,21 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 60
     LABELS "plugin"
   )
+  cyber_add_gtest(cyber_v11_qos_test plugins/cyber_v11_qos_test.cc)
+  add_dependencies(cyber_v11_qos_test cyber_transport_zenoh cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_v11_qos_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
+  get_target_property(_cyber_qos_zenoh_defs cyber_transport_zenoh COMPILE_DEFINITIONS)
+  if(_cyber_qos_zenoh_defs AND _cyber_qos_zenoh_defs MATCHES "(^|;)CYBER_HAS_ZENOHC(=1)?(;|$)")
+    target_compile_definitions(cyber_v11_qos_test PRIVATE CYBER_TEST_NATIVE_ZENOH=1)
+  endif()
+  set_tests_properties(cyber_v11_qos_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
