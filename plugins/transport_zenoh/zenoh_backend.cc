@@ -72,6 +72,12 @@ std::string NormalizeZenohKeyExpr(const std::string& channel) {
   return out;
 }
 
+std::string NormalizeZenohRpcKeyExpr(const std::string& service_name) {
+  const std::string norm = NormalizeZenohKeyExpr(service_name);
+  if (norm.empty()) return "";
+  return "cyber/rpc/" + norm;
+}
+
 #ifdef CYBER_HAS_ZENOHC
 thread_local int g_zenoh_callback_depth = 0;
 
@@ -354,6 +360,17 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
 #endif
 
+#if defined(Z_FEATURE_UNSTABLE_API)
+    if (shutdown_cancel_valid_) {
+      z_drop(z_move(shutdown_cancel_));
+      shutdown_cancel_valid_ = false;
+    }
+    z_internal_null(&shutdown_cancel_);
+    if (z_cancellation_token_new(&shutdown_cancel_) == Z_OK) {
+      shutdown_cancel_valid_ = true;
+    }
+#endif
+
     config_ = config;
     lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
     state_ = LifecycleState::kRunning;
@@ -372,6 +389,13 @@ class ZenohTransportBackend final : public ITransportBackend {
     std::unordered_map<std::string, std::vector<std::shared_ptr<SubscriberHolder>>>
         subs;
     std::vector<std::shared_ptr<SubscriberHolder>> retired;
+    std::unordered_map<std::string, std::shared_ptr<QueryableHolder>> qbls;
+    std::vector<std::shared_ptr<QueryableHolder>> retired_qbls;
+#if defined(Z_FEATURE_UNSTABLE_API)
+    z_owned_cancellation_token_t cancel_to_trigger;
+    z_internal_null(&cancel_to_trigger);
+    bool has_cancel_to_trigger = false;
+#endif
     {
       std::unique_lock<std::mutex> lk(mtx_);
       if (state_ != LifecycleState::kRunning) {
@@ -382,14 +406,37 @@ class ZenohTransportBackend final : public ITransportBackend {
       state_ = LifecycleState::kShuttingDown;
       lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
       initialized_.store(false, std::memory_order_release);
+#if defined(Z_FEATURE_UNSTABLE_API)
+      if (shutdown_cancel_valid_) {
+        z_cancellation_token_clone(&cancel_to_trigger, z_loan(shutdown_cancel_));
+        has_cancel_to_trigger = true;
+      }
+#endif
       pubs.swap(publishers_);
       subs.swap(subscribers_);
       retired.swap(retired_subscribers_);
+      qbls.swap(queryables_);
+      retired_qbls.swap(retired_queryables_);
+      for (auto& kv : qbls) {
+        if (kv.second && kv.second->active) {
+          kv.second->active->store(false, std::memory_order_release);
+        }
+      }
     }
 
-    // Drop subscribers outside mtx_ to avoid callback lock-order inversions.
+#if defined(Z_FEATURE_UNSTABLE_API)
+    // Cancel all in-flight z_get() calls immediately before draining lifecycle_mtx_.
+    if (has_cancel_to_trigger) {
+      (void)z_cancellation_token_cancel(z_loan_mut(cancel_to_trigger));
+      z_drop(z_move(cancel_to_trigger));
+    }
+#endif
+
+    // Drop subscribers & queryables outside mtx_ to avoid callback lock-order inversions.
     subs.clear();
     retired.clear();
+    qbls.clear();
+    retired_qbls.clear();
 
     // Wait for all in-flight Publish() calls before dropping publishers/session.
     {
@@ -410,6 +457,13 @@ class ZenohTransportBackend final : public ITransportBackend {
       z_close(z_loan_mut(session_), &close_opts);
       z_drop(z_move(session_));
       z_internal_null(&session_);
+#if defined(Z_FEATURE_UNSTABLE_API)
+      if (shutdown_cancel_valid_) {
+        z_drop(z_move(shutdown_cancel_));
+        z_internal_null(&shutdown_cancel_);
+        shutdown_cancel_valid_ = false;
+      }
+#endif
     }
 
     {
@@ -727,6 +781,18 @@ class ZenohTransportBackend final : public ITransportBackend {
   void Unsubscribe(const std::string& channel) override {
     const std::string key = NormalizeZenohKeyExpr(channel);
     if (key.empty()) return;
+    if (g_zenoh_callback_depth > 0) {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = subscribers_.find(key);
+      if (it != subscribers_.end()) {
+        for (auto& h : it->second) {
+          retired_subscribers_.push_back(std::move(h));
+        }
+        subscribers_.erase(it);
+      }
+      return;
+    }
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
     std::vector<std::shared_ptr<SubscriberHolder>> removed;
     std::vector<std::shared_ptr<SubscriberHolder>> retired;
     {
@@ -736,17 +802,234 @@ class ZenohTransportBackend final : public ITransportBackend {
         removed.swap(it->second);
         subscribers_.erase(it);
       }
-      if (g_zenoh_callback_depth > 0) {
-        // Defer z_drop() until a non-callback thread calls Unsubscribe/Shutdown.
-        for (auto& h : removed) {
-          retired_subscribers_.push_back(std::move(h));
-        }
-        return;
-      }
       retired.swap(retired_subscribers_);
     }
     removed.clear();
     retired.clear();
+  }
+
+  bool SupportsRpc() const override { return true; }
+
+  bool RegisterService(const std::string& service_name,
+                       RpcRequestHandler handler) override {
+    if (service_name.empty() || !handler) {
+      return false;
+    }
+    const std::string key = NormalizeZenohRpcKeyExpr(service_name);
+    if (key.empty()) return false;
+
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    std::vector<std::shared_ptr<QueryableHolder>> retired_to_drop;
+    auto holder = std::make_shared<QueryableHolder>();
+    auto active_flag = std::make_shared<std::atomic<bool>>(true);
+    holder->active = active_flag;
+
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (state_ != LifecycleState::kRunning) {
+        return false;
+      }
+      if (g_zenoh_callback_depth == 0) {
+        retired_to_drop.swap(retired_queryables_);
+      }
+      if (queryables_.find(key) != queryables_.end()) {
+        return false;
+      }
+
+      z_view_keyexpr_t ke;
+      if (z_view_keyexpr_from_str(&ke, key.c_str()) != Z_OK) {
+        return false;
+      }
+
+      // Reserve map bucket before declaring queryable so emplace cannot throw
+      // and trigger z_drop(queryable) under mtx_.
+      queryables_.reserve(queryables_.size() + 1);
+
+      auto ctx = std::make_unique<QueryCtx>(
+          QueryCtx{std::move(handler), active_flag, express_});
+      z_owned_closure_query_t closure;
+      z_closure_query(&closure, &ZenohTransportBackend::OnQuery,
+                      &ZenohTransportBackend::OnQueryDrop, ctx.release());
+
+      z_queryable_options_t q_opts;
+      z_queryable_options_default(&q_opts);
+      q_opts.complete = true;
+      if (z_declare_queryable(z_loan(session_), &holder->queryable, z_loan(ke),
+                              z_move(closure), &q_opts) != Z_OK) {
+        return false;
+      }
+      holder->valid = true;
+      queryables_.emplace(key, std::move(holder));
+    }
+
+    // Drain any previously callback-retired queryables outside mtx_, still
+    // under shared_lock(lifecycle_mtx_).
+    retired_to_drop.clear();
+    return true;
+  }
+
+  void UnregisterService(const std::string& service_name) override {
+    const std::string key = NormalizeZenohRpcKeyExpr(service_name);
+    if (key.empty()) return;
+
+    if (g_zenoh_callback_depth > 0) {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = queryables_.find(key);
+      if (it != queryables_.end()) {
+        if (it->second && it->second->active) {
+          it->second->active->store(false, std::memory_order_release);
+        }
+        retired_queryables_.push_back(std::move(it->second));
+        queryables_.erase(it);
+      }
+      return;
+    }
+
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    std::shared_ptr<QueryableHolder> removed;
+    std::vector<std::shared_ptr<QueryableHolder>> retired;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = queryables_.find(key);
+      if (it != queryables_.end()) {
+        removed = std::move(it->second);
+        if (removed && removed->active) {
+          removed->active->store(false, std::memory_order_release);
+        }
+        queryables_.erase(it);
+      }
+      retired.swap(retired_queryables_);
+    }
+    removed.reset();
+    retired.clear();
+  }
+
+  bool CallService(const std::string& service_name, const void* req_data,
+                   size_t req_size, uint64_t timeout_ms,
+                   std::string* out_resp_bytes) override {
+    if (service_name.empty() || out_resp_bytes == nullptr ||
+        (req_size > 0 && req_data == nullptr)) {
+      return false;
+    }
+    // Prevent self-deadlock if called synchronously from a Zenoh/Tokio worker.
+    if (g_zenoh_callback_depth > 0) {
+      return false;
+    }
+    const std::string key = NormalizeZenohRpcKeyExpr(service_name);
+    if (key.empty()) return false;
+
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
+
+    z_view_keyexpr_t ke;
+    if (z_view_keyexpr_from_str(&ke, key.c_str()) != Z_OK) {
+      return false;
+    }
+
+    z_owned_closure_reply_t reply_cb;
+    ScopedZenohReplyHandler reply_handler;
+    z_fifo_channel_reply_new(&reply_cb, &reply_handler.handle, 4);
+    reply_handler.valid = true;
+
+    z_get_options_t get_opts;
+    z_get_options_default(&get_opts);
+    get_opts.target = Z_QUERY_TARGET_BEST_MATCHING;
+    get_opts.consolidation = z_query_consolidation_none();
+    get_opts.is_express = express_;
+    get_opts.timeout_ms = (timeout_ms == 0) ? 5000 : timeout_ms;
+
+#if defined(Z_FEATURE_UNSTABLE_API)
+    z_owned_cancellation_token_t get_cancel;
+    z_internal_null(&get_cancel);
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (state_ != LifecycleState::kRunning) {
+        z_drop(z_move(reply_cb));
+        return false;
+      }
+      if (shutdown_cancel_valid_) {
+        z_cancellation_token_clone(&get_cancel, z_loan(shutdown_cancel_));
+        get_opts.cancellation_token = z_move(get_cancel);
+      }
+    }
+#endif
+
+    z_owned_bytes_t req_payload;
+    z_internal_null(&req_payload);
+    if (req_size > 0) {
+      if (z_bytes_copy_from_buf(&req_payload,
+                                static_cast<const uint8_t*>(req_data),
+                                req_size) != Z_OK) {
+        z_drop(z_move(reply_cb));
+#if defined(Z_FEATURE_UNSTABLE_API)
+        if (get_opts.cancellation_token != nullptr) {
+          z_drop(get_opts.cancellation_token);
+        }
+#endif
+        return false;
+      }
+      get_opts.payload = z_move(req_payload);
+    }
+
+    const z_result_t get_rc =
+        z_get(z_loan(session_), z_loan(ke), "", z_move(reply_cb), &get_opts);
+    if (get_rc != Z_OK) {
+      return false;
+    }
+
+    bool got_ok = false;
+    while (true) {
+      ScopedZenohReply reply;
+      if (z_fifo_handler_reply_recv(z_loan(reply_handler.handle),
+                                    &reply.handle) != Z_OK) {
+        break;
+      }
+      reply.valid = true;
+      if (!got_ok && z_reply_is_ok(z_loan(reply.handle))) {
+        const z_loaned_sample_t* sample = z_reply_ok(z_loan(reply.handle));
+        const z_loaned_bytes_t* payload =
+            sample ? z_sample_payload(sample) : nullptr;
+        if (!payload) {
+          out_resp_bytes->clear();
+          got_ok = true;
+        } else {
+#if defined(Z_FEATURE_UNSTABLE_API)
+          z_view_slice_t view;
+          if (z_bytes_get_contiguous_view(payload, &view) == Z_OK) {
+            const uint8_t* ptr = z_slice_data(z_loan(view));
+            const size_t len = z_slice_len(z_loan(view));
+            if (len == 0) {
+              out_resp_bytes->clear();
+            } else if (ptr != nullptr) {
+              out_resp_bytes->assign(reinterpret_cast<const char*>(ptr), len);
+            }
+            got_ok = true;
+          } else
+#endif
+          {
+            ScopedZenohSlice slice;
+            if (z_bytes_to_slice(payload, &slice.handle) == Z_OK) {
+              slice.valid = true;
+              const uint8_t* ptr = z_slice_data(z_loan(slice.handle));
+              const size_t len = z_slice_len(z_loan(slice.handle));
+              if (len == 0) {
+                out_resp_bytes->clear();
+              } else if (ptr != nullptr) {
+                out_resp_bytes->assign(reinterpret_cast<const char*>(ptr), len);
+              }
+              got_ok = true;
+            }
+          }
+        }
+      }
+      if (got_ok) {
+        break;
+      }
+    }
+
+    return got_ok;
   }
 
  private:
@@ -772,6 +1055,51 @@ class ZenohTransportBackend final : public ITransportBackend {
     ~SubscriberHolder() {
       if (valid) {
         z_drop(z_move(sub));
+      }
+    }
+  };
+
+  struct ScopedZenohSlice {
+    z_owned_slice_t handle;
+    bool valid = false;
+    ScopedZenohSlice() { z_internal_null(&handle); }
+    ~ScopedZenohSlice() {
+      if (valid) z_drop(z_move(handle));
+    }
+  };
+
+  struct ScopedZenohReply {
+    z_owned_reply_t handle;
+    bool valid = false;
+    ScopedZenohReply() { z_internal_null(&handle); }
+    ~ScopedZenohReply() {
+      if (valid) z_drop(z_move(handle));
+    }
+  };
+
+  struct ScopedZenohReplyHandler {
+    z_owned_fifo_handler_reply_t handle;
+    bool valid = false;
+    ScopedZenohReplyHandler() { z_internal_null(&handle); }
+    ~ScopedZenohReplyHandler() {
+      if (valid) z_drop(z_move(handle));
+    }
+  };
+
+  struct QueryCtx {
+    RpcRequestHandler handler;
+    std::shared_ptr<std::atomic<bool>> active;
+    bool express = true;
+  };
+
+  struct QueryableHolder {
+    z_owned_queryable_t queryable;
+    std::shared_ptr<std::atomic<bool>> active;
+    bool valid = false;
+    QueryableHolder() { z_internal_null(&queryable); }
+    ~QueryableHolder() {
+      if (valid) {
+        z_drop(z_move(queryable));
       }
     }
   };
@@ -860,6 +1188,85 @@ class ZenohTransportBackend final : public ITransportBackend {
     delete static_cast<CallbackCtx*>(context);
   }
 
+  static void OnQuery(z_loaned_query_t* query, void* context) {
+    auto* ctx = static_cast<QueryCtx*>(context);
+    if (!ctx || !ctx->handler || !query) {
+      return;
+    }
+
+    auto reply_err = [query]() {
+      z_owned_bytes_t err_payload;
+      z_bytes_empty(&err_payload);
+      z_query_reply_err_options_t eopts;
+      z_query_reply_err_options_default(&eopts);
+      (void)z_query_reply_err(query, z_move(err_payload), &eopts);
+    };
+
+    if (ctx->active && !ctx->active->load(std::memory_order_acquire)) {
+      reply_err();
+      return;
+    }
+
+    struct DepthGuard {
+      DepthGuard() { ++g_zenoh_callback_depth; }
+      ~DepthGuard() { --g_zenoh_callback_depth; }
+    } depth_guard;
+
+    std::string resp_bytes;
+    bool ok = false;
+    const z_loaned_bytes_t* req_payload = z_query_payload(query);
+    try {
+      if (!req_payload) {
+        ok = ctx->handler(nullptr, 0, &resp_bytes);
+      } else {
+#if defined(Z_FEATURE_UNSTABLE_API)
+        z_view_slice_t view;
+        if (z_bytes_get_contiguous_view(req_payload, &view) == Z_OK) {
+          const size_t len = z_slice_len(z_loan(view));
+          const uint8_t* ptr = len > 0 ? z_slice_data(z_loan(view)) : nullptr;
+          ok = ctx->handler(ptr, len, &resp_bytes);
+        } else
+#endif
+        {
+          ScopedZenohSlice slice;
+          if (z_bytes_to_slice(req_payload, &slice.handle) == Z_OK) {
+            slice.valid = true;
+            const size_t len = z_slice_len(z_loan(slice.handle));
+            const uint8_t* ptr =
+                len > 0 ? z_slice_data(z_loan(slice.handle)) : nullptr;
+            ok = ctx->handler(ptr, len, &resp_bytes);
+          }
+        }
+      }
+    } catch (...) {
+      ok = false;
+    }
+
+    if (ok) {
+      z_owned_bytes_t reply_payload;
+      if (resp_bytes.empty()) {
+        z_bytes_empty(&reply_payload);
+      } else if (z_bytes_copy_from_buf(
+                     &reply_payload,
+                     reinterpret_cast<const uint8_t*>(resp_bytes.data()),
+                     resp_bytes.size()) != Z_OK) {
+        reply_err();
+        return;
+      }
+      z_query_reply_options_t ropts;
+      z_query_reply_options_default(&ropts);
+      ropts.is_express = ctx->express;
+      (void)z_query_reply(query, z_query_keyexpr(query), z_move(reply_payload),
+                          &ropts);
+    } else {
+      reply_err();
+    }
+  }
+
+  static void OnQueryDrop(void* context) {
+    delete static_cast<QueryCtx*>(context);
+  }
+
   std::shared_mutex lifecycle_mtx_;
   std::mutex mtx_;
   std::condition_variable state_cv_;
@@ -881,6 +1288,12 @@ class ZenohTransportBackend final : public ITransportBackend {
   std::unordered_map<std::string, std::vector<std::shared_ptr<SubscriberHolder>>>
       subscribers_;
   std::vector<std::shared_ptr<SubscriberHolder>> retired_subscribers_;
+#if defined(Z_FEATURE_UNSTABLE_API)
+  z_owned_cancellation_token_t shutdown_cancel_{};
+  bool shutdown_cancel_valid_ = false;
+#endif
+  std::unordered_map<std::string, std::shared_ptr<QueryableHolder>> queryables_;
+  std::vector<std::shared_ptr<QueryableHolder>> retired_queryables_;
 #else
   bool Init(const std::string& config) override {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -893,6 +1306,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     std::lock_guard<std::mutex> lk(mtx_);
     initialized_.store(false, std::memory_order_release);
     subscribers_.clear();
+    services_.clear();
   }
 
   bool Publish(const std::string& channel, const void* data, size_t size,
@@ -940,11 +1354,64 @@ class ZenohTransportBackend final : public ITransportBackend {
     subscribers_.erase(key);
   }
 
+  bool SupportsRpc() const override { return true; }
+
+  bool RegisterService(const std::string& service_name,
+                       RpcRequestHandler handler) override {
+    if (service_name.empty() || !handler) return false;
+    const std::string key = NormalizeZenohRpcKeyExpr(service_name);
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) return false;
+    if (services_.find(key) != services_.end()) return false;
+    services_.emplace(key, std::move(handler));
+    return true;
+  }
+
+  void UnregisterService(const std::string& service_name) override {
+    const std::string key = NormalizeZenohRpcKeyExpr(service_name);
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    services_.erase(key);
+  }
+
+  bool CallService(const std::string& service_name, const void* req_data,
+                   size_t req_size, uint64_t timeout_ms,
+                   std::string* out_resp_bytes) override {
+    (void)timeout_ms;
+    if (service_name.empty() || out_resp_bytes == nullptr ||
+        (req_size > 0 && req_data == nullptr)) {
+      return false;
+    }
+    const std::string key = NormalizeZenohRpcKeyExpr(service_name);
+    if (key.empty()) return false;
+    RpcRequestHandler handler;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) return false;
+      auto it = services_.find(key);
+      if (it == services_.end()) return false;
+      handler = it->second;
+    }
+    if (!handler) return false;
+    std::string resp_bytes;
+    try {
+      if (!handler(req_size > 0 ? req_data : nullptr, req_size, &resp_bytes)) {
+        return false;
+      }
+    } catch (...) {
+      return false;
+    }
+    *out_resp_bytes = std::move(resp_bytes);
+    return true;
+  }
+
  private:
   std::mutex mtx_;
   std::atomic<bool> initialized_{false};
   std::string config_;
   std::unordered_map<std::string, std::vector<RawMessageCallback>> subscribers_;
+  std::unordered_map<std::string, RpcRequestHandler> services_;
 #endif
 };
 
