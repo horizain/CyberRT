@@ -17,6 +17,7 @@
 #ifndef CYBER_DATA_DATA_DISPATCHER_H_
 #define CYBER_DATA_DATA_DISPATCHER_H_
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -43,6 +44,8 @@ class DataDispatcher {
 
   void AddBuffer(const ChannelBuffer<T>& channel_buffer);
 
+  bool HasBuffers(const uint64_t channel_id);
+
   bool Dispatch(const uint64_t channel_id, const std::shared_ptr<T>& msg);
 
  private:
@@ -62,6 +65,10 @@ void DataDispatcher<T>::AddBuffer(const ChannelBuffer<T>& channel_buffer) {
   auto buffer = channel_buffer.Buffer();
   BufferVector* buffers = nullptr;
   if (buffers_map_.Get(channel_buffer.channel_id(), &buffers)) {
+    buffers->erase(
+        std::remove_if(buffers->begin(), buffers->end(),
+                       [](const auto& wp) { return wp.expired(); }),
+        buffers->end());
     buffers->emplace_back(buffer);
   } else {
     BufferVector new_buffers = {buffer};
@@ -70,21 +77,36 @@ void DataDispatcher<T>::AddBuffer(const ChannelBuffer<T>& channel_buffer) {
 }
 
 template <typename T>
+bool DataDispatcher<T>::HasBuffers(const uint64_t channel_id) {
+  std::lock_guard<std::mutex> lock(buffers_map_mutex_);
+  BufferVector* buffers = nullptr;
+  if (!buffers_map_.Get(channel_id, &buffers) || buffers == nullptr) {
+    return false;
+  }
+  return std::any_of(buffers->begin(), buffers->end(),
+                     [](const auto& wp) { return !wp.expired(); });
+}
+
+template <typename T>
 bool DataDispatcher<T>::Dispatch(const uint64_t channel_id,
                                  const std::shared_ptr<T>& msg) {
-  BufferVector* buffers = nullptr;
   if (apollo::cyber::IsShutdown()) {
     return false;
   }
-  if (buffers_map_.Get(channel_id, &buffers)) {
-    for (auto& buffer_wptr : *buffers) {
-      if (auto buffer = buffer_wptr.lock()) {
-        std::lock_guard<std::mutex> lock(buffer->Mutex());
-        buffer->Fill(msg);
-      }
+  BufferVector snapshot;
+  {
+    std::lock_guard<std::mutex> lock(buffers_map_mutex_);
+    BufferVector* buffers = nullptr;
+    if (!buffers_map_.Get(channel_id, &buffers) || buffers == nullptr) {
+      return false;
     }
-  } else {
-    return false;
+    snapshot = *buffers;
+  }
+  for (auto& buffer_wptr : snapshot) {
+    if (auto buffer = buffer_wptr.lock()) {
+      std::lock_guard<std::mutex> lock(buffer->Mutex());
+      buffer->Fill(msg);
+    }
   }
   return notifier_->Notify(channel_id);
 }

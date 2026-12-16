@@ -26,9 +26,16 @@
 
 #include "cyber/common/log.h"
 
+extern "C" CYBER_TRANSPORT_EXPORT uint64_t
+cyber_allocate_transport_backend_id() noexcept {
+  static std::atomic<uint64_t> counter{1};
+  return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
 namespace apollo {
 namespace cyber {
 namespace transport {
+
 
 namespace {
 
@@ -219,8 +226,18 @@ bool TransportRegistry::RegisterBackendWithAbi(TransportBackendPtr backend,
     return false;
   }
   const uint64_t bid = backend->backend_id();
+  if (bid == 0) {
+    AERROR << "Transport backend '" << name
+           << "' has invalid backend_id == 0; refusing registration";
+    return false;
+  }
   std::lock_guard<std::mutex> lk(mtx_);
   if (backends_.count(name) > 0) {
+    return false;
+  }
+  if (backend_abi_by_id_.count(bid) > 0) {
+    AERROR << "Transport backend '" << name << "' collided on backend_id="
+           << bid << "; refusing registration";
     return false;
   }
   backends_[name] = Entry{std::move(backend), false, abi_version};
@@ -236,7 +253,7 @@ bool TransportRegistry::UnregisterBackend(const std::string& name) {
     if (it == backends_.end()) {
       return false;
     }
-    if (it->second.backend && it->second.abi_version >= kTransportPluginAbiVersion) {
+    if (it->second.backend) {
       backend_abi_by_id_.erase(it->second.backend->backend_id());
     }
     removed = std::move(it->second.backend);
@@ -382,6 +399,12 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
       return false;
     }
     const uint64_t bid = backend->backend_id();
+    if (bid == 0 || backend_abi_by_id_.count(bid) > 0) {
+      AERROR << "Transport plugin '" << name << "' from " << so_path
+             << " has invalid or colliding backend_id=" << bid
+             << " (rebuild plugin against current transport_backend.h)";
+      return false;
+    }
     backends_[name] = Entry{backend, true, plugin_abi};
     backend_abi_by_id_[bid] = plugin_abi;
   }
@@ -399,7 +422,7 @@ void TransportRegistry::UnloadAllPlugins() {
     std::lock_guard<std::mutex> lk(mtx_);
     for (auto it = backends_.begin(); it != backends_.end();) {
       if (it->second.is_plugin) {
-        if (it->second.backend && it->second.abi_version >= kTransportPluginAbiVersion) {
+        if (it->second.backend) {
           backend_abi_by_id_.erase(it->second.backend->backend_id());
         }
         to_shutdown.push_back(std::move(it->second.backend));

@@ -63,6 +63,189 @@ using proto::RoleType;
 
 const uint32_t DEFAULT_PENDING_QUEUE_SIZE = 1;
 
+namespace detail {
+
+// Per-(backend_id, channel_name) ref-counted bridge from V11 plugin transport
+// into DataDispatcher<MessageT>, so Component<...> DAGs (which wait on
+// DataVisitor in MODE_REALITY) are driven cleanly with exactly one dispatch
+// per incoming message even when multiple Readers/Components share a channel.
+template <typename MessageT>
+class PluginDataDispatchRegistry {
+ public:
+  static PluginDataDispatchRegistry* Instance() {
+    static PluginDataDispatchRegistry instance;
+    return &instance;
+  }
+
+  std::string Acquire(uint64_t channel_id, const std::string& channel_name,
+                      const transport::TransportBackendPtr& backend,
+                      const transport::TransportQos& qos) {
+    if (!backend || channel_name.empty()) {
+      return {};
+    }
+    const std::string key =
+        std::to_string(backend->backend_id()) + ":" + channel_name;
+
+    std::shared_ptr<DispatchState> state;
+    {
+      std::unique_lock<std::mutex> lk(mtx_);
+      cv_.wait(lk, [&]() {
+        auto it = entries_.find(key);
+        return it == entries_.end() || !it->second->subscribing;
+      });
+      auto it = entries_.find(key);
+      if (it != entries_.end()) {
+        ++it->second->ref_count;
+        return key;
+      }
+      auto entry = std::make_shared<Entry>();
+      entry->channel_id = channel_id;
+      entry->ref_count = 1;
+      entry->subscribing = true;
+      entry->state = std::make_shared<DispatchState>();
+      state = entry->state;
+      entries_.emplace(key, std::move(entry));
+    }
+
+    auto sub_id = transport::HybridTransportRouter::Global()->SubscribeScoped(
+        channel_name,
+        [channel_id, state](const void* data, size_t size,
+                            const transport::MessageInfo&) {
+          const auto tid = std::this_thread::get_id();
+          {
+            std::lock_guard<std::mutex> slk(state->mtx);
+            if (!state->alive) {
+              return;
+            }
+            ++state->in_flight;
+            ++state->active_threads[tid];
+          }
+          struct Guard {
+            std::shared_ptr<DispatchState> s;
+            std::thread::id t;
+            ~Guard() {
+              std::lock_guard<std::mutex> slk(s->mtx);
+              --s->in_flight;
+              auto it = s->active_threads.find(t);
+              if (it != s->active_threads.end() && --it->second == 0) {
+                s->active_threads.erase(it);
+              }
+              if (s->in_flight == 0 || !s->alive) {
+                s->cv.notify_all();
+              }
+            }
+          } guard{state, tid};
+
+          auto* dispatcher = data::DataDispatcher<MessageT>::Instance();
+          if (!dispatcher->HasBuffers(channel_id)) {
+            return;
+          }
+
+          if constexpr (message::IsPodMessageV<MessageT>) {
+            message::DispatchPodView<MessageT>(
+                data, size, [dispatcher, channel_id](const MessageT& view, bool) {
+                  auto msg = std::make_shared<MessageT>(view);
+                  dispatcher->Dispatch(channel_id, msg);
+                });
+          } else {
+            if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+              return;
+            }
+            auto msg = std::make_shared<MessageT>();
+            if (!message::ParseFromArray(data, static_cast<int>(size),
+                                         msg.get())) {
+              return;
+            }
+            dispatcher->Dispatch(channel_id, msg);
+          }
+        },
+        qos, nullptr, backend);
+
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = entries_.find(key);
+      if (it != entries_.end()) {
+        it->second->subscribing = false;
+        if (sub_id == 0) {
+          entries_.erase(it);
+          cv_.notify_all();
+          return {};
+        }
+        it->second->sub_id = sub_id;
+      }
+      cv_.notify_all();
+    }
+    return key;
+  }
+
+  void Release(const std::string& key) {
+    if (key.empty()) {
+      return;
+    }
+    transport::HybridTransportRouter::SubscriptionId sub_id = 0;
+    std::shared_ptr<DispatchState> state;
+    {
+      std::unique_lock<std::mutex> lk(mtx_);
+      cv_.wait(lk, [&]() {
+        auto it = entries_.find(key);
+        return it == entries_.end() || !it->second->subscribing;
+      });
+      auto it = entries_.find(key);
+      if (it == entries_.end()) {
+        return;
+      }
+      if (it->second->ref_count > 1) {
+        --it->second->ref_count;
+        return;
+      }
+      sub_id = it->second->sub_id;
+      state = std::move(it->second->state);
+      entries_.erase(it);
+      cv_.notify_all();
+    }
+    if (state) {
+      std::lock_guard<std::mutex> slk(state->mtx);
+      state->alive = false;
+    }
+    if (sub_id != 0) {
+      transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
+    }
+    if (state) {
+      const auto self_tid = std::this_thread::get_id();
+      std::unique_lock<std::mutex> slk(state->mtx);
+      state->cv.wait(slk, [&]() {
+        auto it = state->active_threads.find(self_tid);
+        const int self_cnt =
+            (it == state->active_threads.end()) ? 0 : it->second;
+        return state->in_flight == self_cnt;
+      });
+    }
+  }
+
+ private:
+  struct DispatchState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool alive = true;
+    int in_flight = 0;
+    std::unordered_map<std::thread::id, int> active_threads;
+  };
+
+  struct Entry {
+    uint64_t channel_id = 0;
+    size_t ref_count = 0;
+    transport::HybridTransportRouter::SubscriptionId sub_id = 0;
+    bool subscribing = false;
+    std::shared_ptr<DispatchState> state;
+  };
+
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::unordered_map<std::string, std::shared_ptr<Entry>> entries_;
+};
+
+}  // namespace detail
+
 template <typename MessageT>
 class Reader : public ReaderBase {
  public:
@@ -151,6 +334,7 @@ class Reader : public ReaderBase {
   mutable std::mutex plugin_mtx_;
   transport::TransportBackendPtr plugin_backend_ = nullptr;
   transport::HybridTransportRouter::SubscriptionId plugin_sub_id_ = 0;
+  std::string plugin_dispatch_key_;
   std::shared_ptr<PluginSubState> plugin_sub_state_;
   transport::QosEventCallback qos_event_cb_;
 
@@ -372,6 +556,30 @@ bool Reader<MessageT>::Init() {
         return false;
       }
 
+      std::string dispatch_key;
+      if (pod_view_func_ == nullptr) {
+        dispatch_key =
+            detail::PluginDataDispatchRegistry<MessageT>::Instance()->Acquire(
+                role_attr_.channel_id(), role_attr_.channel_name(),
+                routed_backend, qos);
+        if (dispatch_key.empty()) {
+          {
+            std::lock_guard<std::mutex> lk(state->mtx);
+            state->alive = false;
+          }
+          transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
+          DrainPluginState(state);
+          {
+            std::lock_guard<std::mutex> lk(plugin_mtx_);
+            plugin_backend_.reset();
+            plugin_sub_state_.reset();
+            plugin_sub_id_ = 0;
+          }
+          init_.store(false, std::memory_order_release);
+          return false;
+        }
+      }
+
       bool shutdown_raced = false;
       {
         std::lock_guard<std::mutex> lk(plugin_mtx_);
@@ -380,8 +588,10 @@ bool Reader<MessageT>::Init() {
           plugin_backend_.reset();
           plugin_sub_state_.reset();
           plugin_sub_id_ = 0;
+          plugin_dispatch_key_.clear();
         } else {
           plugin_sub_id_ = sub_id;
+          plugin_dispatch_key_ = dispatch_key;
         }
       }
       if (shutdown_raced) {
@@ -391,6 +601,8 @@ bool Reader<MessageT>::Init() {
         }
         transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
         DrainPluginState(state);
+        detail::PluginDataDispatchRegistry<MessageT>::Instance()->Release(
+            dispatch_key);
         return false;
       }
       return true;
@@ -469,15 +681,18 @@ void Reader<MessageT>::Shutdown() {
 
   transport::TransportBackendPtr plugin_backend;
   transport::HybridTransportRouter::SubscriptionId sub_id = 0;
+  std::string dispatch_key;
   std::shared_ptr<PluginSubState> state;
   {
     std::lock_guard<std::mutex> lk(plugin_mtx_);
     plugin_backend = std::move(plugin_backend_);
     sub_id = plugin_sub_id_;
     plugin_sub_id_ = 0;
+    dispatch_key = std::move(plugin_dispatch_key_);
+    plugin_dispatch_key_.clear();
     state = std::move(plugin_sub_state_);
   }
-  if (plugin_backend != nullptr || state != nullptr) {
+  if (plugin_backend != nullptr || state != nullptr || !dispatch_key.empty()) {
     if (state != nullptr) {
       std::lock_guard<std::mutex> lk(state->mtx);
       state->alive = false;
@@ -486,6 +701,10 @@ void Reader<MessageT>::Shutdown() {
       transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
     }
     DrainPluginState(state);
+    if (!dispatch_key.empty()) {
+      detail::PluginDataDispatchRegistry<MessageT>::Instance()->Release(
+          dispatch_key);
+    }
     return;
   }
 

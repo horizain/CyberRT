@@ -10,6 +10,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/v11-dev' }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-default:
     name: Build Default + CTest + V11 Benchmark Gate
@@ -39,6 +43,7 @@ jobs:
 
       - name: Run V11 Benchmark Gate & Publish Comparison Summary
         run: |
+          set -euo pipefail
           python3 cyber/benchmark/ci_gate.py \
             --bin build/default/bin/cyber/benchmark/cyber_v11_bench \
             --count 200 --bytes 65536 --max-p99-us 500 --max-rss-mb 64 \
@@ -114,6 +119,7 @@ jobs:
 
       - name: Run CTest (edge-no-dds + plugin ABI v2 & HybridTransportRouter)
         run: |
+          set -euo pipefail
           ctest --test-dir build/edge-plugins --output-on-failure | tee /tmp/edge_ctest.log
           {
             echo "## Edge 零 FastDDS + ABI v2 插件构建验证"
@@ -131,7 +137,7 @@ jobs:
           trap 'rm -rf /tmp/cyberrt-install /tmp/cyberrt-downstream-build' EXIT
           rm -rf /tmp/cyberrt-install /tmp/cyberrt-downstream-build
           cmake --install build/edge-plugins --prefix /tmp/cyberrt-install
-          CONFIG_PATH=$(find /tmp/cyberrt-install -name CyberRTConfig.cmake | head -n 1)
+          CONFIG_PATH=$(find /tmp/cyberrt-install -name CyberRTConfig.cmake -print -quit)
           test -n "${CONFIG_PATH}"
           LIBDIR=$(dirname "$(dirname "$(dirname "${CONFIG_PATH}")")")
           test -f "${LIBDIR}/cyber/plugins/libcyber_transport_zenoh.so"
@@ -142,12 +148,13 @@ jobs:
             -DCMAKE_PREFIX_PATH=/tmp/cyberrt-install \
             -DEXPECTED_INSTALL_PREFIX=/tmp/cyberrt-install
           cmake --build /tmp/cyberrt-downstream-build -j$(nproc)
-          ldd /tmp/cyberrt-downstream-build/downstream_smoke | grep -q "/tmp/cyberrt-install/.*/libcyber\.so"
+          LDD_OUT=$(ldd /tmp/cyberrt-downstream-build/downstream_smoke)
+          grep -q "/tmp/cyberrt-install/.*/libcyber\.so" <<< "${LDD_OUT}"
           CYBER_PATH=/tmp/cyberrt-install/share /tmp/cyberrt-downstream-build/downstream_smoke
           PKG_CONFIG_PATH="${LIBDIR}/pkgconfig" pkg-config --atleast-version=11.0.0 cyber
           PC_FLAGS=$(PKG_CONFIG_PATH="${LIBDIR}/pkgconfig" pkg-config --cflags --libs cyber)
           echo "${PC_FLAGS}"
-          echo "${PC_FLAGS}" | grep -q "/tmp/cyberrt-install"
+          grep -q "/tmp/cyberrt-install" <<< "${PC_FLAGS}"
 
   build-native-plugins:
     name: Build Native Plugins (zenoh-c 1.10.2 + iceoryx2-cxx 0.10.1) & Chaos Tests
