@@ -31,7 +31,13 @@ namespace transport {
 const uint32_t kBufLength = 4096;
 
 class ConditionNotifier : public NotifierBase {
+  static constexpr uint64_t kMagic = 0x4359434E5633ULL;  // "CYCNV3"
+  static constexpr uint32_t kVersion = 3;
+
   struct Indicator {
+    std::atomic<uint64_t> magic = {0};
+    std::atomic<uint32_t> version = {0};
+    uint32_t reserved = 0;
     std::atomic<uint64_t> next_seq = {0};
     ReadableInfo infos[kBufLength];
     uint64_t seqs[kBufLength] = {0};

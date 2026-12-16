@@ -24,21 +24,31 @@ namespace apollo {
 namespace cyber {
 namespace transport {
 
-const size_t ReadableInfo::kSize = sizeof(uint64_t) * 2 + \
-                                   sizeof(int32_t) + sizeof(int32_t);
+const size_t ReadableInfo::kLegacySize =
+    sizeof(uint64_t) * 2 + sizeof(int32_t) + sizeof(int32_t);
+const size_t ReadableInfo::kV2Size =
+    ReadableInfo::kLegacySize + sizeof(uint64_t);
+const size_t ReadableInfo::kSize =
+    ReadableInfo::kV2Size + sizeof(uint64_t);
 
 ReadableInfo::ReadableInfo()
     : host_id_(0),
       block_index_(0),
       arena_block_index_(-1),
-      channel_id_(0) {}
+      channel_id_(0),
+      block_generation_(0),
+      arena_block_generation_(0) {}
 
 ReadableInfo::ReadableInfo(uint64_t host_id, int32_t block_index,
-                           uint64_t channel_id, int32_t arena_block_index)
+                           uint64_t channel_id, int32_t arena_block_index,
+                           uint64_t block_generation,
+                           uint64_t arena_block_generation)
     : host_id_(host_id),
       block_index_(block_index),
       arena_block_index_(arena_block_index),
-      channel_id_(channel_id) {}
+      channel_id_(channel_id),
+      block_generation_(block_generation),
+      arena_block_generation_(arena_block_generation) {}
 
 ReadableInfo::~ReadableInfo() {}
 
@@ -48,6 +58,8 @@ ReadableInfo& ReadableInfo::operator=(const ReadableInfo& other) {
     this->block_index_ = other.block_index_;
     this->channel_id_ = other.channel_id_;
     this->arena_block_index_ = other.arena_block_index_;
+    this->block_generation_ = other.block_generation_;
+    this->arena_block_generation_ = other.arena_block_generation_;
   }
   return *this;
 }
@@ -55,14 +67,16 @@ ReadableInfo& ReadableInfo::operator=(const ReadableInfo& other) {
 bool ReadableInfo::SerializeTo(std::string* dst) const {
   RETURN_VAL_IF_NULL(dst, false);
 
-  dst->assign(reinterpret_cast<char*>(const_cast<uint64_t*>(&host_id_)),
-              sizeof(host_id_));
-  dst->append(reinterpret_cast<char*>(const_cast<int32_t*>(&block_index_)),
+  dst->assign(reinterpret_cast<const char*>(&host_id_), sizeof(host_id_));
+  dst->append(reinterpret_cast<const char*>(&block_index_),
               sizeof(block_index_));
-  dst->append(reinterpret_cast<char*>(const_cast<uint64_t*>(&channel_id_)),
-              sizeof(channel_id_));
-  dst->append(reinterpret_cast<char*>(const_cast<int32_t*>(
-                &arena_block_index_)), sizeof(arena_block_index_));
+  dst->append(reinterpret_cast<const char*>(&channel_id_), sizeof(channel_id_));
+  dst->append(reinterpret_cast<const char*>(&arena_block_index_),
+              sizeof(arena_block_index_));
+  dst->append(reinterpret_cast<const char*>(&block_generation_),
+              sizeof(block_generation_));
+  dst->append(reinterpret_cast<const char*>(&arena_block_generation_),
+              sizeof(arena_block_generation_));
   return true;
 }
 
@@ -72,20 +86,31 @@ bool ReadableInfo::DeserializeFrom(const std::string& src) {
 
 bool ReadableInfo::DeserializeFrom(const char* src, std::size_t len) {
   RETURN_VAL_IF_NULL(src, false);
-  if (len != kSize) {
+  if (len != kSize && len != kV2Size && len != kLegacySize) {
     AWARN << "src size[" << len << "] mismatch.";
     return false;
   }
 
-  char* ptr = const_cast<char*>(src);
-  memcpy(reinterpret_cast<char*>(&host_id_), ptr, sizeof(host_id_));
+  const char* ptr = src;
+  std::memcpy(&host_id_, ptr, sizeof(host_id_));
   ptr += sizeof(host_id_);
-  memcpy(reinterpret_cast<char*>(&block_index_), ptr, sizeof(block_index_));
+  std::memcpy(&block_index_, ptr, sizeof(block_index_));
   ptr += sizeof(block_index_);
-  memcpy(reinterpret_cast<char*>(&channel_id_), ptr, sizeof(channel_id_));
+  std::memcpy(&channel_id_, ptr, sizeof(channel_id_));
   ptr += sizeof(channel_id_);
-  memcpy(reinterpret_cast<char*>(&arena_block_index_),
-         ptr, sizeof(arena_block_index_));
+  std::memcpy(&arena_block_index_, ptr, sizeof(arena_block_index_));
+  ptr += sizeof(arena_block_index_);
+  if (len >= kV2Size) {
+    std::memcpy(&block_generation_, ptr, sizeof(block_generation_));
+    ptr += sizeof(block_generation_);
+  } else {
+    block_generation_ = 0;
+  }
+  if (len >= kSize) {
+    std::memcpy(&arena_block_generation_, ptr, sizeof(arena_block_generation_));
+  } else {
+    arena_block_generation_ = 0;
+  }
   return true;
 }
 

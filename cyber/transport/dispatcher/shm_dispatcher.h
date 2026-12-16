@@ -76,10 +76,12 @@ class ShmDispatcher : public Dispatcher {
 
  private:
   void AddSegment(const RoleAttributes& self_attr);
-  void ReadMessage(uint64_t channel_id, uint32_t block_index);
+  void ReadMessage(uint64_t channel_id, uint32_t block_index,
+                   uint64_t block_generation = 0);
   void OnMessage(uint64_t channel_id, const std::shared_ptr<ReadableBlock>& rb,
                  const MessageInfo& msg_info);
-  void ReadArenaMessage(uint64_t channel_id, uint32_t arena_block_index);
+  void ReadArenaMessage(uint64_t channel_id, uint32_t arena_block_index,
+                        uint64_t arena_block_generation = 0);
   void OnArenaMessage(uint64_t channel_id,
                       const std::shared_ptr<ReadableBlock>& rb,
                       const MessageInfo& msg_info);
@@ -241,7 +243,7 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
       auto msg = std::make_shared<MessageT>();
       // TODO(ALL): read config from msg_info
       RETURN_IF(!message::ParseFromArray(
-          rb->buf, static_cast<int>(rb->block->msg_size()), msg.get()));
+          rb->buf, static_cast<int>(rb->validated_msg_size), msg.get()));
 
       auto send_time = msg_info.send_time();
 
@@ -354,7 +356,7 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
                                 const MessageInfo& msg_info) {
       auto msg = std::make_shared<MessageT>();
       RETURN_IF(!message::ParseFromArray(
-          rb->buf, static_cast<int>(rb->block->msg_size()), msg.get()));
+          rb->buf, static_cast<int>(rb->validated_msg_size), msg.get()));
 
       auto send_time = msg_info.send_time();
       auto msg_seq_num = msg_info.seq_num();

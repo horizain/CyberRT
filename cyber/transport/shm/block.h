@@ -28,6 +28,8 @@ class Block {
   friend class Segment;
 
  public:
+  static constexpr uint32_t kMaxTrackedReaders = 64;
+
   Block();
   virtual ~Block();
 
@@ -39,6 +41,13 @@ class Block {
     msg_info_size_ = msg_info_size;
   }
 
+  uint64_t generation() const {
+    return generation_.load(std::memory_order_acquire);
+  }
+  void InitGeneration(uint64_t initial_gen) {
+    generation_.store(initial_gen, std::memory_order_relaxed);
+  }
+
   int32_t writer_pid() const {
     const uint64_t s = lock_state_.load(std::memory_order_acquire);
     return static_cast<int32_t>(s >> 32);
@@ -48,26 +57,38 @@ class Block {
   }
 
   bool TryRecoverDeadWriter();
+  uint32_t TryRecoverDeadReaders();
 
-  bool TryLockForWrite();
+  // Fast write lock attempt without /proc dead-process recovery I/O.
+  bool TryLockForWriteFast();
+  // Write lock attempt with optional dead-writer / dead-reader recovery.
+  bool TryLockForWrite(bool allow_recovery = true);
   bool TryLockForRead();
   void ReleaseWriteLock();
   void ReleaseReadLock();
   void SimulateDeadWriterLockForTest(int32_t dead_pid);
+  void SimulateDeadReaderLockForTest(int32_t dead_pid);
 
   static const int32_t kRWLockFree;
   static const int32_t kWriteExclusive;
   static const int32_t kMaxTryLockTimes;
 
  private:
-  // Packed 64-bit atomic: [writer_pid:32 | lock_num:32]
-  // Eliminates the two-step crash window between acquiring write lock and
-  // publishing writer_pid.
+  // Packed 64-bit atomic for exclusive write lock: [writer_pid:32 | write_flag:32].
+  // 0 = no active writer; kWriteExclusive (-1) = write-locked by writer_pid.
+  // Active readers are tracked exclusively via reader_pids_[kMaxTrackedReaders]
+  // using a Dekker seq_cst protocol, eliminating any two-step crash window.
   std::atomic<uint64_t> lock_state_ = {0};
   std::atomic<uint64_t> lock_time_ns_ = {0};
+  // Monotonic block write generation incremented on every write acquisition
+  // (and dead-writer recovery) and seeded per segment epoch to prevent ABA.
+  std::atomic<uint64_t> generation_ = {0};
 
   uint64_t msg_size_;
   uint64_t msg_info_size_;
+
+  // Single source of truth for active reader locks (PID leases).
+  std::atomic<int32_t> reader_pids_[kMaxTrackedReaders];
 };
 
 }  // namespace transport

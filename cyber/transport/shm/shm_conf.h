@@ -32,14 +32,18 @@ class ShmConf {
 
   void Update(const uint64_t& real_msg_size);
 
-  const uint64_t& ceiling_msg_size() { return ceiling_msg_size_; }
-  const uint64_t& block_buf_size() { return block_buf_size_; }
-  const uint32_t& block_num() { return block_num_; }
-  const uint64_t& managed_shm_size() { return managed_shm_size_; }
+  const uint64_t& ceiling_msg_size() const { return ceiling_msg_size_; }
+  const uint64_t& block_buf_size() const { return block_buf_size_; }
+  const uint32_t& block_num() const { return block_num_; }
+  const uint64_t& managed_shm_size() const { return managed_shm_size_; }
+  static uint64_t MaxMessageSize() { return MESSAGE_SIZE_MORE; }
+  static uint64_t MessageInfoSize() { return MESSAGE_INFO_SIZE; }
+  static uint64_t ArenaBlockBufSize() { return ARENA_BLOCK_BUF_SIZE; }
 
   // For arena msg
   static const uint32_t ARENA_BLOCK_NUM;
   static const uint64_t ARENA_MESSAGE_SIZE;
+  static const uint64_t ARENA_BLOCK_BUF_SIZE;
 
  private:
   uint64_t GetCeilingMessageSize(const uint64_t& real_msg_size);

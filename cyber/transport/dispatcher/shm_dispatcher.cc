@@ -16,6 +16,8 @@
 
 #include "cyber/transport/dispatcher/shm_dispatcher.h"
 
+#include <limits>
+
 #include "cyber/common/global_data.h"
 #include "cyber/common/util.h"
 #include "cyber/scheduler/scheduler_factory.h"
@@ -41,7 +43,7 @@ void ShmDispatcher::Shutdown() {
   }
 
   {
-    ReadLockGuard<AtomicRWLock> lock(segments_lock_);
+    WriteLockGuard<AtomicRWLock> lock(segments_lock_);
     segments_.clear();
   }
 }
@@ -58,12 +60,14 @@ void ShmDispatcher::AddSegment(const RoleAttributes& self_attr) {
   arena_previous_indexes_[channel_id] = UINT32_MAX;
 }
 
-void ShmDispatcher::ReadMessage(uint64_t channel_id, uint32_t block_index) {
+void ShmDispatcher::ReadMessage(uint64_t channel_id, uint32_t block_index,
+                                uint64_t block_generation) {
   ADEBUG << "Reading sharedmem message: "
          << GlobalData::GetChannelById(channel_id)
          << " from block: " << block_index;
   auto rb = std::make_shared<ReadableBlock>();
   rb->index = block_index;
+  rb->expected_generation = block_generation;
   if (!segments_[channel_id]->AcquireBlockToRead(rb.get())) {
     AWARN << "fail to acquire block, channel: "
           << GlobalData::GetChannelById(channel_id)
@@ -71,11 +75,23 @@ void ShmDispatcher::ReadMessage(uint64_t channel_id, uint32_t block_index) {
     return;
   }
 
-  MessageInfo msg_info;
-  const char* msg_info_addr =
-      reinterpret_cast<char*>(rb->buf) + rb->block->msg_size();
+  const uint64_t msg_sz = rb->block->msg_size();
+  const uint64_t info_sz = rb->block->msg_info_size();
+  if (msg_sz > rb->capacity || info_sz > ShmConf::MessageInfoSize() ||
+      msg_sz > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+      (rb->mapping && msg_sz + info_sz > rb->mapping->block_buf_size)) {
+    AERROR << "corrupted SHM block sizes on channel "
+           << GlobalData::GetChannelById(channel_id) << ": msg_size=" << msg_sz
+           << " info_size=" << info_sz << " capacity=" << rb->capacity;
+    segments_[channel_id]->ReleaseReadBlock(*rb);
+    return;
+  }
+  rb->validated_msg_size = msg_sz;
 
-  if (msg_info.DeserializeFrom(msg_info_addr, rb->block->msg_info_size())) {
+  MessageInfo msg_info;
+  const char* msg_info_addr = reinterpret_cast<char*>(rb->buf) + msg_sz;
+
+  if (msg_info.DeserializeFrom(msg_info_addr, info_sz)) {
     OnMessage(channel_id, rb, msg_info);
   } else {
     AERROR << "error msg info of channel:"
@@ -85,12 +101,14 @@ void ShmDispatcher::ReadMessage(uint64_t channel_id, uint32_t block_index) {
 }
 
 void ShmDispatcher::ReadArenaMessage(uint64_t channel_id,
-                                     uint32_t arena_block_index) {
+                                     uint32_t arena_block_index,
+                                     uint64_t arena_block_generation) {
   ADEBUG << "Reading sharedmem arena message: "
          << GlobalData::GetChannelById(channel_id)
          << " from block: " << arena_block_index;
   auto rb = std::make_shared<ReadableBlock>();
   rb->index = arena_block_index;
+  rb->expected_generation = arena_block_generation;
   if (!segments_[channel_id]->AcquireArenaBlockToRead(rb.get())) {
     AWARN << "fail to acquire block, channel: "
           << GlobalData::GetChannelById(channel_id)
@@ -98,10 +116,21 @@ void ShmDispatcher::ReadArenaMessage(uint64_t channel_id,
     return;
   }
 
+  const uint64_t msg_sz = rb->block->msg_size();
+  const uint64_t info_sz = rb->block->msg_info_size();
+  if (msg_sz > rb->capacity || info_sz > ShmConf::MessageInfoSize() ||
+      (rb->mapping && msg_sz + info_sz > rb->mapping->arena_block_buf_size)) {
+    AERROR << "corrupted SHM arena block sizes on channel "
+           << GlobalData::GetChannelById(channel_id) << ": msg_size=" << msg_sz
+           << " info_size=" << info_sz << " capacity=" << rb->capacity;
+    segments_[channel_id]->ReleaseArenaReadBlock(*rb);
+    return;
+  }
+  rb->validated_msg_size = msg_sz;
+
   MessageInfo msg_info;
-  const char* msg_info_addr =
-      reinterpret_cast<char*>(rb->buf) + rb->block->msg_size();
-  if (msg_info.DeserializeFrom(msg_info_addr, rb->block->msg_info_size())) {
+  const char* msg_info_addr = reinterpret_cast<char*>(rb->buf) + msg_sz;
+  if (msg_info.DeserializeFrom(msg_info_addr, info_sz)) {
     OnArenaMessage(channel_id, rb, msg_info);
   } else {
     AERROR << "error msg info of channel:"
@@ -171,47 +200,53 @@ void ShmDispatcher::ThreadFunc() {
         continue;
       }
 
-      if (block_index != -1) {
+      if (block_index >= 0) {
         // check block index
         if (previous_indexes_.count(channel_id) == 0) {
           previous_indexes_[channel_id] = UINT32_MAX;
         }
         uint32_t& previous_index = previous_indexes_[channel_id];
         if (block_index != 0 && previous_index != UINT32_MAX) {
-          if (block_index == previous_index) {
+          if (static_cast<uint32_t>(block_index) == previous_index) {
             ADEBUG << "Receive SAME index " << block_index << " of channel "
                    << channel_id;
-          } else if (block_index < previous_index) {
+          } else if (static_cast<uint32_t>(block_index) < previous_index) {
             ADEBUG << "Receive PREVIOUS message. last: " << previous_index
                    << ", now: " << block_index;
-          } else if (block_index - previous_index > 1) {
+          } else if (static_cast<uint32_t>(block_index) - previous_index > 1) {
             ADEBUG << "Receive JUMP message. last: " << previous_index
                    << ", now: " << block_index;
           }
         }
-        previous_index = block_index;
-        ReadMessage(channel_id, block_index);
+        previous_index = static_cast<uint32_t>(block_index);
+        ReadMessage(channel_id, static_cast<uint32_t>(block_index),
+                    readable_info.block_generation());
       }
 
-      if (arena_block_index != -1) {
+      if (arena_block_index >= 0) {
         if (arena_previous_indexes_.count(channel_id) == 0) {
           arena_previous_indexes_[channel_id] = UINT32_MAX;
         }
         uint32_t& arena_previous_index = arena_previous_indexes_[channel_id];
         if (arena_block_index != 0 && arena_previous_index != UINT32_MAX) {
-          if (arena_block_index == arena_previous_index) {
+          if (static_cast<uint32_t>(arena_block_index) ==
+              arena_previous_index) {
             ADEBUG << "Receive SAME index " << arena_block_index
                    << " of channel " << channel_id;
-          } else if (arena_block_index < arena_previous_index) {
+          } else if (static_cast<uint32_t>(arena_block_index) <
+                     arena_previous_index) {
             ADEBUG << "Receive PREVIOUS message. last: " << arena_previous_index
                    << ", now: " << arena_block_index;
-          } else if (arena_block_index - arena_previous_index > 1) {
+          } else if (static_cast<uint32_t>(arena_block_index) -
+                         arena_previous_index >
+                     1) {
             ADEBUG << "Receive JUMP message. last: " << arena_previous_index
                    << ", now: " << arena_block_index;
           }
         }
-        arena_previous_index = arena_block_index;
-        ReadArenaMessage(channel_id, arena_block_index);
+        arena_previous_index = static_cast<uint32_t>(arena_block_index);
+        ReadArenaMessage(channel_id, static_cast<uint32_t>(arena_block_index),
+                         readable_info.arena_block_generation());
       }
     }
   }

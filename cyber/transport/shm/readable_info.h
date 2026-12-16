@@ -32,8 +32,9 @@ using ReadableInfoPtr = std::shared_ptr<ReadableInfo>;
 class ReadableInfo {
  public:
   ReadableInfo();
-  ReadableInfo(uint64_t host_id, int32_t block_index,
-      uint64_t channel_id, int32_t arena_block_index = -1);
+  ReadableInfo(uint64_t host_id, int32_t block_index, uint64_t channel_id,
+               int32_t arena_block_index = -1, uint64_t block_generation = 0,
+               uint64_t arena_block_generation = 0);
   virtual ~ReadableInfo();
 
   ReadableInfo& operator=(const ReadableInfo& other);
@@ -49,19 +50,34 @@ class ReadableInfo {
   void set_block_index(int32_t block_index) { block_index_ = block_index; }
 
   int32_t arena_block_index() const { return arena_block_index_; }
-  void set_arena_block_index(
-    int32_t arena_block_index) { arena_block_index_ = arena_block_index; }
+  void set_arena_block_index(int32_t arena_block_index) {
+    arena_block_index_ = arena_block_index;
+  }
 
   uint64_t channel_id() const { return channel_id_; }
   void set_channel_id(uint64_t channel_id) { channel_id_ = channel_id; }
 
+  uint64_t block_generation() const { return block_generation_; }
+  void set_block_generation(uint64_t block_generation) {
+    block_generation_ = block_generation;
+  }
+
+  uint64_t arena_block_generation() const { return arena_block_generation_; }
+  void set_arena_block_generation(uint64_t arena_block_generation) {
+    arena_block_generation_ = arena_block_generation;
+  }
+
   static const size_t kSize;
+  static const size_t kV2Size;
+  static const size_t kLegacySize;
 
  private:
   uint64_t host_id_;
   int32_t block_index_;
   int32_t arena_block_index_;
   uint64_t channel_id_;
+  uint64_t block_generation_;
+  uint64_t arena_block_generation_;
 };
 
 }  // namespace transport

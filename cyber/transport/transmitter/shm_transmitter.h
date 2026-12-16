@@ -19,6 +19,7 @@
 
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -259,17 +260,28 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
     }
     arena_wb.block->set_msg_info_size(MessageInfo::kSize);
     readable_info.set_arena_block_index(arena_wb.index);
+    readable_info.set_arena_block_generation(arena_wb.generation);
     if (serialized_receiver_count_.load() > 0) {
       std::size_t msg_size = message::ByteSize(msg);
       if (!segment_->AcquireBlockToWrite(msg_size, &wb)) {
         AERROR << "acquire block failed.";
+        segment_->ReleaseArenaWrittenBlock(arena_wb);
         return false;
       }
 
       ADEBUG << "block index: " << wb.index;
+      if (msg_size > wb.capacity ||
+          msg_size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        AERROR << "serialize rejected: msg_size (" << msg_size
+               << ") exceeds block capacity (" << wb.capacity << ").";
+        segment_->ReleaseWrittenBlock(wb);
+        segment_->ReleaseArenaWrittenBlock(arena_wb);
+        return false;
+      }
       if (!message::SerializeToArray(msg, wb.buf, static_cast<int>(msg_size))) {
         AERROR << "serialize to array failed.";
         segment_->ReleaseWrittenBlock(wb);
+        segment_->ReleaseArenaWrittenBlock(arena_wb);
         return false;
       }
       wb.block->set_msg_size(msg_size);
@@ -278,12 +290,15 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
       if (!msg_info.SerializeTo(msg_info_addr, MessageInfo::kSize)) {
         AERROR << "serialize message info failed.";
         segment_->ReleaseWrittenBlock(wb);
+        segment_->ReleaseArenaWrittenBlock(arena_wb);
         return false;
       }
       wb.block->set_msg_info_size(MessageInfo::kSize);
+      const uint64_t block_gen = wb.generation;
       segment_->ReleaseWrittenBlock(wb);
       segment_->ReleaseArenaWrittenBlock(arena_wb);
       readable_info.set_block_index(wb.index);
+      readable_info.set_block_generation(block_gen);
     } else {
       segment_->ReleaseArenaWrittenBlock(arena_wb);
     }
@@ -295,6 +310,13 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
     }
 
     ADEBUG << "block index: " << wb.index;
+    if (msg_size > wb.capacity ||
+        msg_size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      AERROR << "serialize rejected: msg_size (" << msg_size
+             << ") exceeds block capacity (" << wb.capacity << ").";
+      segment_->ReleaseWrittenBlock(wb);
+      return false;
+    }
     if (!message::SerializeToArray(msg, wb.buf, static_cast<int>(msg_size))) {
       AERROR << "serialize to array failed.";
       segment_->ReleaseWrittenBlock(wb);
@@ -309,8 +331,10 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
       return false;
     }
     wb.block->set_msg_info_size(MessageInfo::kSize);
+    const uint64_t block_gen = wb.generation;
     segment_->ReleaseWrittenBlock(wb);
     readable_info.set_block_index(wb.index);
+    readable_info.set_block_generation(block_gen);
   }
 
   ADEBUG << "Writing sharedmem message: "

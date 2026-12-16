@@ -186,6 +186,86 @@ TEST(LoanedMessageTest, FourMbZeroCopyRoundTripUnder500UsP99) {
   ::shm_unlink(notif_name.c_str());
 }
 
+struct ScopedLoanShmCleanup {
+  std::string seg_name;
+  std::string notif_name;
+  ScopedLoanShmCleanup(uint64_t ch_id, const std::string& notif)
+      : seg_name("/cyber_shm_" + std::to_string(ch_id)), notif_name(notif) {
+    ::shm_unlink(seg_name.c_str());
+    ::shm_unlink(notif_name.c_str());
+  }
+  ~ScopedLoanShmCleanup() {
+    ::shm_unlink(seg_name.c_str());
+    ::shm_unlink(notif_name.c_str());
+  }
+};
+
+TEST(LoanedMessageTest, RingWraparoundAbaNotificationRejectedByGeneration) {
+  const uint64_t ch_id =
+      0x5631314142410001ULL ^ static_cast<uint64_t>(::getpid());
+  const std::string notif_name =
+      "/cyber_loan_aba_test_" + std::to_string(::getpid());
+  ScopedLoanShmCleanup cleanup(ch_id, notif_name);
+
+  // FourMbFrame uses the 8 MiB tier (32 blocks). Publishing 40 frames before
+  // the consumer reads wraps Block 0..7 around and overwrites their payloads
+  // with newer generations. Stale notifications for frames 0..7 MUST be
+  // dropped instead of silently returning overwritten frames 32..39.
+  ShmLoanChannel<FourMbFrame> pub(ch_id, 1);
+  ShmLoanChannel<FourMbFrame> sub(ch_id, 1);
+  ASSERT_TRUE(pub.Init(notif_name));
+  ASSERT_TRUE(sub.Init(notif_name));
+
+  // Verify CommitAndRelease rejects msg_size > capacity without leaking lock.
+  {
+    auto oversized = pub.TryLoan(5000);
+    ASSERT_TRUE(oversized.Valid());
+    const uint64_t cap = oversized.capacity();
+    EXPECT_FALSE(oversized.CommitAndRelease(cap + 1).has_value());
+    EXPECT_FALSE(oversized.Valid());
+  }
+
+  // Prime subscriber segment so it attaches before publishing.
+  {
+    auto prime = pub.Loan();
+    ASSERT_TRUE(prime.Valid());
+    prime->seq = 999999;
+    ASSERT_TRUE(pub.Publish(std::move(prime)));
+    auto g = sub.Take(1000);
+    ASSERT_TRUE(g.Valid());
+    EXPECT_EQ(g->seq, 999999u);
+  }
+
+  constexpr int kTotalFrames = 40;
+  for (int i = 0; i < kTotalFrames; ++i) {
+    auto loaned = pub.TryLoan(5000);
+    ASSERT_TRUE(loaned.Valid());
+    loaned->seq = static_cast<uint64_t>(i);
+    ASSERT_TRUE(pub.Publish(std::move(loaned)));
+  }
+
+  // Drain all 32 valid notifications in strict ascending order [8..39];
+  // the 8 overwritten notifications [0..7] must be dropped by generation check.
+  std::vector<uint64_t> received_seqs;
+  for (int i = 0; i < 32; ++i) {
+    auto guard = sub.Take(200);
+    ASSERT_TRUE(guard.Valid()) << "Missing expected frame at i=" << i;
+    received_seqs.push_back(guard->seq);
+  }
+  // Confirm no extra notifications remain (and non-blocking Take(0) terminates).
+  EXPECT_FALSE(sub.Take(0).Valid());
+
+  EXPECT_EQ(sub.stale_notification_drops(), 8u);
+  ASSERT_EQ(received_seqs.size(), 32u);
+  for (size_t i = 0; i < received_seqs.size(); ++i) {
+    EXPECT_EQ(received_seqs[i], 8u + i)
+        << "Expected strictly ordered non-ABA sequence at index " << i;
+  }
+
+  pub.Shutdown();
+  sub.Shutdown();
+}
+
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo

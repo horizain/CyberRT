@@ -33,7 +33,7 @@ class FutexNotifier : public NotifierBase {
  public:
   static constexpr uint32_t kBufLength = 4096;
   static constexpr uint32_t kMagic = 0x43594654U;  // "CYFT"
-  static constexpr uint32_t kVersion = 2;
+  static constexpr uint32_t kVersion = 3;
 
   static_assert(std::atomic<uint32_t>::is_always_lock_free &&
                     sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
@@ -46,6 +46,8 @@ class FutexNotifier : public NotifierBase {
     std::atomic<int32_t> block_index{-1};
     std::atomic<int32_t> arena_block_index{-1};
     std::atomic<uint64_t> channel_id{0};
+    std::atomic<uint64_t> block_generation{0};
+    std::atomic<uint64_t> arena_block_generation{0};
   };
 
   struct Indicator {

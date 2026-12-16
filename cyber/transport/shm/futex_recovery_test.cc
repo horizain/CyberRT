@@ -148,8 +148,32 @@ TEST(BlockRecoveryTest, RecoverLockAfterWriterSigkill) {
   munmap(mem, sizeof(Block));
 }
 
+struct ScopedShmUnlink {
+  std::string name;
+  explicit ScopedShmUnlink(uint64_t ch_id)
+      : name("/cyber_shm_" + std::to_string(ch_id)) {
+    ::shm_unlink(name.c_str());
+  }
+  ~ScopedShmUnlink() { ::shm_unlink(name.c_str()); }
+};
+
+struct ScopedChildReaper {
+  pid_t pid = -1;
+  bool reaped = false;
+  explicit ScopedChildReaper(pid_t p) : pid(p) {}
+  void MarkReaped() { reaped = true; }
+  ~ScopedChildReaper() {
+    if (pid > 0 && !reaped) {
+      ::kill(pid, SIGKILL);
+      int st = 0;
+      ::waitpid(pid, &st, 0);
+    }
+  }
+};
+
 TEST(PosixSegmentTest, OpenOrCreateAndOpenOnlyRoundTrip) {
   const uint64_t ch_id = 900000ULL + static_cast<uint64_t>(getpid());
+  ScopedShmUnlink cleanup(ch_id);
   PosixSegment writer(ch_id);
   WritableBlock wb;
   ASSERT_TRUE(writer.AcquireBlockToWrite(256, &wb));
@@ -165,6 +189,198 @@ TEST(PosixSegmentTest, OpenOrCreateAndOpenOnlyRoundTrip) {
   EXPECT_EQ(rb.block->msg_size(), sizeof(payload));
   EXPECT_STREQ(reinterpret_cast<const char*>(rb.buf), payload);
   reader.ReleaseReadBlock(rb);
+}
+
+TEST(BlockRecoveryTest, RecoverReadLockAfterReaderSigkillAndZombie) {
+  void* mem = mmap(nullptr, sizeof(Block), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mem, MAP_FAILED);
+  Block* block = new (mem) Block();
+
+  int pipefd[2];
+  ASSERT_EQ(pipe(pipefd), 0);
+
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    close(pipefd[0]);
+    if (!block->TryLockForRead()) {
+      _exit(2);
+    }
+    char ready = '1';
+    if (write(pipefd[1], &ready, 1) != 1) {
+      _exit(3);
+    }
+    close(pipefd[1]);
+    while (true) {
+      pause();
+    }
+  }
+  ScopedChildReaper reaper(child);
+
+  close(pipefd[1]);
+  char ready = 0;
+  ASSERT_EQ(read(pipefd[0], &ready, 1), 1);
+  close(pipefd[0]);
+
+  // While reader child is alive, writer must NOT steal the block.
+  EXPECT_FALSE(block->TryLockForWrite());
+
+  // SIGKILL the reader holding the read lock. Recover BEFORE waitpid() to also
+  // exercise the zombie ('Z' with num_threads <= 1) /proc/<pid>/stat path.
+  ASSERT_EQ(kill(child, SIGKILL), 0);
+  bool recovered = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 100; ++i) {
+    if (block->TryLockForWrite()) {
+      recovered = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count();
+  EXPECT_TRUE(recovered);
+  EXPECT_LT(elapsed_ms, 500);
+
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  reaper.MarkReaped();
+  EXPECT_TRUE(WIFSIGNALED(status));
+  EXPECT_EQ(WTERMSIG(status), SIGKILL);
+
+  if (recovered) {
+    block->ReleaseWriteLock();
+  }
+
+  // Verify normal read lock still works cleanly after recovery.
+  ASSERT_TRUE(block->TryLockForRead());
+  block->ReleaseReadLock();
+
+  block->~Block();
+  munmap(mem, sizeof(Block));
+}
+
+TEST(PosixSegmentTest, RejectsOversizedPayloadAbove32MiB) {
+  const uint64_t ch_id = 910000ULL + static_cast<uint64_t>(getpid());
+  ScopedShmUnlink cleanup(ch_id);
+  PosixSegment writer(ch_id);
+  WritableBlock wb;
+  const std::size_t over_32m = ShmConf::MaxMessageSize() + 1;
+  const std::size_t frame_48m = 48ULL * 1024ULL * 1024ULL;
+  EXPECT_FALSE(writer.AcquireBlockToWrite(over_32m, &wb));
+  EXPECT_FALSE(writer.AcquireBlockToWrite(frame_48m, &wb));
+  EXPECT_FALSE(writer.InitOnly(over_32m));
+  EXPECT_FALSE(
+      writer.AcquireArenaBlockToWrite(ShmConf::ARENA_MESSAGE_SIZE + 1, &wb));
+
+  // Normal payload and arena payload still succeed with valid capacity.
+  ASSERT_TRUE(writer.AcquireBlockToWrite(4096, &wb));
+  EXPECT_GE(wb.capacity, 4096u);
+  writer.ReleaseWrittenBlock(wb);
+
+  WritableBlock arena_wb;
+  ASSERT_TRUE(writer.AcquireArenaBlockToWrite(ShmConf::ARENA_MESSAGE_SIZE,
+                                              &arena_wb));
+  EXPECT_EQ(arena_wb.capacity, ShmConf::ARENA_MESSAGE_SIZE);
+  writer.ReleaseArenaWrittenBlock(arena_wb);
+}
+
+TEST(PosixSegmentTest, BoundedAcquireDoesNotSpinForeverWhenPoolExhausted) {
+  const uint64_t ch_id = 920000ULL + static_cast<uint64_t>(getpid());
+  ScopedShmUnlink cleanup(ch_id);
+  PosixSegment writer(ch_id);
+  ASSERT_TRUE(writer.InitOnly(1024));
+  const uint64_t nblocks = writer.block_num();
+  ASSERT_GT(nblocks, 0u);
+
+  // Lock every single block for read to simulate slow consumers saturating pool.
+  for (uint64_t i = 0; i < nblocks; ++i) {
+    ASSERT_TRUE(writer.LockBlockForReadByIndex(i));
+  }
+
+  WritableBlock wb;
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(writer.TryAcquireBlockToWrite(128, &wb, /*timeout_us=*/2000));
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count();
+  EXPECT_LT(elapsed_ms, 500);
+
+  // Release one block -> acquisition immediately succeeds.
+  ASSERT_TRUE(writer.ReleaseBlockForReadByIndex(0));
+  ASSERT_TRUE(writer.TryAcquireBlockToWrite(128, &wb, /*timeout_us=*/2000));
+  EXPECT_EQ(wb.index, 0u);
+  writer.ReleaseWrittenBlock(wb);
+
+  for (uint64_t i = 1; i < nblocks; ++i) {
+    ASSERT_TRUE(writer.ReleaseBlockForReadByIndex(i));
+  }
+}
+
+TEST(PosixSegmentTest, RemapKeepsInFlightLoanValidAndRevalidatesBlockIndex) {
+  const uint64_t ch_id = 930000ULL + static_cast<uint64_t>(getpid());
+  ScopedShmUnlink cleanup(ch_id);
+  PosixSegment writer(ch_id);
+  PosixSegment reader(ch_id);
+
+  // Start in 16 KiB tier (512 blocks).
+  WritableBlock wb_seed;
+  ASSERT_TRUE(writer.AcquireBlockToWrite(256, &wb_seed));
+  ASSERT_EQ(writer.block_num(), 512u);
+  const char read_sentinel[] = "in_flight_readable_block_alive";
+  std::memcpy(wb_seed.buf, read_sentinel, sizeof(read_sentinel));
+  wb_seed.block->set_msg_size(sizeof(read_sentinel));
+  writer.ReleaseWrittenBlock(wb_seed);
+
+  // Reader acquires an in-flight ReadableBlock on the old 512-block mapping.
+  ReadableBlock rb_inflight;
+  rb_inflight.index = wb_seed.index;
+  ASSERT_TRUE(reader.AcquireBlockToRead(&rb_inflight));
+  ASSERT_STREQ(reinterpret_cast<const char*>(rb_inflight.buf), read_sentinel);
+
+  // Writer also holds an in-flight WritableBlock on the old 512-block mapping.
+  WritableBlock wb_old;
+  ASSERT_TRUE(writer.AcquireBlockToWrite(256, &wb_old));
+  const char write_sentinel[] = "in_flight_old_mapping_alive";
+  std::memcpy(wb_old.buf, write_sentinel, sizeof(write_sentinel));
+
+  // Trigger Recreate() to 8 MiB tier (32 blocks) while BOTH wb_old and
+  // rb_inflight are STILL in-flight!
+  WritableBlock wb_new;
+  ASSERT_TRUE(writer.AcquireBlockToWrite(2ULL * 1024ULL * 1024ULL, &wb_new));
+  EXPECT_EQ(writer.block_num(), 32u);
+  const char new_payload[] = "post_remap_8m_tier_payload";
+  std::memcpy(wb_new.buf, new_payload, sizeof(new_payload));
+  wb_new.block->set_msg_size(sizeof(new_payload));
+  const uint32_t new_idx = wb_new.index;
+  const uint64_t new_gen = wb_new.generation;
+
+  // Both old in-flight blocks MUST remain validly mapped and releasable.
+  EXPECT_STREQ(reinterpret_cast<const char*>(wb_old.buf), write_sentinel);
+  writer.ReleaseWrittenBlock(wb_old);
+  writer.ReleaseWrittenBlock(wb_new);
+
+  // Reader tries old out-of-range index 100 -> triggers Remap() to 32 blocks
+  // and safely rejects index 100, while rb_inflight STILL stays valid!
+  ReadableBlock rb_oob;
+  rb_oob.index = 100;
+  EXPECT_FALSE(reader.AcquireBlockToRead(&rb_oob));
+  EXPECT_EQ(reader.block_num(), 32u);
+
+  EXPECT_STREQ(reinterpret_cast<const char*>(rb_inflight.buf), read_sentinel);
+  reader.ReleaseReadBlock(rb_inflight);
+
+  // Reader can now read the new 8 MiB tier block cleanly with generation check.
+  ReadableBlock rb_new;
+  rb_new.index = new_idx;
+  rb_new.expected_generation = new_gen;
+  ASSERT_TRUE(reader.AcquireBlockToRead(&rb_new));
+  EXPECT_STREQ(reinterpret_cast<const char*>(rb_new.buf), new_payload);
+  reader.ReleaseReadBlock(rb_new);
 }
 
 }  // namespace transport
