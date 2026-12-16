@@ -126,7 +126,7 @@ jobs:
     env:
       SDK_DIR: /tmp/cyber-v11-native-sdk
       ZENOHC_VERSION: "1.10.2"
-      ZENOHC_SHA256: "5f76498fe5723226653d0667a768ccc4d4aa9202324b52e7367dc5c14b7524e4"
+      ZENOHC_SHA256: "d2da2ac370381d553cb6619abe23549966b80207687ebea6de9c4a491fda5f67"
       ICEORYX2_VERSION: "0.10.1"
     steps:
       - uses: actions/checkout@v4
