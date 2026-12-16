@@ -1,0 +1,1273 @@
+/******************************************************************************
+ * Copyright 2026 The CyberRT V11 Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *****************************************************************************/
+
+#include <signal.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <locale>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "glog/logging.h"
+
+#include "cyber/cyber.h"
+#include "cyber/node/node.h"
+#include "cyber/parameter/parameter.h"
+#include "cyber/parameter/parameter_client.h"
+#include "cyber/service_discovery/zenoh_topology_beacon.h"
+#include "cyber/transport/backend/transport_backend.h"
+
+namespace {
+
+using apollo::cyber::Parameter;
+using apollo::cyber::ParameterClient;
+using apollo::cyber::proto::ParamType;
+using apollo::cyber::service_discovery::TopologyNodeSnapshot;
+using apollo::cyber::service_discovery::ZenohTopologyBeacon;
+using apollo::cyber::transport::HybridTransportRouter;
+using apollo::cyber::transport::TransportBackendPtr;
+using apollo::cyber::transport::TransportRegistry;
+
+constexpr int kExitOk = 0;
+constexpr int kExitRuntimeError = 1;
+constexpr int kExitUsageError = 2;
+
+constexpr uint64_t kDefaultTimeoutMs = 2000;
+constexpr uint64_t kMaxTimeoutMs = 600000;
+constexpr size_t kMaxWatchQueueDepth = 4096;
+
+volatile std::sig_atomic_t g_stop_requested = 0;
+
+void HandleStopSignal(int sig) {
+  g_stop_requested = 1;
+  apollo::cyber::OnShutdown(sig);
+}
+
+bool StopRequested() {
+  return g_stop_requested != 0 || !apollo::cyber::OK();
+}
+
+void InstallSignalHandlers() {
+  struct sigaction ign {};
+  ign.sa_handler = SIG_IGN;
+  sigemptyset(&ign.sa_mask);
+  sigaction(SIGPIPE, &ign, nullptr);
+
+  struct sigaction sa {};
+  sa.sa_handler = HandleStopSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // No SA_RESTART so blocking syscalls wake promptly.
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+}
+
+enum class ParamValueType {
+  kAuto,
+  kInt,
+  kDouble,
+  kBool,
+  kString,
+};
+
+struct CliOptions {
+  bool show_help = false;
+  bool json_output = false;
+  std::string plugin_path;
+  std::string zenoh_config;
+  uint64_t timeout_ms = kDefaultTimeoutMs;
+  bool timeout_explicit = false;
+  ParamValueType param_type = ParamValueType::kAuto;
+  bool type_explicit = false;
+  uint64_t watch_count = 0;
+  bool count_explicit = false;
+  std::vector<std::string> positional;
+};
+
+void PrintUsage(std::ostream& os) {
+  os << "CyberRT V11 Zero-DDS Diagnostic & Parameter Control CLI\n\n"
+     << "Usage:\n"
+     << "  cyber_v11_ctl [options] node list\n"
+     << "  cyber_v11_ctl [options] node info <node_name>\n"
+     << "  cyber_v11_ctl [options] param list <node_name>\n"
+     << "  cyber_v11_ctl [options] param get <node_name> <param_name>\n"
+     << "  cyber_v11_ctl [options] param set <node_name> <param_name> <value>"
+        " [--type auto|int|double|bool|string]\n"
+     << "  cyber_v11_ctl [options] param watch <node_name> [--count N]\n\n"
+     << "Options:\n"
+     << "  --plugin <path>         Path to libcyber_transport_zenoh.so "
+        "(env: CYBER_ZENOH_PLUGIN_PATH)\n"
+     << "  --zenoh-config <cfg>    Zenoh backend config "
+        "(env: CYBER_ZENOH_CONFIG, default: mode=peer;multicast=1;shm=0)\n"
+     << "  --timeout-ms <ms>       Operation timeout in ms "
+        "(1..600000; 0..600000 for param watch where 0 = unlimited; default "
+        "2000)\n"
+     << "  --type <type>           Value type for 'param set': "
+        "auto|int|double|bool|string (default: auto)\n"
+     << "  --count <N>             Stop 'param watch' after N updates "
+        "(0 = unlimited)\n"
+     << "  --json                  Emit machine-readable JSON (NDJSON for "
+        "param watch)\n"
+     << "  -h, --help              Show this help message\n";
+}
+
+bool ParseUint64Strict(const std::string& s, uint64_t* out) {
+  if (s.empty() || s[0] == '-' || s[0] == '+' ||
+      std::isspace(static_cast<unsigned char>(s[0]))) {
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long val = std::strtoull(s.c_str(), &end, 10);
+  if (errno != 0 || end != s.c_str() + s.size()) {
+    return false;
+  }
+  *out = static_cast<uint64_t>(val);
+  return true;
+}
+
+bool IsDecimalIntegerToken(const std::string& s) {
+  if (s.empty()) return false;
+  size_t i = 0;
+  if (s[0] == '+' || s[0] == '-') {
+    if (s.size() == 1) return false;
+    i = 1;
+  }
+  for (; i < s.size(); ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+  }
+  return true;
+}
+
+bool ParseInt64Strict(const std::string& s, int64_t* out) {
+  if (!IsDecimalIntegerToken(s)) return false;
+  errno = 0;
+  char* end = nullptr;
+  const long long val = std::strtoll(s.c_str(), &end, 10);
+  if (errno != 0 || end != s.c_str() + s.size()) {
+    return false;
+  }
+  *out = static_cast<int64_t>(val);
+  return true;
+}
+
+bool ParseDoubleStrict(const std::string& s, double* out) {
+  if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
+    return false;
+  }
+  // Reject C99 hexadecimal floating-point literals (e.g., 0x1p4, 0xdeadbeef).
+  size_t start = (s[0] == '+' || s[0] == '-') ? 1 : 0;
+  if (s.size() - start >= 2 && s[start] == '0' &&
+      (s[start + 1] == 'x' || s[start + 1] == 'X')) {
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const double val = std::strtod(s.c_str(), &end);
+  if (errno != 0 || end != s.c_str() + s.size() || !std::isfinite(val)) {
+    return false;
+  }
+  *out = val;
+  return true;
+}
+
+std::string ToLowerAscii(const std::string& s) {
+  std::string out = s;
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+bool ParseBoolStrict(const std::string& s, bool allow_numeric, bool* out) {
+  const std::string lower = ToLowerAscii(s);
+  if (lower == "true" || (allow_numeric && lower == "1")) {
+    *out = true;
+    return true;
+  }
+  if (lower == "false" || (allow_numeric && lower == "0")) {
+    *out = false;
+    return true;
+  }
+  return false;
+}
+
+bool ParseArgs(int argc, char** argv, CliOptions* opts, std::string* err) {
+  bool end_of_flags = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (!end_of_flags && arg == "--") {
+      end_of_flags = true;
+      continue;
+    }
+    if (!end_of_flags && (arg == "-h" || arg == "--help")) {
+      opts->show_help = true;
+      return true;
+    }
+    if (!end_of_flags && arg == "--json") {
+      opts->json_output = true;
+      continue;
+    }
+    auto require_value = [&](const std::string& flag, std::string* dst) -> bool {
+      if (i + 1 >= argc) {
+        *err = "Missing value for option " + flag;
+        return false;
+      }
+      *dst = argv[++i];
+      return true;
+    };
+    if (!end_of_flags && arg == "--plugin") {
+      if (!require_value(arg, &opts->plugin_path)) return false;
+      continue;
+    }
+    if (!end_of_flags && arg == "--zenoh-config") {
+      if (!require_value(arg, &opts->zenoh_config)) return false;
+      continue;
+    }
+    if (!end_of_flags && arg == "--timeout-ms") {
+      std::string raw;
+      if (!require_value(arg, &raw)) return false;
+      uint64_t val = 0;
+      if (!ParseUint64Strict(raw, &val) || val > kMaxTimeoutMs) {
+        *err = "Invalid --timeout-ms value (expected 0..600000): " + raw;
+        return false;
+      }
+      opts->timeout_ms = val;
+      opts->timeout_explicit = true;
+      continue;
+    }
+    if (!end_of_flags && arg == "--count") {
+      std::string raw;
+      if (!require_value(arg, &raw)) return false;
+      uint64_t val = 0;
+      if (!ParseUint64Strict(raw, &val)) {
+        *err = "Invalid --count value (expected non-negative integer): " + raw;
+        return false;
+      }
+      opts->watch_count = val;
+      opts->count_explicit = true;
+      continue;
+    }
+    if (!end_of_flags && arg == "--type") {
+      std::string raw;
+      if (!require_value(arg, &raw)) return false;
+      const std::string lower = ToLowerAscii(raw);
+      if (lower == "auto") {
+        opts->param_type = ParamValueType::kAuto;
+      } else if (lower == "int") {
+        opts->param_type = ParamValueType::kInt;
+      } else if (lower == "double") {
+        opts->param_type = ParamValueType::kDouble;
+      } else if (lower == "bool") {
+        opts->param_type = ParamValueType::kBool;
+      } else if (lower == "string") {
+        opts->param_type = ParamValueType::kString;
+      } else {
+        *err = "Invalid --type value (expected auto|int|double|bool|string): " +
+               raw;
+        return false;
+      }
+      opts->type_explicit = true;
+      continue;
+    }
+    if (!end_of_flags && arg.size() > 1 && arg[0] == '-') {
+      // Allow negative numeric literals (e.g., -42, -.5) as the <value>
+      // argument of `param set`; arbitrary dash-prefixed strings require `--`.
+      const bool looks_like_negative_number =
+          std::isdigit(static_cast<unsigned char>(arg[1])) || arg[1] == '.';
+      const bool is_param_set_value = opts->positional.size() == 4 &&
+                                      opts->positional[0] == "param" &&
+                                      opts->positional[1] == "set";
+      if (!(is_param_set_value && looks_like_negative_number)) {
+        *err = "Unknown option: " + arg;
+        return false;
+      }
+    }
+    opts->positional.push_back(arg);
+  }
+  return true;
+}
+
+// RFC 8259 compliant JSON string encoder with strict UTF-8 validation.
+// Invalid UTF-8 byte sequences are replaced with U+FFFD (\ufffd).
+std::string JsonEscape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('"');
+  const auto* data = reinterpret_cast<const uint8_t*>(s.data());
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n) {
+    const uint8_t c = data[i];
+    if (c < 0x80) {
+      switch (c) {
+        case '"':
+          out += "\\\"";
+          break;
+        case '\\':
+          out += "\\\\";
+          break;
+        case '\b':
+          out += "\\b";
+          break;
+        case '\f':
+          out += "\\f";
+          break;
+        case '\n':
+          out += "\\n";
+          break;
+        case '\r':
+          out += "\\r";
+          break;
+        case '\t':
+          out += "\\t";
+          break;
+        default:
+          if (c < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x",
+                          static_cast<unsigned>(c));
+            out += buf;
+          } else {
+            out.push_back(static_cast<char>(c));
+          }
+          break;
+      }
+      ++i;
+      continue;
+    }
+
+    // Validate multi-byte UTF-8 sequence.
+    if ((c & 0xE0) == 0xC0) {
+      if (i + 1 < n && (data[i + 1] & 0xC0) == 0x80) {
+        const uint32_t cp = ((c & 0x1Fu) << 6) | (data[i + 1] & 0x3Fu);
+        if (cp >= 0x80) {
+          out.append(reinterpret_cast<const char*>(data + i), 2);
+          i += 2;
+          continue;
+        }
+      }
+    } else if ((c & 0xF0) == 0xE0) {
+      if (i + 2 < n && (data[i + 1] & 0xC0) == 0x80 &&
+          (data[i + 2] & 0xC0) == 0x80) {
+        const uint32_t cp = ((c & 0x0Fu) << 12) |
+                            ((data[i + 1] & 0x3Fu) << 6) |
+                            (data[i + 2] & 0x3Fu);
+        if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+          out.append(reinterpret_cast<const char*>(data + i), 3);
+          i += 3;
+          continue;
+        }
+      }
+    } else if ((c & 0xF8) == 0xF0) {
+      if (i + 3 < n && (data[i + 1] & 0xC0) == 0x80 &&
+          (data[i + 2] & 0xC0) == 0x80 && (data[i + 3] & 0xC0) == 0x80) {
+        const uint32_t cp = ((c & 0x07u) << 18) |
+                            ((data[i + 1] & 0x3Fu) << 12) |
+                            ((data[i + 2] & 0x3Fu) << 6) |
+                            (data[i + 3] & 0x3Fu);
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+          out.append(reinterpret_cast<const char*>(data + i), 4);
+          i += 4;
+          continue;
+        }
+      }
+    }
+    out += "\\ufffd";
+    ++i;
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::string FormatDoubleJson(double v) {
+  if (!std::isfinite(v)) return "null";
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << std::setprecision(17) << v;
+  return oss.str();
+}
+
+std::string FormatStringArrayJson(const std::vector<std::string>& items) {
+  std::vector<std::string> sorted = items;
+  std::sort(sorted.begin(), sorted.end());
+  std::string out = "[";
+  for (size_t i = 0; i < sorted.size(); ++i) {
+    if (i > 0) out += ',';
+    out += JsonEscape(sorted[i]);
+  }
+  out += ']';
+  return out;
+}
+
+std::string FormatTopologyNodeJson(const TopologyNodeSnapshot& snap) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << "{\"node_name\":" << JsonEscape(snap.node_name)
+      << ",\"host_name\":" << JsonEscape(snap.host_name)
+      << ",\"pid\":" << snap.pid
+      << ",\"timestamp_ns\":" << snap.timestamp_ns
+      << ",\"writers\":" << FormatStringArrayJson(snap.writers)
+      << ",\"readers\":" << FormatStringArrayJson(snap.readers)
+      << ",\"services\":" << FormatStringArrayJson(snap.services)
+      << ",\"clients\":" << FormatStringArrayJson(snap.clients)
+      << ",\"channel_backends\":{";
+  std::vector<std::pair<std::string, std::string>> backends(
+      snap.channel_backends.begin(), snap.channel_backends.end());
+  std::sort(backends.begin(), backends.end());
+  for (size_t i = 0; i < backends.size(); ++i) {
+    if (i > 0) oss << ',';
+    oss << JsonEscape(backends[i].first) << ':'
+        << JsonEscape(backends[i].second);
+  }
+  oss << "}}";
+  return oss.str();
+}
+
+std::string ParamTypeLabel(const Parameter& p) {
+  switch (p.Type()) {
+    case ParamType::BOOL:
+      return "BOOL";
+    case ParamType::INT:
+      return "INT";
+    case ParamType::DOUBLE:
+      return "DOUBLE";
+    case ParamType::STRING:
+      return "STRING";
+    case ParamType::PROTOBUF:
+      return p.TypeName().empty() ? "PROTOBUF" : p.TypeName();
+    default:
+      return "NOT_SET";
+  }
+}
+
+std::string FormatParamValueText(const Parameter& p) {
+  switch (p.Type()) {
+    case ParamType::BOOL:
+      return p.AsBool() ? "true" : "false";
+    case ParamType::INT:
+      return std::to_string(p.AsInt64());
+    case ParamType::DOUBLE: {
+      std::ostringstream oss;
+      oss.imbue(std::locale::classic());
+      oss << std::setprecision(15) << p.AsDouble();
+      return oss.str();
+    }
+    case ParamType::STRING:
+      return p.AsString();
+    case ParamType::PROTOBUF:
+      return "<protobuf:" + p.TypeName() + " (" +
+             std::to_string(p.AsString().size()) + " bytes)>";
+    default:
+      return "<not_set>";
+  }
+}
+
+std::string FormatParamValueJson(const Parameter& p) {
+  switch (p.Type()) {
+    case ParamType::BOOL:
+      return p.AsBool() ? "true" : "false";
+    case ParamType::INT:
+      return std::to_string(p.AsInt64());
+    case ParamType::DOUBLE:
+      return FormatDoubleJson(p.AsDouble());
+    case ParamType::STRING:
+      return JsonEscape(p.AsString());
+    case ParamType::PROTOBUF:
+      return JsonEscape("<protobuf:" + p.TypeName() + ">");
+    default:
+      return "null";
+  }
+}
+
+std::string FormatParamObjectJson(const Parameter& p,
+                                  const std::string& node_name = "") {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << '{';
+  if (!node_name.empty()) {
+    oss << "\"node\":" << JsonEscape(node_name) << ',';
+  }
+  oss << "\"name\":" << JsonEscape(p.Name())
+      << ",\"type\":" << JsonEscape(ParamTypeLabel(p))
+      << ",\"value\":" << FormatParamValueJson(p) << '}';
+  return oss.str();
+}
+
+void PrintTopologyNodeText(const TopologyNodeSnapshot& snap) {
+  std::cout << "Node: " << snap.node_name << "\n"
+            << "  Host:      " << snap.host_name << "\n"
+            << "  PID:       " << snap.pid << "\n"
+            << "  Timestamp: " << snap.timestamp_ns << "\n";
+  auto print_vec = [](const char* label, std::vector<std::string> items) {
+    std::sort(items.begin(), items.end());
+    std::cout << "  " << label << " (" << items.size() << "):";
+    if (items.empty()) {
+      std::cout << " (none)\n";
+      return;
+    }
+    std::cout << "\n";
+    for (const auto& item : items) {
+      std::cout << "    - " << item << "\n";
+    }
+  };
+  print_vec("Writers", snap.writers);
+  print_vec("Readers", snap.readers);
+  print_vec("Services", snap.services);
+  print_vec("Clients", snap.clients);
+
+  std::vector<std::pair<std::string, std::string>> backends(
+      snap.channel_backends.begin(), snap.channel_backends.end());
+  std::sort(backends.begin(), backends.end());
+  std::cout << "  Backends (" << backends.size() << "):";
+  if (backends.empty()) {
+    std::cout << " (none)\n";
+  } else {
+    std::cout << "\n";
+    for (const auto& kv : backends) {
+      std::cout << "    - " << kv.first << " => " << kv.second << "\n";
+    }
+  }
+}
+
+bool BuildParameterFromCli(const std::string& name, const std::string& raw_val,
+                           ParamValueType type, Parameter* out,
+                           std::string* err) {
+  switch (type) {
+    case ParamValueType::kBool: {
+      bool b = false;
+      if (!ParseBoolStrict(raw_val, /*allow_numeric=*/true, &b)) {
+        *err = "Invalid bool value: " + raw_val;
+        return false;
+      }
+      *out = Parameter(name, b);
+      return true;
+    }
+    case ParamValueType::kInt: {
+      int64_t v = 0;
+      if (!ParseInt64Strict(raw_val, &v)) {
+        *err = "Invalid int64 value: " + raw_val;
+        return false;
+      }
+      *out = Parameter(name, v);
+      return true;
+    }
+    case ParamValueType::kDouble: {
+      double d = 0.0;
+      if (!ParseDoubleStrict(raw_val, &d)) {
+        *err = "Invalid finite double value: " + raw_val;
+        return false;
+      }
+      *out = Parameter(name, d);
+      return true;
+    }
+    case ParamValueType::kString:
+      *out = Parameter(name, raw_val);
+      return true;
+    case ParamValueType::kAuto: {
+      bool b = false;
+      if (ParseBoolStrict(raw_val, /*allow_numeric=*/false, &b)) {
+        *out = Parameter(name, b);
+        return true;
+      }
+      if (IsDecimalIntegerToken(raw_val)) {
+        int64_t iv = 0;
+        if (ParseInt64Strict(raw_val, &iv)) {
+          *out = Parameter(name, iv);
+          return true;
+        }
+        // Integer overflowing int64_t stays STRING to avoid silent double loss.
+        *out = Parameter(name, raw_val);
+        return true;
+      }
+      double dv = 0.0;
+      if (ParseDoubleStrict(raw_val, &dv)) {
+        *out = Parameter(name, dv);
+        return true;
+      }
+      *out = Parameter(name, raw_val);
+      return true;
+    }
+  }
+  return false;
+}
+
+class RuntimeSession {
+ public:
+  RuntimeSession() = default;
+  ~RuntimeSession() { Shutdown(); }
+
+  RuntimeSession(const RuntimeSession&) = delete;
+  RuntimeSession& operator=(const RuntimeSession&) = delete;
+
+  bool Init(const CliOptions& opts, std::string* err) {
+    // Keep stdout strictly clean for CLI / --json output.
+    FLAGS_minloglevel = google::GLOG_FATAL;
+    FLAGS_logtostderr = true;
+    FLAGS_alsologtostderr = false;
+
+    if (!apollo::cyber::Init("cyber_v11_ctl")) {
+      *err = "Failed to initialize CyberRT runtime";
+      return false;
+    }
+    cyber_inited_ = true;
+    InstallSignalHandlers();
+
+    std::string plugin_path = opts.plugin_path;
+    if (plugin_path.empty()) {
+      const char* env_plugin = std::getenv("CYBER_ZENOH_PLUGIN_PATH");
+      if (env_plugin != nullptr && env_plugin[0] != '\0') {
+        plugin_path = env_plugin;
+      } else {
+        plugin_path = "libcyber_transport_zenoh.so";
+      }
+    }
+
+    std::string cfg = opts.zenoh_config;
+    if (cfg.empty()) {
+      const char* env_cfg = std::getenv("CYBER_ZENOH_CONFIG");
+      if (env_cfg != nullptr && env_cfg[0] != '\0') {
+        cfg = env_cfg;
+      } else {
+        cfg = "mode=peer;multicast=1;shm=0";
+      }
+    }
+
+    auto* router = HybridTransportRouter::Global();
+    router->ClearRoutes();
+    router->SetDefaultBackend("local");
+    auto* registry = TransportRegistry::Instance();
+    registry->UnloadAllPlugins();
+
+    std::string loaded_name;
+    if (!registry->LoadPlugin(plugin_path, &loaded_name)) {
+      *err = "Failed to load Zenoh transport plugin: " + plugin_path;
+      return false;
+    }
+    backend_ = registry->GetBackend(loaded_name);
+    if (!backend_) {
+      *err = "Loaded plugin did not register backend: " + loaded_name;
+      return false;
+    }
+    if (!backend_->Init(cfg)) {
+      *err = "Failed to initialize Zenoh backend with config: " + cfg;
+      backend_.reset();
+      return false;
+    }
+    router->SetDefaultBackend(loaded_name);
+
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    inspector_name_ = "cyber_v11_ctl_" + std::to_string(getpid()) + "_" +
+                      std::to_string(static_cast<uint64_t>(now_ns) & 0xFFFFFu);
+    return true;
+  }
+
+  void Shutdown() {
+    // Tear down CyberRT runtime (tasks, timers, scheduler, transport) BEFORE
+    // unloading the active transport backend plugin to avoid shutdown races.
+    backend_.reset();
+    if (cyber_inited_) {
+      apollo::cyber::Clear();
+      cyber_inited_ = false;
+    }
+    auto* router = HybridTransportRouter::Global();
+    router->ClearRoutes();
+    router->SetDefaultBackend("local");
+    TransportRegistry::Instance()->UnloadAllPlugins();
+  }
+
+  TransportBackendPtr backend() const { return backend_; }
+  const std::string& inspector_name() const { return inspector_name_; }
+
+ private:
+  bool cyber_inited_ = false;
+  TransportBackendPtr backend_;
+  std::string inspector_name_;
+};
+
+TopologyNodeSnapshot MakeInspectorSnapshot(const std::string& name) {
+  TopologyNodeSnapshot snap;
+  snap.node_name = name;
+  char host_buf[256] = {};
+  if (gethostname(host_buf, sizeof(host_buf) - 1) == 0) {
+    snap.host_name = host_buf;
+  }
+  snap.pid = static_cast<int32_t>(getpid());
+  return snap;
+}
+
+void SleepClamped(std::chrono::steady_clock::time_point deadline,
+                  std::chrono::milliseconds step) {
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= deadline) return;
+  const auto rem =
+      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+  if (rem.count() <= 0) return;
+  std::this_thread::sleep_for(std::min(step, rem));
+}
+
+int CmdNodeList(const RuntimeSession& session, const CliOptions& opts) {
+  const uint64_t timeout_ms = opts.timeout_ms;
+  ZenohTopologyBeacon beacon;
+  if (!beacon.Start(session.backend(),
+                    MakeInspectorSnapshot(session.inspector_name()))) {
+    std::cerr << "Error: failed to start ZenohTopologyBeacon\n";
+    return kExitRuntimeError;
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  const auto poll_step = std::chrono::milliseconds(
+      std::max<uint64_t>(50, std::min<uint64_t>(200, timeout_ms / 3)));
+
+  while (!StopRequested()) {
+    (void)beacon.RequestRefresh();
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    SleepClamped(deadline, poll_step);
+  }
+
+  auto nodes = beacon.ListNodes();
+  beacon.Stop();
+
+  if (StopRequested()) {
+    std::cerr << "Error: interrupted\n";
+    return kExitRuntimeError;
+  }
+
+  nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                             [&](const TopologyNodeSnapshot& n) {
+                               return n.node_name == session.inspector_name();
+                             }),
+              nodes.end());
+  std::sort(nodes.begin(), nodes.end(),
+            [](const TopologyNodeSnapshot& a, const TopologyNodeSnapshot& b) {
+              return a.node_name < b.node_name;
+            });
+
+  if (opts.json_output) {
+    std::cout << "{\"nodes\":[";
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      if (i > 0) std::cout << ',';
+      std::cout << FormatTopologyNodeJson(nodes[i]);
+    }
+    std::cout << "]}\n";
+    return kExitOk;
+  }
+
+  if (nodes.empty()) {
+    std::cout << "(no nodes discovered)\n";
+    return kExitOk;
+  }
+
+  std::cout << std::left << std::setw(28) << "NODE" << std::setw(18) << "HOST"
+            << std::setw(8) << "PID" << std::setw(9) << "WRITERS"
+            << std::setw(9) << "READERS" << std::setw(10) << "SERVICES"
+            << "CLIENTS\n";
+  for (const auto& n : nodes) {
+    std::cout << std::left << std::setw(28) << n.node_name << std::setw(18)
+              << n.host_name << std::setw(8) << n.pid << std::setw(9)
+              << n.writers.size() << std::setw(9) << n.readers.size()
+              << std::setw(10) << n.services.size() << n.clients.size() << "\n";
+  }
+  return kExitOk;
+}
+
+int CmdNodeInfo(const RuntimeSession& session, const CliOptions& opts,
+                const std::string& target_node) {
+  const uint64_t timeout_ms = opts.timeout_ms;
+  ZenohTopologyBeacon beacon;
+  if (!beacon.Start(session.backend(),
+                    MakeInspectorSnapshot(session.inspector_name()))) {
+    std::cerr << "Error: failed to start ZenohTopologyBeacon\n";
+    return kExitRuntimeError;
+  }
+
+  TopologyNodeSnapshot snap;
+  bool found = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+  while (!StopRequested()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    const uint64_t attempt_ms = static_cast<uint64_t>(
+        std::max<int64_t>(1, std::min<int64_t>(remaining_ms, 500)));
+    if (beacon.QueryNode(target_node, attempt_ms, &snap)) {
+      found = true;
+      break;
+    }
+    SleepClamped(deadline, std::chrono::milliseconds(50));
+  }
+  beacon.Stop();
+
+  if (!found) {
+    std::cerr << "Error: node '" << target_node << "' not found within "
+              << timeout_ms << " ms\n";
+    return kExitRuntimeError;
+  }
+
+  if (opts.json_output) {
+    std::cout << FormatTopologyNodeJson(snap) << "\n";
+  } else {
+    PrintTopologyNodeText(snap);
+  }
+  return kExitOk;
+}
+
+template <typename RpcFn>
+bool RetryIdempotentUntilDeadline(
+    std::chrono::steady_clock::time_point deadline, RpcFn&& fn) {
+  while (!StopRequested()) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    const uint64_t attempt_ms = static_cast<uint64_t>(
+        std::max<int64_t>(1, std::min<int64_t>(remaining_ms, 500)));
+    if (fn(attempt_ms)) {
+      return true;
+    }
+    SleepClamped(deadline, std::chrono::milliseconds(50));
+  }
+  return false;
+}
+
+int CmdParamList(const RuntimeSession& session, const CliOptions& opts,
+                 const std::string& target_node) {
+  std::shared_ptr<apollo::cyber::Node> node =
+      apollo::cyber::CreateNode(session.inspector_name());
+  if (!node) {
+    std::cerr << "Error: failed to create inspector node\n";
+    return kExitRuntimeError;
+  }
+  ParameterClient client(node, target_node);
+  if (!client.IsReady()) {
+    std::cerr << "Error: ParameterClient is not ready for node '" << target_node
+              << "'\n";
+    return kExitRuntimeError;
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(opts.timeout_ms);
+  std::vector<Parameter> params;
+  const bool ok =
+      RetryIdempotentUntilDeadline(deadline, [&](uint64_t attempt_ms) {
+        params.clear();
+        return client.ListParametersMs(&params, attempt_ms);
+      });
+  if (!ok) {
+    std::cerr << "Error: failed to list parameters on node '" << target_node
+              << "' within " << opts.timeout_ms << " ms\n";
+    return kExitRuntimeError;
+  }
+
+  std::vector<const Parameter*> sorted;
+  sorted.reserve(params.size());
+  for (const auto& p : params) sorted.push_back(&p);
+  std::sort(sorted.begin(), sorted.end(),
+            [](const Parameter* a, const Parameter* b) {
+              return a->Name() < b->Name();
+            });
+
+  if (opts.json_output) {
+    std::cout << "{\"node\":" << JsonEscape(target_node) << ",\"parameters\":[";
+    for (size_t i = 0; i < sorted.size(); ++i) {
+      if (i > 0) std::cout << ',';
+      std::cout << FormatParamObjectJson(*sorted[i]);
+    }
+    std::cout << "]}\n";
+    return kExitOk;
+  }
+
+  if (sorted.empty()) {
+    std::cout << "(no parameters)\n";
+    return kExitOk;
+  }
+  for (const Parameter* p : sorted) {
+    std::cout << p->Name() << " (" << ParamTypeLabel(*p)
+              << ") = " << FormatParamValueText(*p) << "\n";
+  }
+  return kExitOk;
+}
+
+int CmdParamGet(const RuntimeSession& session, const CliOptions& opts,
+                const std::string& target_node, const std::string& param_name) {
+  std::shared_ptr<apollo::cyber::Node> node =
+      apollo::cyber::CreateNode(session.inspector_name());
+  if (!node) {
+    std::cerr << "Error: failed to create inspector node\n";
+    return kExitRuntimeError;
+  }
+  ParameterClient client(node, target_node);
+  if (!client.IsReady()) {
+    std::cerr << "Error: ParameterClient is not ready for node '" << target_node
+              << "'\n";
+    return kExitRuntimeError;
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(opts.timeout_ms);
+
+  // Wait for peer queryable route propagation via idempotent ListParametersMs
+  // so a missing parameter fails fast with "not found" instead of retrying.
+  std::vector<Parameter> probe_params;
+  const bool reachable =
+      RetryIdempotentUntilDeadline(deadline, [&](uint64_t attempt_ms) {
+        probe_params.clear();
+        return client.ListParametersMs(&probe_params, attempt_ms);
+      });
+  if (!reachable) {
+    std::cerr << "Error: node '" << target_node << "' unreachable within "
+              << opts.timeout_ms << " ms\n";
+    return kExitRuntimeError;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto rem_ms = std::max<int64_t>(
+      1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+             .count());
+  Parameter param;
+  if (!client.GetParameterMs(param_name, &param,
+                             static_cast<uint64_t>(rem_ms))) {
+    std::cerr << "Error: parameter '" << param_name << "' not found on node '"
+              << target_node << "'\n";
+    return kExitRuntimeError;
+  }
+
+  if (opts.json_output) {
+    std::cout << FormatParamObjectJson(param, target_node) << "\n";
+  } else {
+    std::cout << param.Name() << " (" << ParamTypeLabel(param)
+              << ") = " << FormatParamValueText(param) << "\n";
+  }
+  return kExitOk;
+}
+
+int CmdParamSet(const RuntimeSession& session, const CliOptions& opts,
+                const std::string& target_node, const std::string& param_name,
+                const Parameter& param) {
+  std::shared_ptr<apollo::cyber::Node> node =
+      apollo::cyber::CreateNode(session.inspector_name());
+  if (!node) {
+    std::cerr << "Error: failed to create inspector node\n";
+    return kExitRuntimeError;
+  }
+  ParameterClient client(node, target_node);
+  if (!client.IsReady()) {
+    std::cerr << "Error: ParameterClient is not ready for node '" << target_node
+              << "'\n";
+    return kExitRuntimeError;
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(opts.timeout_ms);
+
+  // Establish Zenoh peer/queryable route using read-only ListParametersMs
+  // before issuing a single non-retried mutating SetParameterMs RPC.
+  std::vector<Parameter> probe_params;
+  const bool reachable =
+      RetryIdempotentUntilDeadline(deadline, [&](uint64_t attempt_ms) {
+        probe_params.clear();
+        return client.ListParametersMs(&probe_params, attempt_ms);
+      });
+  if (!reachable) {
+    std::cerr << "Error: node '" << target_node << "' unreachable within "
+              << opts.timeout_ms << " ms\n";
+    return kExitRuntimeError;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto rem_ms = std::max<int64_t>(
+      1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+             .count());
+  if (!client.SetParameterMs(param, static_cast<uint64_t>(rem_ms))) {
+    std::cerr << "Error: failed to set parameter '" << param_name
+              << "' on node '" << target_node << "'\n";
+    return kExitRuntimeError;
+  }
+
+  if (opts.json_output) {
+    std::cout << "{\"ok\":true,\"node\":" << JsonEscape(target_node)
+              << ",\"name\":" << JsonEscape(param.Name())
+              << ",\"type\":" << JsonEscape(ParamTypeLabel(param))
+              << ",\"value\":" << FormatParamValueJson(param) << "}\n";
+  } else {
+    std::cout << "OK " << target_node << "/" << param.Name() << " = "
+              << FormatParamValueText(param) << " (" << ParamTypeLabel(param)
+              << ")\n";
+  }
+  return kExitOk;
+}
+
+int CmdParamWatch(const RuntimeSession& session, const CliOptions& opts,
+                  const std::string& target_node) {
+  std::shared_ptr<apollo::cyber::Node> node =
+      apollo::cyber::CreateNode(session.inspector_name());
+  if (!node) {
+    std::cerr << "Error: failed to create inspector node\n";
+    return kExitRuntimeError;
+  }
+  ParameterClient client(node, target_node);
+  if (!client.IsReady()) {
+    std::cerr << "Error: ParameterClient is not ready for node '" << target_node
+              << "'\n";
+    return kExitRuntimeError;
+  }
+
+  struct WatchState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<apollo::cyber::proto::Param> queue;
+    std::atomic<uint64_t> dropped{0};
+  };
+  auto state = std::make_shared<WatchState>();
+
+  const bool watch_ok =
+      client.WatchParameters([state](const Parameter& p) {
+        {
+          std::lock_guard<std::mutex> lk(state->mtx);
+          if (state->queue.size() >= kMaxWatchQueueDepth) {
+            state->queue.pop_front();
+            state->dropped.fetch_add(1, std::memory_order_relaxed);
+          }
+          state->queue.push_back(p.ToProtoParam());
+        }
+        state->cv.notify_one();
+      });
+  if (!watch_ok) {
+    std::cerr << "Error: failed to watch parameters on node '" << target_node
+              << "'\n";
+    return kExitRuntimeError;
+  }
+
+  struct WatchGuard {
+    ParameterClient* c;
+    ~WatchGuard() {
+      if (c) c->StopWatching();
+    }
+  } watch_guard{&client};
+
+  const bool has_timeout = opts.timeout_explicit && opts.timeout_ms > 0;
+  const auto deadline =
+      has_timeout
+          ? (std::chrono::steady_clock::now() +
+             std::chrono::milliseconds(opts.timeout_ms))
+          : std::chrono::steady_clock::time_point::max();
+
+  uint64_t received = 0;
+  bool stdout_broken = false;
+  while (!StopRequested()) {
+    if (opts.watch_count > 0 && received >= opts.watch_count) {
+      break;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (has_timeout && now >= deadline) {
+      break;
+    }
+
+    Parameter item;
+    bool got = false;
+    {
+      std::unique_lock<std::mutex> lk(state->mtx);
+      if (state->queue.empty()) {
+        const auto next_wake =
+            has_timeout ? std::min(deadline, now + std::chrono::milliseconds(50))
+                        : (now + std::chrono::milliseconds(50));
+        state->cv.wait_until(lk, next_wake,
+                             [&]() { return !state->queue.empty(); });
+      }
+      if (!state->queue.empty()) {
+        item.FromProtoParam(state->queue.front());
+        state->queue.pop_front();
+        got = true;
+      }
+    }
+
+    if (got) {
+      ++received;
+      if (opts.json_output) {
+        std::cout << FormatParamObjectJson(item, target_node) << "\n"
+                  << std::flush;
+      } else {
+        std::cout << target_node << "/" << item.Name() << " ("
+                  << ParamTypeLabel(item)
+                  << ") = " << FormatParamValueText(item) << "\n"
+                  << std::flush;
+      }
+      if (!std::cout.good()) {
+        stdout_broken = true;
+        break;
+      }
+    }
+  }
+
+  const uint64_t dropped_count = state->dropped.load(std::memory_order_relaxed);
+  if (dropped_count > 0) {
+    std::cerr << "Warning: dropped " << dropped_count
+              << " parameter update(s) due to queue overflow\n";
+  }
+  if (stdout_broken) {
+    return kExitRuntimeError;
+  }
+  if (opts.watch_count > 0 && received < opts.watch_count) {
+    std::cerr << "Error: received " << received << " of " << opts.watch_count
+              << " expected parameter update(s)\n";
+    return kExitRuntimeError;
+  }
+  return kExitOk;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  CliOptions opts;
+  std::string parse_err;
+  if (!ParseArgs(argc, argv, &opts, &parse_err)) {
+    std::cerr << "Error: " << parse_err << "\n";
+    PrintUsage(std::cerr);
+    return kExitUsageError;
+  }
+  if (opts.show_help) {
+    PrintUsage(std::cout);
+    return kExitOk;
+  }
+  if (opts.positional.size() < 2) {
+    std::cerr << "Error: missing command and subcommand\n";
+    PrintUsage(std::cerr);
+    return kExitUsageError;
+  }
+
+  const std::string& cmd = opts.positional[0];
+  const std::string& sub = opts.positional[1];
+  const bool is_param_set = (cmd == "param" && sub == "set");
+  const bool is_param_watch = (cmd == "param" && sub == "watch");
+
+  if (opts.type_explicit && !is_param_set) {
+    std::cerr << "Error: --type is only valid for 'param set'\n";
+    return kExitUsageError;
+  }
+  if (opts.count_explicit && !is_param_watch) {
+    std::cerr << "Error: --count is only valid for 'param watch'\n";
+    return kExitUsageError;
+  }
+  if (opts.timeout_explicit && opts.timeout_ms == 0 && !is_param_watch) {
+    std::cerr << "Error: --timeout-ms must be >= 1 for '" << cmd << " " << sub
+              << "'\n";
+    return kExitUsageError;
+  }
+
+  // Validate command structure & typed arguments BEFORE spinning up runtime.
+  Parameter parsed_param;
+  if (cmd == "node" && sub == "list") {
+    if (opts.positional.size() != 2) {
+      std::cerr << "Error: 'node list' does not accept positional arguments\n";
+      return kExitUsageError;
+    }
+  } else if (cmd == "node" && sub == "info") {
+    if (opts.positional.size() != 3 || opts.positional[2].empty()) {
+      std::cerr << "Error: usage: cyber_v11_ctl node info <node_name>\n";
+      return kExitUsageError;
+    }
+  } else if (cmd == "param" && sub == "list") {
+    if (opts.positional.size() != 3 || opts.positional[2].empty()) {
+      std::cerr << "Error: usage: cyber_v11_ctl param list <node_name>\n";
+      return kExitUsageError;
+    }
+  } else if (cmd == "param" && sub == "get") {
+    if (opts.positional.size() != 4 || opts.positional[2].empty() ||
+        opts.positional[3].empty()) {
+      std::cerr
+          << "Error: usage: cyber_v11_ctl param get <node_name> <param_name>\n";
+      return kExitUsageError;
+    }
+  } else if (is_param_set) {
+    if (opts.positional.size() != 5 || opts.positional[2].empty() ||
+        opts.positional[3].empty()) {
+      std::cerr << "Error: usage: cyber_v11_ctl param set <node_name> "
+                   "<param_name> <value>\n";
+      return kExitUsageError;
+    }
+    std::string val_err;
+    if (!BuildParameterFromCli(opts.positional[3], opts.positional[4],
+                               opts.param_type, &parsed_param, &val_err)) {
+      std::cerr << "Error: " << val_err << "\n";
+      return kExitUsageError;
+    }
+  } else if (is_param_watch) {
+    if (opts.positional.size() != 3 || opts.positional[2].empty()) {
+      std::cerr << "Error: usage: cyber_v11_ctl param watch <node_name>\n";
+      return kExitUsageError;
+    }
+  } else {
+    std::cerr << "Error: unknown command '" << cmd << " " << sub << "'\n";
+    PrintUsage(std::cerr);
+    return kExitUsageError;
+  }
+
+  RuntimeSession session;
+  std::string init_err;
+  if (!session.Init(opts, &init_err)) {
+    std::cerr << "Error: " << init_err << "\n";
+    return kExitRuntimeError;
+  }
+
+  if (cmd == "node" && sub == "list") {
+    return CmdNodeList(session, opts);
+  }
+  if (cmd == "node" && sub == "info") {
+    return CmdNodeInfo(session, opts, opts.positional[2]);
+  }
+  if (cmd == "param" && sub == "list") {
+    return CmdParamList(session, opts, opts.positional[2]);
+  }
+  if (cmd == "param" && sub == "get") {
+    return CmdParamGet(session, opts, opts.positional[2], opts.positional[3]);
+  }
+  if (is_param_set) {
+    return CmdParamSet(session, opts, opts.positional[2], opts.positional[3],
+                       parsed_param);
+  }
+  if (is_param_watch) {
+    return CmdParamWatch(session, opts, opts.positional[2]);
+  }
+  return kExitUsageError;
+}
