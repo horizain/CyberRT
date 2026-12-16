@@ -30,7 +30,8 @@ namespace transport {
 using common::Hash;
 
 ConditionNotifier::ConditionNotifier() {
-  key_ = static_cast<key_t>(Hash("/apollo/cyber/transport/shm/notifier"));
+  // Bump SysV key for v3 Indicator layout (ReadableInfo with generations).
+  key_ = static_cast<key_t>(Hash("/apollo/cyber/transport/shm/notifier_v3"));
   ADEBUG << "condition notifier key: " << key_;
   shm_size_ = sizeof(Indicator);
 
@@ -139,6 +140,7 @@ bool ConditionNotifier::OpenOrCreate() {
   managed_shm_ = shmat(shmid, nullptr, 0);
   if (managed_shm_ == reinterpret_cast<void*>(-1)) {
     AERROR << "attach shm failed.";
+    managed_shm_ = nullptr;
     shmctl(shmid, IPC_RMID, 0);
     return false;
   }
@@ -152,6 +154,8 @@ bool ConditionNotifier::OpenOrCreate() {
     shmctl(shmid, IPC_RMID, 0);
     return false;
   }
+  indicator_->version.store(kVersion, std::memory_order_relaxed);
+  indicator_->magic.store(kMagic, std::memory_order_release);
 
   ADEBUG << "open or create true.";
   return true;
@@ -165,10 +169,18 @@ bool ConditionNotifier::OpenOnly() {
     return false;
   }
 
+  struct shmid_ds ds {};
+  if (shmctl(shmid, IPC_STAT, &ds) == -1 || ds.shm_segsz < shm_size_) {
+    AERROR << "condition notifier shm size mismatch (" << ds.shm_segsz << " < "
+           << shm_size_ << ").";
+    return false;
+  }
+
   // attach managed_shm_
   managed_shm_ = shmat(shmid, nullptr, 0);
   if (managed_shm_ == reinterpret_cast<void*>(-1)) {
     AERROR << "attach shm failed, error: " << strerror(errno);
+    managed_shm_ = nullptr;
     return false;
   }
 
@@ -181,8 +193,18 @@ bool ConditionNotifier::OpenOnly() {
     return false;
   }
 
-  ADEBUG << "open true.";
-  return true;
+  for (int i = 0; i < 1000; ++i) {
+    if (indicator_->magic.load(std::memory_order_acquire) == kMagic &&
+        indicator_->version.load(std::memory_order_acquire) == kVersion) {
+      ADEBUG << "open true.";
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+
+  AERROR << "condition notifier magic/version mismatch.";
+  Reset();
+  return false;
 }
 
 bool ConditionNotifier::Remove() {

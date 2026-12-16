@@ -19,6 +19,12 @@
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/types.h>
+#include <time.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
 
 #include "cyber/common/log.h"
 #include "cyber/common/util.h"
@@ -28,6 +34,21 @@
 namespace apollo {
 namespace cyber {
 namespace transport {
+
+namespace {
+
+uint64_t NextXsiSegmentGenerationSeed() {
+  struct timespec ts {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  static std::atomic<uint32_t> local_epoch{1};
+  const uint32_t epoch =
+      (static_cast<uint32_t>(ts.tv_nsec) ^
+       local_epoch.fetch_add(1, std::memory_order_relaxed)) |
+      1U;
+  return static_cast<uint64_t>(epoch) << 32;
+}
+
+}  // namespace
 
 XsiSegment::XsiSegment(uint64_t channel_id) : Segment(channel_id) {
   key_ = static_cast<key_t>(channel_id);
@@ -68,99 +89,107 @@ bool XsiSegment::OpenOrCreate() {
   }
 
   // attach managed_shm_
-  managed_shm_ = shmat(shmid, nullptr, 0);
-  if (managed_shm_ == reinterpret_cast<void*>(-1)) {
+  void* mapped = shmat(shmid, nullptr, 0);
+  if (mapped == reinterpret_cast<void*>(-1)) {
     AERROR << "attach shm failed, error: " << strerror(errno);
+    managed_shm_ = nullptr;
     shmctl(shmid, IPC_RMID, 0);
     return false;
   }
+
+  auto mapping = std::make_shared<SegmentMapping>();
+  mapping->base = mapped;
+  mapping->size = conf_.managed_shm_size();
+  mapping->unmap_fn = [](void* addr, size_t) {
+    if (addr != nullptr) {
+      shmdt(addr);
+    }
+  };
+  const key_t remove_key = key_;
+  mapping->remove_fn = [remove_key]() {
+    int id = shmget(remove_key, 0, 0644);
+    if (id != -1) {
+      shmctl(id, IPC_RMID, 0);
+    }
+  };
 
   // create field state_
-  state_ = new (managed_shm_) State(conf_.ceiling_msg_size());
-  if (state_ == nullptr) {
-    AERROR << "create state failed.";
-    shmdt(managed_shm_);
-    managed_shm_ = nullptr;
-    shmctl(shmid, IPC_RMID, 0);
-    return false;
-  }
+  State* st = new (mapped) State(conf_.ceiling_msg_size());
+  conf_.Update(st->ceiling_msg_size());
 
-  conf_.Update(state_->ceiling_msg_size());
-
-  // create field blocks_
-  blocks_ = new (static_cast<char*>(managed_shm_) + sizeof(State))
-      Block[conf_.block_num()];
-  if (blocks_ == nullptr) {
-    AERROR << "create blocks failed.";
-    state_->~State();
-    state_ = nullptr;
-    shmdt(managed_shm_);
-    managed_shm_ = nullptr;
-    shmctl(shmid, IPC_RMID, 0);
-    return false;
+  // create field blocks_ and seed generation epoch
+  const uint64_t gen_seed = NextXsiSegmentGenerationSeed();
+  Block* blks =
+      new (static_cast<char*>(mapped) + sizeof(State)) Block[conf_.block_num()];
+  for (uint32_t k = 0; k < conf_.block_num(); ++k) {
+    blks[k].InitGeneration(gen_seed);
   }
 
   // create field arena_blocks_
-  arena_blocks_ = new (static_cast<char*>(managed_shm_) + sizeof(State) + \
-                       conf_.block_num() * sizeof(Block)) Block[
-                        ShmConf::ARENA_BLOCK_NUM];
-  if (arena_blocks_ == nullptr) {
-    AERROR << "create arena blocks failed.";
-    state_->~State();
-    state_ = nullptr;
-    shmdt(managed_shm_);
-    managed_shm_ = nullptr;
-    shmctl(shmid, IPC_RMID, 0);
-    return false;
+  Block* ablks = new (static_cast<char*>(mapped) + sizeof(State) +
+                      conf_.block_num() * sizeof(Block))
+      Block[ShmConf::ARENA_BLOCK_NUM];
+  for (uint32_t k = 0; k < ShmConf::ARENA_BLOCK_NUM; ++k) {
+    ablks[k].InitGeneration(gen_seed);
   }
 
   // create block buf
-  uint32_t i = 0;
-  for (; i < conf_.block_num(); ++i) {
-    uint8_t* addr = \
-        new (static_cast<char*>(managed_shm_) + sizeof(State) + \
-             conf_.block_num() * sizeof(Block) + \
-             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) + \
+  mapping->block_buf_addrs.resize(conf_.block_num());
+  for (uint32_t i = 0; i < conf_.block_num(); ++i) {
+    uint8_t* addr =
+        new (static_cast<char*>(mapped) + sizeof(State) +
+             conf_.block_num() * sizeof(Block) +
+             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) +
              i * conf_.block_buf_size()) uint8_t[conf_.block_buf_size()];
+    mapping->block_buf_addrs[i] = addr;
+  }
+
+  // create arena block buf (ARENA_BLOCK_BUF_SIZE includes MESSAGE_INFO_SIZE)
+  mapping->arena_block_buf_addrs.resize(ShmConf::ARENA_BLOCK_NUM);
+  for (uint32_t ai = 0; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
+    uint8_t* addr =
+        new (static_cast<char*>(mapped) + sizeof(State) +
+             conf_.block_num() * sizeof(Block) +
+             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) +
+             conf_.block_num() * conf_.block_buf_size() +
+             ai * ShmConf::ARENA_BLOCK_BUF_SIZE)
+            uint8_t[ShmConf::ARENA_BLOCK_BUF_SIZE];
+    mapping->arena_block_buf_addrs[ai] = addr;
+  }
+
+  mapping->mapping_epoch =
+      mapping_epoch_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+  mapping->block_num = conf_.block_num();
+  mapping->ceiling_msg_size = conf_.ceiling_msg_size();
+  mapping->block_buf_size = conf_.block_buf_size();
+  mapping->arena_block_buf_size = ShmConf::ARENA_BLOCK_BUF_SIZE;
+  mapping->state = st;
+  mapping->blocks = blks;
+  mapping->arena_blocks = ablks;
+
+  st->IncreaseReferenceCounts();
+  mapping->owns_refcount = true;
+
+  {
     std::lock_guard<std::mutex> _g(block_buf_lock_);
-    block_buf_addrs_[i] = addr;
+    block_buf_addrs_.clear();
+    for (uint32_t k = 0; k < conf_.block_num(); ++k) {
+      block_buf_addrs_[k] = mapping->block_buf_addrs[k];
+    }
   }
-
-  // create arena block buf
-  uint32_t ai = 0;
-  for (; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
-    uint8_t* addr = \
-        new(static_cast<char*>(managed_shm_) + sizeof(State) + \
-             conf_.block_num() * sizeof(Block) + \
-             ShmConf::ARENA_BLOCK_NUM * sizeof(Block) + \
-             conf_.block_num() * conf_.block_buf_size() + \
-             ai * ShmConf::ARENA_MESSAGE_SIZE) uint8_t[
-              ShmConf::ARENA_MESSAGE_SIZE];
+  {
     std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
-    arena_block_buf_addrs_[ai] = addr;
+    arena_block_buf_addrs_.clear();
+    for (uint32_t k = 0; k < ShmConf::ARENA_BLOCK_NUM; ++k) {
+      arena_block_buf_addrs_[k] = mapping->arena_block_buf_addrs[k];
+    }
   }
 
-  if (ai != ShmConf::ARENA_BLOCK_NUM || i != conf_.block_num()) {
-    AERROR << "create arena block or block buf failed.";
-    state_->~State();
-    state_ = nullptr;
-    blocks_ = nullptr;
-    arena_blocks_ = nullptr;
-    {
-      std::lock_guard<std::mutex> _g(block_buf_lock_);
-      block_buf_addrs_.clear();
-    }
-    {
-      std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
-      arena_block_buf_addrs_.clear();
-    }
-    shmdt(managed_shm_);
-    managed_shm_ = nullptr;
-    shmctl(shmid, IPC_RMID, 0);
-    return false;
-  }
-
-  state_->IncreaseReferenceCounts();
+  managed_shm_ = mapped;
+  state_ = st;
+  blocks_ = blks;
+  arena_blocks_ = ablks;
+  mapping_ = std::move(mapping);
   init_ = true;
   ADEBUG << "open or create true.";
   return true;
@@ -178,100 +207,112 @@ bool XsiSegment::OpenOnly() {
     return false;
   }
 
+  struct shmid_ds ds {};
+  if (shmctl(shmid, IPC_STAT, &ds) == -1 || ds.shm_segsz < sizeof(State)) {
+    AERROR << "xsi shm IPC_STAT failed or segment too small: " << ds.shm_segsz;
+    return false;
+  }
+
   // attach managed_shm_
-  managed_shm_ = shmat(shmid, nullptr, 0);
-  if (managed_shm_ == reinterpret_cast<void*>(-1)) {
+  void* mapped = shmat(shmid, nullptr, 0);
+  if (mapped == reinterpret_cast<void*>(-1)) {
     AERROR << "attach shm failed, error: " << strerror(errno);
-    return false;
-  }
-
-  // get field state_
-  state_ = reinterpret_cast<State*>(managed_shm_);
-  if (state_ == nullptr) {
-    AERROR << "get state failed.";
-    shmdt(managed_shm_);
     managed_shm_ = nullptr;
     return false;
   }
 
-  conf_.Update(state_->ceiling_msg_size());
+  auto mapping = std::make_shared<SegmentMapping>();
+  mapping->base = mapped;
+  mapping->size = ds.shm_segsz;
+  mapping->unmap_fn = [](void* addr, size_t) {
+    if (addr != nullptr) {
+      shmdt(addr);
+    }
+  };
+  const key_t remove_key = key_;
+  mapping->remove_fn = [remove_key]() {
+    int id = shmget(remove_key, 0, 0644);
+    if (id != -1) {
+      shmctl(id, IPC_RMID, 0);
+    }
+  };
 
-  // get field blocks_
-  blocks_ = reinterpret_cast<Block*>(static_cast<char*>(managed_shm_) +
-                                     sizeof(State));
-  if (blocks_ == nullptr) {
-    AERROR << "get blocks failed.";
-    state_ = nullptr;
-    shmdt(managed_shm_);
-    managed_shm_ = nullptr;
+  State* st = reinterpret_cast<State*>(mapped);
+
+  // Wait briefly for creator to initialize State::ceiling_msg_size_.
+  for (int retry = 0; retry < 100 && st->ceiling_msg_size() == 0; ++retry) {
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+  const uint64_t ceiling = st->ceiling_msg_size();
+  if (ceiling == 0 || ceiling > ShmConf::MaxMessageSize()) {
+    AERROR << "xsi shm state invalid ceiling_msg_size=" << ceiling;
+    return false;
+  }
+  conf_.Update(ceiling);
+  if (ds.shm_segsz < conf_.managed_shm_size()) {
+    AERROR << "xsi shm size (" << ds.shm_segsz << ") < required ("
+           << conf_.managed_shm_size() << ").";
     return false;
   }
 
-  // get field arena_blocks_
-  arena_blocks_ = reinterpret_cast<Block*>(
-    static_cast<char*>(managed_shm_) + sizeof(State) + \
-    sizeof(Block) * conf_.block_num());
-  if (arena_blocks_ == nullptr) {
-    AERROR << "get blocks failed.";
-    state_ = nullptr;
-    shmdt(managed_shm_);
-    managed_shm_ = nullptr;
-    return false;
-  }
+  Block* blks =
+      reinterpret_cast<Block*>(static_cast<char*>(mapped) + sizeof(State));
+  Block* ablks = reinterpret_cast<Block*>(static_cast<char*>(mapped) +
+                                          sizeof(State) +
+                                          sizeof(Block) * conf_.block_num());
 
-  // get block buf
-  uint32_t i = 0;
-  for (; i < conf_.block_num(); ++i) {
-    uint8_t* addr = reinterpret_cast<uint8_t*>(
-        static_cast<char*>(managed_shm_) + sizeof(State) + \
-        conf_.block_num() * sizeof(Block) + \
-        ShmConf::ARENA_BLOCK_NUM * sizeof(Block) + \
+  mapping->block_buf_addrs.resize(conf_.block_num());
+  for (uint32_t i = 0; i < conf_.block_num(); ++i) {
+    mapping->block_buf_addrs[i] = reinterpret_cast<uint8_t*>(
+        static_cast<char*>(mapped) + sizeof(State) +
+        conf_.block_num() * sizeof(Block) +
+        ShmConf::ARENA_BLOCK_NUM * sizeof(Block) +
         i * conf_.block_buf_size());
+  }
 
-    if (addr == nullptr) {
-      break;
-    }
+  mapping->arena_block_buf_addrs.resize(ShmConf::ARENA_BLOCK_NUM);
+  for (uint32_t ai = 0; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
+    mapping->arena_block_buf_addrs[ai] = reinterpret_cast<uint8_t*>(
+        static_cast<char*>(mapped) + sizeof(State) +
+        conf_.block_num() * sizeof(Block) +
+        ShmConf::ARENA_BLOCK_NUM * sizeof(Block) +
+        conf_.block_num() * conf_.block_buf_size() +
+        ai * ShmConf::ARENA_BLOCK_BUF_SIZE);
+  }
+
+  mapping->mapping_epoch =
+      mapping_epoch_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+  mapping->block_num = conf_.block_num();
+  mapping->ceiling_msg_size = conf_.ceiling_msg_size();
+  mapping->block_buf_size = conf_.block_buf_size();
+  mapping->arena_block_buf_size = ShmConf::ARENA_BLOCK_BUF_SIZE;
+  mapping->state = st;
+  mapping->blocks = blks;
+  mapping->arena_blocks = ablks;
+
+  st->IncreaseReferenceCounts();
+  mapping->owns_refcount = true;
+
+  {
     std::lock_guard<std::mutex> _g(block_buf_lock_);
-    block_buf_addrs_[i] = addr;
-  }
-
-  // get arena block buf
-  uint32_t ai = 0;
-  for (; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
-    uint8_t* addr = reinterpret_cast<uint8_t*>(
-        static_cast<char*>(managed_shm_) + sizeof(State) + \
-        conf_.block_num() * sizeof(Block) + ShmConf::ARENA_BLOCK_NUM * \
-        sizeof(Block) + conf_.block_num() * conf_.block_buf_size() + \
-        ai * ShmConf::ARENA_MESSAGE_SIZE);
-
-    if (addr == nullptr) {
-      break;
+    block_buf_addrs_.clear();
+    for (uint32_t k = 0; k < conf_.block_num(); ++k) {
+      block_buf_addrs_[k] = mapping->block_buf_addrs[k];
     }
+  }
+  {
     std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
-    arena_block_buf_addrs_[ai] = addr;
+    arena_block_buf_addrs_.clear();
+    for (uint32_t k = 0; k < ShmConf::ARENA_BLOCK_NUM; ++k) {
+      arena_block_buf_addrs_[k] = mapping->arena_block_buf_addrs[k];
+    }
   }
 
-  if (i != conf_.block_num() || ai != ShmConf::ARENA_BLOCK_NUM) {
-    AERROR << "open only failed.";
-    state_->~State();
-    state_ = nullptr;
-    blocks_ = nullptr;
-    arena_blocks_ = nullptr;
-    {
-      std::lock_guard<std::mutex> _g(block_buf_lock_);
-      block_buf_addrs_.clear();
-    }
-    {
-      std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
-      arena_block_buf_addrs_.clear();
-    }
-    shmdt(managed_shm_);
-    managed_shm_ = nullptr;
-    shmctl(shmid, IPC_RMID, 0);
-    return false;
-  }
-
-  state_->IncreaseReferenceCounts();
+  managed_shm_ = mapped;
+  state_ = st;
+  blocks_ = blks;
+  arena_blocks_ = ablks;
+  mapping_ = std::move(mapping);
   init_ = true;
   ADEBUG << "open only true.";
   return true;
@@ -298,6 +339,11 @@ void XsiSegment::Reset() {
   {
     std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
     arena_block_buf_addrs_.clear();
+  }
+  if (mapping_) {
+    mapping_.reset();
+    managed_shm_ = nullptr;
+    return;
   }
   if (managed_shm_ != nullptr) {
     shmdt(managed_shm_);

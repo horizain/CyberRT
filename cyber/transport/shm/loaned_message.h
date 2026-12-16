@@ -57,6 +57,7 @@ class LoanedMessage {
       : segment_(std::move(segment)),
         wb_(wb),
         valid_(segment_ != nullptr && wb_.buf != nullptr &&
+               sizeof(T) <= wb_.capacity &&
                (reinterpret_cast<std::uintptr_t>(wb_.buf) % alignof(T) == 0)) {
     if (!valid_ && segment_ != nullptr && wb_.buf != nullptr) {
       segment_->ReleaseWrittenBlock(wb_);
@@ -106,6 +107,8 @@ class LoanedMessage {
   const T* operator->() const { return get(); }
 
   uint32_t block_index() const { return wb_.index; }
+  uint64_t generation() const { return wb_.generation; }
+  uint64_t capacity() const { return wb_.capacity; }
   void* raw_buffer() { return wb_.buf; }
 
   void Release() {
@@ -118,10 +121,20 @@ class LoanedMessage {
 
   /**
    * @brief Commit payload size and release write lock, returning block index
-   *        for downstream notification (std::nullopt if invalid).
+   *        for downstream notification (std::nullopt if invalid or oversized).
    */
   std::optional<uint32_t> CommitAndRelease(uint64_t msg_size = sizeof(T)) {
     if (!Valid()) {
+      return std::nullopt;
+    }
+    if (msg_size > wb_.capacity) {
+      if (wb_.block != nullptr) {
+        wb_.block->set_msg_size(0);
+        wb_.block->set_msg_info_size(0);
+      }
+      segment_->ReleaseWrittenBlock(wb_);
+      valid_ = false;
+      wb_ = WritableBlock{};
       return std::nullopt;
     }
     if (wb_.block != nullptr) {
@@ -157,7 +170,9 @@ class LoanedReadGuard {
       : segment_(std::move(segment)),
         rb_(rb),
         valid_(segment_ != nullptr && rb_.buf != nullptr &&
-               rb_.block != nullptr && rb_.block->msg_size() >= sizeof(T) &&
+               rb_.block != nullptr && sizeof(T) <= rb_.capacity &&
+               rb_.block->msg_size() >= sizeof(T) &&
+               rb_.block->msg_size() <= rb_.capacity &&
                (reinterpret_cast<std::uintptr_t>(rb_.buf) % alignof(T) == 0)) {
     if (!valid_ && segment_ != nullptr && rb_.buf != nullptr) {
       segment_->ReleaseReadBlock(rb_);
@@ -236,7 +251,7 @@ class ShmLoanChannel {
     if (!notifier_shm_name.empty()) {
       notifier_ = std::make_shared<FutexNotifier>(notifier_shm_name);
     } else {
-      notifier_ = std::make_shared<FutexNotifier>("/cyber_futex_notifier_v11_v2");
+      notifier_ = std::make_shared<FutexNotifier>("/cyber_futex_notifier_v11_v3");
     }
     if (!notifier_ || !notifier_->ok()) {
       notifier_.reset();
@@ -264,16 +279,32 @@ class ShmLoanChannel {
     return LoanedMessage<T>(segment_, wb);
   }
 
+  LoanedMessage<T> TryLoan(uint64_t timeout_us = 0) {
+    if (!segment_) {
+      return LoanedMessage<T>{};
+    }
+    WritableBlock wb{};
+    if (!segment_->TryAcquireBlockToWrite(sizeof(T), &wb, timeout_us)) {
+      return LoanedMessage<T>{};
+    }
+    return LoanedMessage<T>(segment_, wb);
+  }
+
+  uint64_t stale_notification_drops() const {
+    return segment_ ? segment_->stale_notification_drops() : 0;
+  }
+
   bool Publish(LoanedMessage<T>&& loaned) {
     if (!loaned.Valid() || !notifier_ || !loaned.BelongsTo(segment_)) {
       loaned.Release();
       return false;
     }
+    const uint64_t gen = loaned.generation();
     auto block_idx = loaned.CommitAndRelease(sizeof(T));
     if (!block_idx.has_value()) {
       return false;
     }
-    ReadableInfo info(host_id_, *block_idx, channel_id_);
+    ReadableInfo info(host_id_, *block_idx, channel_id_, -1, gen);
     return notifier_->Notify(info);
   }
 
@@ -281,6 +312,9 @@ class ShmLoanChannel {
     if (!notifier_ || !segment_) {
       return LoanedReadGuard<T>{};
     }
+    constexpr uint32_t kMaxNonBlockingDrain = 256;
+    uint32_t nonblocking_drains = 0;
+
     const uint64_t start_ns = Time::MonoTime().ToNanosecond();
     const uint64_t deadline_ns =
         timeout_ms > 0
@@ -305,16 +339,17 @@ class ShmLoanChannel {
         return LoanedReadGuard<T>{};
       }
       if (info.channel_id() != channel_id_) {
-        if (timeout_ms <= 0) {
-          continue;
+        if (timeout_ms <= 0 && ++nonblocking_drains >= kMaxNonBlockingDrain) {
+          return LoanedReadGuard<T>{};
         }
         continue;
       }
 
       ReadableBlock rb{};
       rb.index = info.block_index();
+      rb.expected_generation = info.block_generation();
       if (!segment_->AcquireBlockToRead(&rb)) {
-        if (timeout_ms <= 0) {
+        if (timeout_ms <= 0 && ++nonblocking_drains >= kMaxNonBlockingDrain) {
           return LoanedReadGuard<T>{};
         }
         continue;

@@ -72,7 +72,7 @@ std::string DefaultShmName() {
     }
     return "/" + std::string(env_name);
   }
-  return "/cyber_futex_notifier_v11_v2";
+  return "/cyber_futex_notifier_v11_v3";
 }
 
 struct OpGuard {
@@ -143,15 +143,21 @@ bool FutexNotifier::Notify(const ReadableInfo& info) {
   const uint64_t idx = seq % kBufLength;
   Slot& slot = ind->slots[idx];
 
-  // Odd seqlock version signals write-in-progress; even version = published.
+  // Odd seqlock version signals write-in-progress; release fence prevents
+  // subsequent relaxed payload stores from hoisting above odd_ver on ARM64.
   const uint64_t odd_ver = (seq + 1) * 2 - 1;
   const uint64_t even_ver = (seq + 1) * 2;
-  slot.seq.store(odd_ver, std::memory_order_release);
+  slot.seq.store(odd_ver, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
   slot.host_id.store(info.host_id(), std::memory_order_relaxed);
   slot.block_index.store(info.block_index(), std::memory_order_relaxed);
   slot.arena_block_index.store(info.arena_block_index(),
                                std::memory_order_relaxed);
   slot.channel_id.store(info.channel_id(), std::memory_order_relaxed);
+  slot.block_generation.store(info.block_generation(),
+                              std::memory_order_relaxed);
+  slot.arena_block_generation.store(info.arena_block_generation(),
+                                    std::memory_order_relaxed);
   slot.seq.store(even_ver, std::memory_order_release);
 
   ind->futex_word.fetch_add(1, std::memory_order_release);
@@ -215,14 +221,20 @@ bool FutexNotifier::Listen(int timeout_ms, ReadableInfo* info) {
             slot.arena_block_index.load(std::memory_order_relaxed);
         const uint64_t channel_id =
             slot.channel_id.load(std::memory_order_relaxed);
+        const uint64_t block_generation =
+            slot.block_generation.load(std::memory_order_relaxed);
+        const uint64_t arena_block_generation =
+            slot.arena_block_generation.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
-        const uint64_t ver_after = slot.seq.load(std::memory_order_acquire);
+        const uint64_t ver_after = slot.seq.load(std::memory_order_relaxed);
 
         if (ver_before == ver_after) {
           info->set_host_id(host_id);
           info->set_block_index(block_index);
           info->set_arena_block_index(arena_block_index);
           info->set_channel_id(channel_id);
+          info->set_block_generation(block_generation);
+          info->set_arena_block_generation(arena_block_generation);
           next_seq_.store(ver_after / 2, std::memory_order_release);
           return true;
         }

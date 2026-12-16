@@ -31,17 +31,24 @@ class State {
   explicit State(const uint64_t& ceiling_msg_size);
   virtual ~State();
 
-  void DecreaseReferenceCounts() {
-    uint32_t current_reference_count = reference_count_.load();
+  // Atomically decrements reference_count_ (clamped at 0) and returns the
+  // exact post-decrement count to eliminate TOCTOU races on segment removal.
+  uint32_t DecreaseReferenceCounts() {
+    uint32_t current_reference_count =
+        reference_count_.load(std::memory_order_acquire);
     do {
       if (current_reference_count == 0) {
-        return;
+        return 0;
       }
     } while (!reference_count_.compare_exchange_strong(
-        current_reference_count, current_reference_count - 1));
+        current_reference_count, current_reference_count - 1,
+        std::memory_order_acq_rel, std::memory_order_acquire));
+    return current_reference_count - 1;
   }
 
-  void IncreaseReferenceCounts() { reference_count_.fetch_add(1); }
+  void IncreaseReferenceCounts() {
+    reference_count_.fetch_add(1, std::memory_order_acq_rel);
+  }
 
   uint32_t FetchAddSeq(uint32_t diff) { return seq_.fetch_add(diff); }
   uint32_t seq() { return seq_.load(); }
@@ -51,11 +58,17 @@ class State {
   }
   uint32_t arena_seq() { return arena_seq_.load(); }
 
-  void set_need_remap(bool need) { need_remap_.store(need); }
-  bool need_remap() { return need_remap_; }
+  void set_need_remap(bool need) {
+    need_remap_.store(need, std::memory_order_release);
+  }
+  bool need_remap() { return need_remap_.load(std::memory_order_acquire); }
 
-  uint64_t ceiling_msg_size() { return ceiling_msg_size_.load(); }
-  uint32_t reference_counts() { return reference_count_.load(); }
+  uint64_t ceiling_msg_size() {
+    return ceiling_msg_size_.load(std::memory_order_acquire);
+  }
+  uint32_t reference_counts() {
+    return reference_count_.load(std::memory_order_acquire);
+  }
 
  private:
   std::atomic<bool> need_remap_ = {false};
