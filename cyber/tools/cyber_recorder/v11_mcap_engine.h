@@ -42,6 +42,7 @@
 #include "cyber/record/mcap_reader.h"
 #include "cyber/record/mcap_writer.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
+#include "cyber/time/v11_clock_sync.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
@@ -512,6 +513,9 @@ struct V11McapPlayOptions {
   double start_offset_s = 0.0;
   double delay_s = 0.0;
   std::string pinned_backend;
+  bool publish_clock = false;
+  double clock_hz = 100.0;
+  std::string clock_channel = "/clock";
 };
 
 /**
@@ -539,6 +543,9 @@ class V11McapPlayer {
 
   uint64_t played_messages() const {
     return played_messages_.load(std::memory_order_acquire);
+  }
+  uint64_t clock_ticks_published() const {
+    return clock_ticks_published_.load(std::memory_order_acquire);
   }
 
   bool Play(const V11McapPlayOptions& opts,
@@ -571,6 +578,17 @@ class V11McapPlayer {
       if (error) *error = "Playback rate must be finite and in (0, 1e6]";
       return false;
     }
+    if (opts.publish_clock) {
+      if (!std::isfinite(opts.clock_hz) || opts.clock_hz < kMinClockPublishHz ||
+          opts.clock_hz > kMaxClockPublishHz) {
+        if (error) *error = "clock_hz must be finite and in [0.01, 10000]";
+        return false;
+      }
+      if (opts.clock_channel.empty()) {
+        if (error) *error = "clock_channel must not be empty";
+        return false;
+      }
+    }
     uint64_t delay_ns = 0;
     if (!v11_detail::DoubleSecondsToNs(opts.delay_s, &delay_ns)) {
       if (error) *error = "Invalid delay_s value";
@@ -595,6 +613,7 @@ class V11McapPlayer {
     }
 
     played_messages_.store(0, std::memory_order_relaxed);
+    clock_ticks_published_.store(0, std::memory_order_relaxed);
 
     auto should_stop = [this, external_stop]() -> bool {
       return stop_requested_.load(std::memory_order_acquire) ||
@@ -613,6 +632,9 @@ class V11McapPlayer {
                                 opts.white_channels.end());
     ropts.exclude_topics.insert(opts.black_channels.begin(),
                                 opts.black_channels.end());
+    if (opts.publish_clock) {
+      ropts.exclude_topics.insert(opts.clock_channel);
+    }
 
     auto topic_allowed = [&](const std::string& topic) -> bool {
       if (topic.empty()) return false;
@@ -667,6 +689,24 @@ class V11McapPlayer {
     }
 
     auto* router = transport::HybridTransportRouter::Global();
+    std::unique_ptr<ClockPublisher> clock_pub;
+    uint64_t clock_period_ns = 10000000ULL;
+    if (opts.publish_clock) {
+      clock_pub = std::make_unique<ClockPublisher>();
+      ClockPublisherConfig ccfg;
+      ccfg.channel = opts.clock_channel;
+      static std::atomic<uint64_t> player_clock_seq{0};
+      ccfg.source_name =
+          "cyber_v11_player_" + std::to_string(getpid()) + "_" +
+          std::to_string(player_clock_seq.fetch_add(1, std::memory_order_relaxed));
+      ccfg.rate_scale = opts.play_rate;
+      ccfg.use_sim_flag = true;
+      ccfg.backend = pinned_ptr;
+      if (!clock_pub->Init(ccfg, error)) return false;
+      clock_period_ns = clock_sync_detail::HzToPeriodNs(opts.clock_hz);
+      announced_topics.insert(opts.clock_channel);
+    }
+
     service_discovery::ZenohTopologyBeacon beacon;
     if (beacon_backend && !announced_topics.empty()) {
       service_discovery::TopologyNodeSnapshot snap;
@@ -728,6 +768,8 @@ class V11McapPlayer {
       bool have_base = false;
       uint64_t base_log_ns = 0;
       uint64_t base_wall_ns = 0;
+      uint64_t last_clock_ns = 0;
+      bool have_clock_tick = false;
 
       while (!should_stop() && !heap.empty()) {
         HeapEntry cur = std::move(const_cast<HeapEntry&>(heap.top()));
@@ -755,6 +797,14 @@ class V11McapPlayer {
           have_base = true;
           base_log_ns = cur.msg.log_time;
           base_wall_ns = v11_detail::NowMonoNs();
+          if (clock_pub) {
+            if (clock_pub->Publish(cur.msg.log_time, /*seek_reset=*/true,
+                                   /*paused=*/false, opts.play_rate)) {
+              clock_ticks_published_.fetch_add(1, std::memory_order_release);
+            }
+            last_clock_ns = cur.msg.log_time;
+            have_clock_tick = true;
+          }
         } else if (cur.msg.log_time > base_log_ns) {
           const double delta_log_ns =
               static_cast<double>(cur.msg.log_time - base_log_ns);
@@ -768,11 +818,29 @@ class V11McapPlayer {
               v11_detail::SaturatingAdd(base_wall_ns, scaled_ns);
           const uint64_t now_wall_ns = v11_detail::NowMonoNs();
           if (target_wall_ns > now_wall_ns) {
-            SleepInterruptibleNs(target_wall_ns - now_wall_ns, external_stop);
+            if (clock_pub) {
+              SleepWithClockTicks(target_wall_ns, base_wall_ns, base_log_ns,
+                                  cur.msg.log_time, opts.play_rate,
+                                  clock_period_ns, clock_pub.get(),
+                                  &last_clock_ns, &have_clock_tick,
+                                  external_stop);
+            } else {
+              SleepInterruptibleNs(target_wall_ns - now_wall_ns, external_stop);
+            }
           }
         }
 
         if (should_stop()) break;
+
+        if (clock_pub &&
+            (!have_clock_tick || cur.msg.log_time > last_clock_ns)) {
+          if (clock_pub->Publish(cur.msg.log_time, /*seek_reset=*/false,
+                                 /*paused=*/false, opts.play_rate)) {
+            clock_ticks_published_.fetch_add(1, std::memory_order_release);
+          }
+          last_clock_ns = cur.msg.log_time;
+          have_clock_tick = true;
+        }
 
         transport::MessageInfo info;
         info.set_seq_num(cur.msg.sequence);
@@ -809,8 +877,59 @@ class V11McapPlayer {
   std::mutex play_mtx_;
   std::condition_variable play_cv_;
   bool playing_ = false;
+  void SleepWithClockTicks(uint64_t target_wall_ns, uint64_t base_wall_ns,
+                           uint64_t base_log_ns, uint64_t max_sim_ns,
+                           double play_rate, uint64_t clock_period_ns,
+                           ClockPublisher* clock_pub, uint64_t* last_clock_ns,
+                           bool* have_clock_tick,
+                           const volatile sig_atomic_t* external_stop) {
+    const uint64_t slice_ns =
+        std::min<uint64_t>(clock_period_ns, 10000000ULL);  // <= 10 ms
+    uint64_t next_tick_wall_ns =
+        v11_detail::SaturatingAdd(v11_detail::NowMonoNs(), clock_period_ns);
+    while (!stop_requested_.load(std::memory_order_acquire) &&
+           (external_stop == nullptr || *external_stop == 0)) {
+      uint64_t now_ns = v11_detail::NowMonoNs();
+      if (now_ns >= target_wall_ns) break;
+      if (now_ns >= next_tick_wall_ns) {
+        const uint64_t elapsed_wall =
+            (now_ns > base_wall_ns) ? (now_ns - base_wall_ns) : 0ULL;
+        const uint64_t adv = clock_sync_detail::DoubleToUint64Sat(
+            static_cast<double>(elapsed_wall) * play_rate);
+        const uint64_t interp_sim_ns =
+            std::min(max_sim_ns, v11_detail::SaturatingAdd(base_log_ns, adv));
+        if (!*have_clock_tick || interp_sim_ns > *last_clock_ns) {
+          if (clock_pub->Publish(interp_sim_ns, /*seek_reset=*/false,
+                                 /*paused=*/false, play_rate)) {
+            clock_ticks_published_.fetch_add(1, std::memory_order_release);
+          }
+          *last_clock_ns = interp_sim_ns;
+          *have_clock_tick = true;
+        }
+        if (stop_requested_.load(std::memory_order_acquire) ||
+            (external_stop != nullptr && *external_stop != 0)) {
+          break;
+        }
+        now_ns = v11_detail::NowMonoNs();
+        if (now_ns >= target_wall_ns) break;
+        const uint64_t missed = (now_ns - next_tick_wall_ns) / clock_period_ns;
+        next_tick_wall_ns = v11_detail::SaturatingAdd(
+            next_tick_wall_ns, (missed + 1ULL) * clock_period_ns);
+      }
+      const uint64_t rem = target_wall_ns - now_ns;
+      const uint64_t to_tick = (next_tick_wall_ns > now_ns)
+                                   ? (next_tick_wall_ns - now_ns)
+                                   : slice_ns;
+      const uint64_t step = std::min({rem, to_tick, slice_ns});
+      if (step > 0) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(step));
+      }
+    }
+  }
+
   std::atomic<bool> stop_requested_{false};
   std::atomic<uint64_t> played_messages_{0};
+  std::atomic<uint64_t> clock_ticks_published_{0};
 };
 
 }  // namespace record

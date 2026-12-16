@@ -81,6 +81,9 @@ constexpr int kOptZeroDds = 1003;
 constexpr int kOptPlugin = 1004;
 constexpr int kOptZenohConfig = 1005;
 constexpr int kOptBackend = 1006;
+constexpr int kOptClock = 1007;
+constexpr int kOptClockHz = 1008;
+constexpr int kOptClockChannel = 1009;
 
 // Strictly async-signal-safe stop flag (no pointer dereference or C++ calls).
 volatile sig_atomic_t g_v11_stop_flag = 0;
@@ -300,7 +303,10 @@ void DisplayUsage(const std::string& binary, const std::string& command) {
     std::cout << "\t--zero-dds, --mcap\t\tforce V11 zero-DDS MCAP playback\n"
               << "\t--plugin <path>\t\t\ttransport plugin .so path for zero-DDS mode\n"
               << "\t--zenoh-config <kv>\t\tZenoh backend config string\n"
-              << "\t--backend <name>\t\tpin HybridTransportRouter backend\n";
+              << "\t--backend <name>\t\tpin HybridTransportRouter backend\n"
+              << "\t--clock\t\t\t\tpublish simulated /clock ticks (ZCK1) during zero-DDS MCAP playback\n"
+              << "\t--clock-hz <hz>\t\t\tsimulated clock publish frequency (default: 100.0)\n"
+              << "\t--clock-channel <topic>\t\tsimulated clock topic (default: /clock)\n";
   } else if (command == "split") {
     DisplayUsage(binary, command, SPLIT_OPTIONS);
   } else if (command == "recover") {
@@ -494,6 +500,9 @@ int main(int argc, char** argv) {
       {"plugin", required_argument, nullptr, kOptPlugin},
       {"zenoh-config", required_argument, nullptr, kOptZenohConfig},
       {"backend", required_argument, nullptr, kOptBackend},
+      {"clock", no_argument, nullptr, kOptClock},
+      {"clock-hz", required_argument, nullptr, kOptClockHz},
+      {"clock-channel", required_argument, nullptr, kOptClockChannel},
       {"help", no_argument, nullptr, 'h'},
       {"cpu-profile", no_argument, nullptr, 'C'},
       {"heap-profule", no_argument, nullptr, 'H'},
@@ -520,6 +529,11 @@ int main(int argc, char** argv) {
   std::string opt_plugin;
   std::string opt_zenoh_config;
   std::string opt_backend;
+  bool opt_clock = false;
+  bool opt_clock_hz_set = false;
+  bool opt_clock_channel_set = false;
+  double opt_clock_hz = 100.0;
+  std::string opt_clock_channel = "/clock";
   auto opt_header = HeaderBuilder::GetHeader();
 
   // Skip argv[1] (subcommand) when running getopt_long.
@@ -676,6 +690,31 @@ int main(int argc, char** argv) {
       case kOptBackend:
         opt_backend = std::string(optarg);
         break;
+      case kOptClock:
+        opt_clock = true;
+        break;
+      case kOptClockHz: {
+        double v = 0.0;
+        if (!ParseStrictDouble(optarg, &v) ||
+            v < apollo::cyber::kMinClockPublishHz ||
+            v > apollo::cyber::kMaxClockPublishHz) {
+          std::cout << "Invalid argument: --clock-hz " << std::string(optarg)
+                    << " (expected finite value in [0.01, 10000])" << std::endl;
+          return -1;
+        }
+        opt_clock_hz = v;
+        opt_clock_hz_set = true;
+        break;
+      }
+      case kOptClockChannel:
+        opt_clock_channel = std::string(optarg);
+        if (opt_clock_channel.empty()) {
+          std::cout << "Invalid argument: --clock-channel must not be empty"
+                    << std::endl;
+          return -1;
+        }
+        opt_clock_channel_set = true;
+        break;
       case 'h':
         DisplayUsage(binary, command);
         return 0;
@@ -690,6 +729,17 @@ int main(int argc, char** argv) {
     std::cout << "Conflicting options: --format record cannot be combined with "
                  "--mcap or --zero-dds."
               << std::endl;
+    return -1;
+  }
+  const bool any_clock_opt = opt_clock || opt_clock_hz_set || opt_clock_channel_set;
+  if (any_clock_opt && command != "play") {
+    std::cout << "--clock, --clock-hz, and --clock-channel are only supported "
+                 "with the 'play' command."
+              << std::endl;
+    return -1;
+  }
+  if ((opt_clock_hz_set || opt_clock_channel_set) && !opt_clock) {
+    std::cout << "--clock-hz and --clock-channel require --clock." << std::endl;
     return -1;
   }
 
@@ -773,6 +823,12 @@ int main(int argc, char** argv) {
         (opt_format != "record") &&
         ((mcap_count == opt_file_vec.size()) || opt_mcap || opt_zero_dds ||
          opt_format == "mcap");
+    if (any_clock_opt && !use_v11_mcap_play) {
+      std::cout << "--clock is only supported in V11 zero-DDS MCAP playback "
+                   "mode (.mcap or --zero-dds)."
+                << std::endl;
+      return -1;
+    }
     if (use_v11_mcap_play) {
       std::string err;
       auto zenoh =
@@ -797,6 +853,9 @@ int main(int argc, char** argv) {
       popts.start_offset_s = opt_start;
       popts.delay_s = static_cast<double>(opt_delay);
       popts.pinned_backend = opt_backend;
+      popts.publish_clock = opt_clock;
+      popts.clock_hz = opt_clock_hz;
+      popts.clock_channel = opt_clock_channel;
 
       apollo::cyber::record::V11McapPlayer player;
       const bool ok = player.Play(popts, zenoh, &err, &g_v11_stop_flag);
