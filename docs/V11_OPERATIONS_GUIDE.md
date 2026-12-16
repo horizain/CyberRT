@@ -1,0 +1,204 @@
+# CyberRT V11 运维与工业部署指南 (`v11.0.0-rc1`)
+
+本手册面向机器人车载计算平台（x86_64 / ARM64 `aarch64`）与边缘计算节点的系统集成、安全运维、实时诊断与故障排障，所有命令、环境变量与接口契约均以 `v11-dev` 源码实现为准。
+
+---
+
+## 1. 构建、安装与下游集成 (`find_package(CyberRT)`)
+
+### 1.1 推荐构建模式
+
+| 模式 | CMake 配置 | 适用场景 | 核心产物 |
+| :--- | :--- | :--- | :--- |
+| **边缘零 DDS + 原生插件** | `-DCYBER_ENABLE_DDS=OFF -DCYBER_ENABLE_ZENOH=ON -DCYBER_ENABLE_ICEORYX2=ON` | 车载工控机（同机 `iceoryx2` 零拷贝 + 跨机 `zenoh`） | `libcyber.so`（零 FastDDS）、`libcyber_transport_zenoh.so`、`libcyber_transport_iceoryx2.so` |
+| **标准兼容模式** | `cmake --preset default` | 需兼容 Apollo v10 FastDDS 节点 | `libcyber.so`（含 `CYBER_ENABLE_DDS=1`） |
+| **ARM64 交叉编译** | `cmake --preset arm64-cross` | RK3588 / Orin 等 `aarch64` 边缘板卡 | 宿主机 `protoc` + 目标机 `libcyber.so` |
+
+### 1.2 系统安装与环境变量
+
+完成构建（例如 `cmake -S . -B build/edge-plugins -DCYBER_ENABLE_DDS=OFF -DCYBER_ENABLE_ZENOH=ON -DCYBER_ENABLE_ICEORYX2=ON ... && cmake --build build/edge-plugins -j$(nproc)`）后执行安装：
+
+```shell
+cmake --install build/edge-plugins --prefix /opt/cyberrt-v11
+```
+
+安装目录布局（其中 `lib/` 遵循 `GNUInstallDirs` 的 `CMAKE_INSTALL_LIBDIR`，在 RHEL/Fedora 等发行版上可能为 `lib64/`）：
+- `include/cyber/` 与 `include/modules/`：全部 V11 C++20 头文件及 `.pb.h`
+- `lib/libcyber.so`、`lib/libcyber_proto.a`
+- `lib/cyber/plugins/libcyber_transport_{zenoh,iceoryx2}.so`
+- `lib/cmake/CyberRT/CyberRTConfig.cmake` 与 `lib/cmake/cyber/cyber-config.cmake`
+- `lib/pkgconfig/cyber.pc`（基于 `${pcfiledir}` 可重定位）
+- `bin/`：`cyber_v11_ctl`（`CYBER_BUILD_TOOLS=ON` 或 `CYBER_BUILD_TESTS=ON` 时安装）；`cyber_monitor`、`cyber_recorder`、`mainboard` 等需启用 `CYBER_BUILD_TOOLS=ON`
+- `share/conf/cyber.pb.conf`（运行时须通过 `CYBER_PATH=/opt/cyberrt-v11/share` 指向其父目录）
+
+运行时环境变量配置：
+```shell
+export CYBER_PATH=/opt/cyberrt-v11/share
+export PATH=/opt/cyberrt-v11/bin:$PATH
+export LD_LIBRARY_PATH=/opt/cyberrt-v11/lib:$LD_LIBRARY_PATH
+export CYBER_ZENOH_PLUGIN_PATH=/opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
+```
+> 若以 `CYBER_BUILD_TOOLS=ON` 构建安装，也可直接执行 `source /opt/cyberrt-v11/setup.bash` 初始化上述环境（`CYBER_BUILD_TOOLS=OFF` 的极简构建未安装 `cyber_tools_auto_complete.bash`，请直接使用上述显式 `export`）。
+
+### 1.3 下游 CMake 工程接入
+
+下游工程无需手动设置 `CMAKE_CXX_STANDARD`，链接 `CyberRT::cyber` 会自动继承 `cxx_std_20`：
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(my_robot_app LANGUAGES CXX)
+
+find_package(CyberRT 11.0 REQUIRED COMPONENTS core record proto)
+add_executable(my_node main.cc)
+target_link_libraries(my_node PRIVATE CyberRT::cyber)
+```
+
+使用 `pkg-config` 编译验证（若 `main.cc` 直接调用 `glog`/`protobuf` 符号，在 `--no-copy-dt-needed-entries` 链接器下需显式附带 `-lglog -lprotobuf`）：
+```shell
+export PKG_CONFIG_PATH=/opt/cyberrt-v11/lib/pkgconfig
+g++ main.cc $(pkg-config --cflags --libs cyber) -lglog -lprotobuf -o my_node
+```
+
+---
+
+## 2. 传输路由与 QoS 策略 (`HybridTransportRouter` & ABI v4)
+
+- **混合路由**：同机控制环路（如 `/ctrl/*`）路由至 `iceoryx2` 零拷贝共享内存（推荐配置 `spin_us=50` 以抑制尾延迟），跨机遥测与云边通信路由至 `zenoh`。
+- **QoS 契约（ABI v4）**：支持 `QosReliability`（`kReliable` / `kBestEffort`）、`QosDurability`（`kVolatile` / `kTransientLocal` 锁存缓存）、`depth`（历史深度）与 `deadline_ms` / `liveliness_lease_ms` 契约透传。
+- **Zenoh `RLIMIT_MEMLOCK` 注意事项**：容器或受限环境下若 `ulimit -l < 32 MiB`，建议在 Zenoh 配置中使用 `shm=0` 回退至零丢包 TCP；实体工控机配置 `ulimit -l unlimited` 后可开启 `shm=1`。
+
+---
+
+## 3. 安全访问控制 (ACL `SecurityPolicy`) 与 Zenoh TLS/mTLS
+
+CyberRT V11 提供面向 Topic / RPC / Parameter 的路径通配符（`*` 单段、`**` 多段）与显式 `deny` 优先的轻量级 ACL 引擎（`cyber/transport/security/security_policy.h`）。
+
+### 3.1 策略文件示例 (`security_acl.conf`)
+
+```text
+enforce = true
+default_role = perception_node
+
+allow perception_node topic * /sensor/**
+allow perception_node topic * /clock
+allow perception_node topic * /cyber/**
+allow perception_node rpc * /cyber/**
+allow perception_node param read /perception/**
+deny  perception_node topic pub /ctrl/emergency_stop
+```
+
+节点进程可通过环境变量启用策略：
+- `CYBER_SECURITY_POLICY=/path/to/security_acl.conf`（也支持 `inline:<spec>` 内联规则）
+- `CYBER_SECURITY_ENFORCE=true`（强制开启拦截）
+- `CYBER_SECURITY_ROLE=<role_name>`（覆盖策略中的 `default_role`）
+
+### 3.2 Zenoh 传输层 TLS / mTLS
+
+跨机或不受信网络下，可在 `--zenoh-config`（或插件配置字符串）中启用 TLS / 双向 mTLS 加密认证：
+```text
+mode=peer;multicast=0;shm=0;connect=tls/192.168.1.10:7447;tls=1;mtls=1;ca=/etc/cyber/ca.pem;cert=/etc/cyber/node.crt;key=/etc/cyber/node.key
+```
+
+### 3.3 离线预检 (`cyber_v11_ctl security check`)
+
+无策略文件时 `security check` 采用 **fail-closed** 策略拒绝放行，必须显式传入 `--security-policy`（或 `CYBER_SECURITY_POLICY`）：
+
+```shell
+cyber_v11_ctl --security-policy ./security_acl.conf \
+  security check perception_node topic pub /ctrl/emergency_stop
+```
+
+---
+
+## 4. 生命周期控制面与看门狗 (`cyber_v11_ctl`)
+
+`cyber_v11_ctl` 是零 DDS 的统一诊断与控制 CLI（支持 `--json` 机器可读输出，适用于自动化运维脚本）。运行前请确保已设置 `CYBER_ZENOH_PLUGIN_PATH` 或通过 `--plugin` 指定 `libcyber_transport_zenoh.so`。
+
+### 4.1 节点状态机管理 (`LifecycleNode`)
+
+标准状态机：`Unconfigured` → (`configure`) → `Inactive` → (`activate`) → `Active` → (`deactivate` / `cleanup` / `shutdown`)。
+
+```shell
+# 查询节点当前状态
+cyber_v11_ctl --plugin /opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so \
+  lifecycle get e2e_fusion_node --json
+
+# 触发状态迁移
+cyber_v11_ctl lifecycle set e2e_fusion_node configure
+cyber_v11_ctl lifecycle set e2e_fusion_node activate
+```
+
+### 4.2 在线健康监控 (`V11Watchdog`)
+
+```shell
+# 持续订阅 /cyber/health/heartbeat (ZHB1 心跳帧与 lifecycle_state；Ctrl+C 退出，--count N 限定采样次数)
+cyber_v11_ctl health watch --json
+cyber_v11_ctl health watch e2e_fusion_node --count 10
+```
+
+`V11Watchdog` 内部维护四级健康状态与回调：`kHealthy` → `kSuspect` → `kDegraded`（`SetOnDegrade`）→ `kDead`（`SetOnDead` + 按指数退避窗口触发 `SetOnRestart`）→ 恢复（`SetOnRecover`）；聚合后的节点状态由 `V11MetricsExporter` 通过 `/metrics` 与 `/healthz` 对外暴露。
+
+---
+
+## 5. 可观测性与 Prometheus / HTTP 端点 (`V11MetricsExporter`)
+
+`V11MetricsExporter`（`cyber/statistics/v11_metrics_exporter.h`）在独立单线程 POSIX Socket 上暴露以下只读 HTTP 端点（默认绑定 `127.0.0.1:9090`）：
+
+| 端点 | HTTP 状态码 | 用途与核心内容 |
+| :--- | :--- | :--- |
+| `GET /metrics` | `200 OK` | Prometheus 文本格式：看门狗健康度（`cyber_watchdog_node_health`、`cyber_watchdog_heartbeats_total`）、ACL 计数（`cyber_security_acl_denied_total`、`cyber_security_acl_denied_by_resource_total`）、仿真时钟（`cyber_v11_clock_sync_received_frames`）及自定义指标（如 `sync.GetStats().ExportPrometheus(...)`） |
+| `GET /healthz` | `200 OK` / `503 Service Unavailable` | JSON 聚合健康检查；任一注册节点进入 `kDegraded` 或 `kDead` 时立即返回 `503`（可直接对接 Kubernetes / systemd 探针） |
+| `GET /topology` | `200 OK` | JSON 节点拓扑快照（`host_name`、`pid`、`timestamp_ns`、节点名、`writers`、`readers`、`services`、`clients`、`channel_backends`） |
+
+---
+
+## 6. 多传感器同步与仿真时钟回放
+
+### 6.1 零 DDS MCAP 黑匣子录制与 Foxglove 互操作
+
+```shell
+# 零 DDS 直接录制为 MCAP v0（支持 zstd / lz4 / none）
+cyber_recorder record --mcap -z zstd -o run.mcap -a \
+  --plugin /opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
+
+# 查看 MCAP 统计、Topic 与 Schema 信息（注意直接传入位置参数，勿加 -f）
+cyber_recorder info run.mcap
+
+# 历史 .record 转为 MCAP v0（自动生成拓扑序 FileDescriptorSet，兼容 Foxglove Studio）
+cyber_recorder convert -f input.record -o output.mcap -z zstd
+```
+
+C++ API 中可通过 `V11McapRecordOptions::channel_message_types` 或 `McapWriter::AddProtobufSchema<MessageT>()` 嵌入自包含的 `FileDescriptorSet`（`encoding="protobuf"`）。
+
+### 6.2 仿真时钟回放 (`--clock`) 与多流同步
+
+```shell
+# 回放 MCAP 并以 100 Hz 发布 ZCK1 仿真时钟到 /clock
+cyber_recorder play -f run.mcap --zero-dds -r 1.0 --clock --clock-hz 100 --clock-channel /clock \
+  --plugin /opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
+```
+
+节点侧可通过 `ClockSubscriber`（`cyber/time/v11_clock_sync.h`）驱动 `Clock::Instance()` 进入 `ClockMode::MODE_MOCK`（通过 `GlobalMockClockLease` 管理租约），并与 `ExactTimeSynchronizer` / `ApproximateTimeSynchronizer`（`cyber/data/message_synchronizer.h`）联动完成相机/激光雷达/IMU 帧对齐。
+
+---
+
+## 7. Apollo v10 → `v11.0.0-rc1` 升级迁移要点
+
+1. **构建基线升级**：最低要求 C++20 编译器与 CMake 3.22+；下游工程通过 `find_package(CyberRT 11.0 REQUIRED COMPONENTS core record proto)` 接入 `CyberRT::cyber`。
+2. **零 DDS 边缘模式**：默认开启 `CYBER_ENABLE_DDS=OFF` 构建时，跨进程通信需加载 `libcyber_transport_zenoh.so` 或 `libcyber_transport_iceoryx2.so`（通过 `--plugin` 或 `CYBER_ZENOH_PLUGIN_PATH`）。
+3. **默认运行时行为变更**：默认启用 `FutexNotifier` + `PosixSegment` 与 `CLOCK_MONOTONIC` `RtTimer`；默认关闭 1 GB `ProtobufArenaManager` 预分配；`CYBER_BUILD_PYTHON` 默认为 `OFF`，原 Python CLI（`cyber_channel`/`cyber_node`/`cyber_service`）在零 DDS 模式下由 `cyber_v11_ctl` 与 `cyber_monitor` 替代。
+
+---
+
+## 8. 常见故障排障清单
+
+1. **下游程序启动报 `File [/apollo/cyber/conf/cyber.pb.conf] does not exist!`**
+   - 原因：未设置 `CYBER_PATH`。
+   - 处理：执行 `export CYBER_PATH=/opt/cyberrt-v11/share`（`CYBER_BUILD_TOOLS=ON` 时也可 `source /opt/cyberrt-v11/setup.bash`）。
+2. **`cyber_v11_ctl` / `cyber_monitor` / `cyber_recorder` 无法发现跨进程节点或 Topic**
+   - 检查 `--plugin` 或 `CYBER_ZENOH_PLUGIN_PATH` 是否指向有效的 `libcyber_transport_zenoh.so`（安装路径通常在 `lib/cyber/plugins/` 下，不在默认 `LD_LIBRARY_PATH` 中）。
+   - 检查 `--zenoh-config`（默认 `mode=peer;multicast=1;shm=0`）：若宿主机/容器禁用 UDP 组播，改为 `mode=peer;multicast=0;shm=0;connect=tcp/127.0.0.1:7447`。
+3. **ACL 策略生效后消息发送静默失败**
+   - 使用 `cyber_v11_ctl --security-policy <path> security check <role> topic pub <topic>` 校验规则匹配，注意显式 `deny` 优先级高于 `allow`，且 `enforce = true` 时默认拒绝未命中规则。
+4. **Tokio / Zenoh 插件进程退出时发生异常**
+   - 确保所有 `TransportBackendPtr`、订阅句柄与 `V11Watchdog` / `LifecycleNode` 在调用 `TransportRegistry::Instance()->UnloadAllPlugins()` 之前析构。
