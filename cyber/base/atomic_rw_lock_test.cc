@@ -16,6 +16,8 @@
 
 #include "cyber/base/atomic_rw_lock.h"
 
+#include <atomic>
+#include <chrono>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -27,25 +29,25 @@ namespace cyber {
 namespace base {
 
 TEST(ReentrantRWLockTest, read_lock) {
-  int count = 0;
-  int thread_init = 0;
-  bool flag = true;
+  std::atomic<int> count{0};
+  std::atomic<int> thread_init{0};
+  std::atomic<bool> flag{true};
   ReentrantRWLock lock;
   auto f = [&]() {
     ReadLockGuard<ReentrantRWLock> lg(lock);
-    count++;
-    thread_init++;
-    while (flag) {
+    count.fetch_add(1, std::memory_order_relaxed);
+    thread_init.fetch_add(1, std::memory_order_release);
+    while (flag.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
   };
   std::thread t1(f);
   std::thread t2(f);
-  while (thread_init != 2) {
+  while (thread_init.load(std::memory_order_acquire) != 2) {
     std::this_thread::yield();
   }
-  EXPECT_EQ(2, count);
-  flag = false;
+  EXPECT_EQ(2, count.load(std::memory_order_acquire));
+  flag.store(false, std::memory_order_release);
   t1.join();
   t2.join();
   {
@@ -61,27 +63,32 @@ TEST(ReentrantRWLockTest, read_lock) {
 }
 
 TEST(ReentrantRWLockTest, write_lock) {
-  int count = 0;
-  int thread_run = 0;
-  bool flag = true;
+  std::atomic<int> count{0};
+  std::atomic<int> thread_run{0};
+  std::atomic<bool> flag{true};
   ReentrantRWLock lock(false);
   auto f = [&]() {
-    thread_run++;
+    thread_run.fetch_add(1, std::memory_order_release);
     WriteLockGuard<ReentrantRWLock> lg(lock);
-    count++;
-    while (flag) {
+    count.fetch_add(1, std::memory_order_release);
+    while (flag.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
   };
   std::thread t1(f);
   std::thread t2(f);
-  while (thread_run != 2) {
+  while (thread_run.load(std::memory_order_acquire) != 2 ||
+         count.load(std::memory_order_acquire) == 0) {
     std::this_thread::yield();
   }
-  EXPECT_EQ(1, count);
-  flag = false;
+  // Give the second thread a brief window to attempt acquiring the write lock
+  // and verify mutual exclusion keeps count strictly at 1 while flag is true.
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT_EQ(1, count.load(std::memory_order_acquire));
+  flag.store(false, std::memory_order_release);
   t1.join();
   t2.join();
+  EXPECT_EQ(2, count.load(std::memory_order_acquire));
 
   {
     WriteLockGuard<ReentrantRWLock> lg1(lock);

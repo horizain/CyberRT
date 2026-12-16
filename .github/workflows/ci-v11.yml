@@ -2,9 +2,13 @@ name: CyberRT V11 CI
 
 on:
   push:
-    branches: [v11-dev, "v11/**"]
+    branches: [v11-dev]
   pull_request:
     branches: [v11-dev]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/v11-dev' }}
 
 jobs:
   build-default:
@@ -15,7 +19,8 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update --fix-missing
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config ccache \
             libprotobuf-dev protobuf-compiler libprotoc-dev \
@@ -88,7 +93,8 @@ jobs:
 
       - name: Install minimal edge dependencies (zero FastDDS)
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update --fix-missing
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config ccache \
             libprotobuf-dev protobuf-compiler libprotoc-dev \
@@ -133,7 +139,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update --fix-missing
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config unzip curl git \
             libprotobuf-dev protobuf-compiler libprotoc-dev \
