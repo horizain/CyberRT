@@ -15,7 +15,7 @@ CyberRT v11 基于 Apollo CyberRT v10.0.0 演进，在保持核心 API 兼容的
 
 ## v11 核心升级
 
-- **Phase 0 — 现代工程基建**：CMake 3.22+ / C++20、`CMakePresets.json`（`default`、`edge-no-dds`、`arm64-cross`）、Out-of-tree Protobuf 编译、无锁 3-bit HDR 延迟直方图（`metrics.h`）、`cyber_v11_bench` 与 `ci_gate.py` 性能门禁。
+- **Phase 0 — 现代工程基建**：CMake 3.22+ / C++20、`CMakePresets.json`（`default`、`edge-no-dds`、`arm64-cross`）、Out-of-tree Protobuf 编译、无锁 3-bit HDR 延迟直方图（`cyber/statistics/metrics.h`）、`cyber_v11_bench` 与 `cyber/benchmark/ci_gate.py` 性能门禁。
 - **Phase 1 — 实时性与 SHM 内核重构**：
   - 默认启用 `FutexNotifier` + `PosixSegment`，替代高频轮询 / UDP Multicast 唤醒；
   - `Block` 64-bit `(pid | lock)` 原子写锁支持 `SIGKILL` 僵尸写端自愈；
@@ -31,6 +31,12 @@ CyberRT v11 基于 Apollo CyberRT v10.0.0 演进，在保持核心 API 兼容的
 - **Phase 3 — 生态工具链**：
   - 原生 MCAP v0 读写器（`none`/`lz4`/`zstd` + IEEE CRC32 + `ProtoDesc` 转 `FileDescriptorSet`）与 `cyber_recorder convert --to-mcap`；
   - ROS 2 Jazzy `ros_bridge` 双向消息转换（`LaserScan`、`PointCloud2`、`Odometry`、`TFMessage`）。
+- **Phase 4 — 工业化与发布就绪（`v11.0.0-rc1`）**：
+  - **QoS 契约（ABI v4）**：`QosReliability`、`QosDurability`（`kTransientLocal` 锁存）、`depth` 与 `deadline_ms`/`liveliness_lease_ms` 透传；
+  - **生命周期与看门狗**：`LifecycleNode` 状态机、`V11Watchdog` 故障检测/退避重启与 `cyber_v11_ctl`（`lifecycle` / `health watch` / `security check`）；
+  - **安全与可观测性**：`SecurityPolicy`（Topic/RPC/Parameter ACL + Zenoh TLS/mTLS）与 `V11MetricsExporter`（`/metrics`、`/healthz`、`/topology`）；
+  - **时钟与多传感器融合**：`ClockPublisher` / `ClockSubscriber`（`cyber/time/v11_clock_sync.h` + `cyber_recorder play --clock`）与 C++20 `ExactTimeSynchronizer` / `ApproximateTimeSynchronizer`；
+  - **标准安装与互操作**：完整 `cmake --install` + `find_package(CyberRT)` 下游消费验证，以及 Foxglove 兼容递归 `FileDescriptorSet` 导出（详见 [V11 运维手册](docs/V11_OPERATIONS_GUIDE.md) 与 [CHANGELOG](CHANGELOG.md)）。
 
 ---
 
@@ -200,7 +206,7 @@ CyberRT v11 基于 Apollo CyberRT v10.0.0 演进，在保持核心 API 兼容的
 | **4 MB @ 10 Hz** | 4,979.73 / 5,506.66 \| 8.7% | 915.50 / 996.50 \| 2.5% | **83.50 / 118.30 \| 1.0%** | p50 较基线快 **59.6×**，CPU 仅 1.0% |
 | **4 MB @ 30 Hz**（122 MB/s） | 1,511.18 / 5,181.64 \| 12.3% | 892.04 / 1,948.75 \| 6.2% | **77.80 / 123.88 \| 1.6%** | p99 较基线低 **41.8×**，CPU 降 87% |
 
-> **Zenoh SHM 与 `RLIMIT_MEMLOCK` 说明**：`zenoh-c 1.10.2` 的 POSIX SHM Provider 会锁定共享内存页（受 `ulimit -l` 限制）并在跨进程时分配内部 watchdog 与对端映射。在 `RLIMIT_MEMLOCK < 32 MiB` 的默认容器（如 8 MiB）中，`zenoh_backend` 默认自动回退至零丢包 TCP（避免 `ENOMEM` 导致丢帧）；在 `ulimit -l unlimited` 的实体工控机或显式配置 `shm_mb` 时自动启用 `z_owned_shm_mut_t` 零拷贝 Loan。
+> **Zenoh SHM 与 `RLIMIT_MEMLOCK` 说明**：`zenoh-c 1.10.2` 的 POSIX SHM Provider 会锁定共享内存页（受 `ulimit -l` 限制）并在跨进程时分配内部 watchdog 与对端映射。在 `RLIMIT_MEMLOCK < 32 MiB` 的默认容器（如 8 MiB）中，`zenoh_backend` 默认自动回退至零丢包 TCP（避免 `ENOMEM` 导致丢帧）；在 `ulimit -l unlimited` 的实体工控机或显式配置 `shm_pool_mb` 时自动启用 `z_owned_shm_mut_t` 零拷贝 Loan。
 
 ### S9. 跨进程三路并发混跑隔离压测（`HybridTransportRouter`：1 kHz 控制 + 4 MiB @ 30 Hz 感知 + 64 KB @ 20 Hz 云端）
 
@@ -232,7 +238,7 @@ sudo apt update
 sudo apt install -y g++ cmake ninja-build pkg-config \
                     libgoogle-glog-dev libgflags-dev \
                     libprotobuf-dev protobuf-compiler \
-                    uuid-dev libtinyxml2-dev libncurses5-dev \
+                    uuid-dev libtinyxml2-dev libncurses-dev \
                     libzstd-dev liblz4-dev libgtest-dev
 # 如需 FastDDS 默认模式，额外安装：
 sudo apt install -y libfastrtps-dev libfastcdr-dev
@@ -247,8 +253,8 @@ ctest --preset default --output-on-failure
 
 # 2. 边缘无 DDS 构建（libcyber.so 零 FastDDS/FastCDR 依赖）
 cmake --preset edge-no-dds
-cmake --build --preset edge-no-dds -j$(nproc)
-ctest --preset edge-no-dds --output-on-failure
+cmake --build build/edge-no-dds -j$(nproc)
+ctest --test-dir build/edge-no-dds --output-on-failure
 
 # 3. 启用原生 Zenoh / iceoryx2 动态传输插件（需提前安装 zenohc / iceoryx2-cxx）
 cmake -G Ninja -S . -B build/edge-plugins \
@@ -265,13 +271,20 @@ cmake --build build/edge-plugins -j$(nproc)
 ## 常用命令行工具
 
 ```shell
-# Channel / Node / Service 调试
-cyber_channel list | info | echo | hz | bw | type
-cyber_node list | info
-cyber_service list | info
+# 零 DDS 模式下需先指定 Zenoh 插件路径（或通过 --plugin 显式传入）
+export CYBER_ZENOH_PLUGIN_PATH=/opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
+
+# V11 零 DDS 控制面、健康监控与 ACL 预检（替代原需 CYBER_BUILD_PYTHON=ON 的旧版 Python CLI）
+cyber_v11_ctl node list
+cyber_v11_ctl lifecycle get <node_name>
+cyber_v11_ctl health watch --json
+cyber_v11_ctl --security-policy ./acl.conf security check <role> topic pub <topic>
 cyber_monitor
 
-# 录制与 v11 原生 MCAP 转换
-cyber_recorder record | play | info | split | recover
-cyber_recorder convert --to-mcap -i input.record -o output.mcap
+# 录制、仿真时钟回放与 v11 原生 MCAP 转换
+cyber_recorder record --mcap -z zstd -o run.mcap -a --plugin "$CYBER_ZENOH_PLUGIN_PATH"
+cyber_recorder play -f run.mcap --zero-dds --clock --clock-hz 100 --plugin "$CYBER_ZENOH_PLUGIN_PATH"
+cyber_recorder convert -f input.record -o output.mcap -z zstd
 ```
+
+更多运维部署、可观测性端点与故障排障细节请参阅 [V11 运维手册](docs/V11_OPERATIONS_GUIDE.md)。
