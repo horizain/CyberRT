@@ -510,6 +510,16 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 60
     LABELS "plugin"
   )
+  cyber_add_gtest(cyber_v11_lifecycle_watchdog_test plugins/cyber_v11_lifecycle_watchdog_test.cc)
+  add_dependencies(cyber_v11_lifecycle_watchdog_test cyber_transport_zenoh)
+  target_compile_definitions(cyber_v11_lifecycle_watchdog_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+  )
+  set_tests_properties(cyber_v11_lifecycle_watchdog_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
