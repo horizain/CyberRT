@@ -15,24 +15,35 @@
  *****************************************************************************/
 
 #include <getopt.h>
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
+#include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cyber/common/environment.h"
 #include "cyber/common/file.h"
 #include "cyber/common/time_conversion.h"
 #include "cyber/init.h"
+#include "cyber/record/mcap_reader.h"
 #include "cyber/record/mcap_writer.h"
 #include "cyber/tools/cyber_recorder/info.h"
 #include "cyber/tools/cyber_recorder/player/player.h"
 #include "cyber/tools/cyber_recorder/recorder.h"
 #include "cyber/tools/cyber_recorder/recoverer.h"
 #include "cyber/tools/cyber_recorder/spliter.h"
+#include "cyber/tools/cyber_recorder/v11_mcap_engine.h"
+#include "cyber/transport/backend/transport_backend.h"
 
 #include "gflags/gflags.h"
 #if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
@@ -57,10 +68,197 @@ using apollo::cyber::record::Recoverer;
 using apollo::cyber::record::Spliter;
 
 const char INFO_OPTIONS[] = "h";
-const char RECORD_OPTIONS[] = "o:ac:k:i:m:hCH";
+const char RECORD_OPTIONS[] = "o:ac:k:i:m:z:hCH";
 const char PLAY_OPTIONS[] = "f:ac:k:lr:b:e:s:d:p:h";
 const char SPLIT_OPTIONS[] = "f:o:c:k:b:e:h";
 const char RECOVER_OPTIONS[] = "f:o:h";
+
+namespace {
+
+constexpr int kOptFormat = 1001;
+constexpr int kOptMcap = 1002;
+constexpr int kOptZeroDds = 1003;
+constexpr int kOptPlugin = 1004;
+constexpr int kOptZenohConfig = 1005;
+constexpr int kOptBackend = 1006;
+
+// Strictly async-signal-safe stop flag (no pointer dereference or C++ calls).
+volatile sig_atomic_t g_v11_stop_flag = 0;
+
+void V11SignalHandler(int /*sig*/) { g_v11_stop_flag = 1; }
+
+struct ScopedV11Signals {
+  ScopedV11Signals() {
+    g_v11_stop_flag = 0;
+    struct sigaction sa {};
+    sa.sa_handler = V11SignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, &old_int_);
+    sigaction(SIGTERM, &sa, &old_term_);
+  }
+  ~ScopedV11Signals() {
+    sigaction(SIGINT, &old_int_, nullptr);
+    sigaction(SIGTERM, &old_term_, nullptr);
+  }
+  struct sigaction old_int_ {};
+  struct sigaction old_term_ {};
+};
+
+struct ScopedPluginUnload {
+  apollo::cyber::transport::TransportBackendPtr* held = nullptr;
+  ~ScopedPluginUnload() {
+    if (held != nullptr) held->reset();
+    apollo::cyber::transport::TransportRegistry::Instance()->UnloadAllPlugins();
+  }
+};
+
+std::string ResolveRelativePath(const std::string& p) {
+  if (p.empty() || apollo::cyber::common::PathIsAbsolute(p)) return p;
+  std::error_code ec;
+  auto cwd = std::filesystem::current_path(ec);
+  if (ec || cwd.empty()) return p;
+  return (cwd / p).string();
+}
+
+bool EndsWithCaseInsensitive(const std::string& str, const std::string& suffix) {
+  if (str.size() < suffix.size()) return false;
+  const std::size_t off = str.size() - suffix.size();
+  for (std::size_t i = 0; i < suffix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(str[off + i])) !=
+        std::tolower(static_cast<unsigned char>(suffix[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ParseStrictDouble(const char* s, double* out) {
+  if (s == nullptr || *s == '\0') return false;
+  try {
+    std::size_t pos = 0;
+    std::string str(s);
+    double v = std::stod(str, &pos);
+    if (pos != str.size() || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool ParseStrictNonNegInt(const char* s, int64_t* out) {
+  if (s == nullptr || *s == '\0') return false;
+  try {
+    std::size_t pos = 0;
+    std::string str(s);
+    int64_t v = std::stoll(str, &pos);
+    if (pos != str.size() || v < 0) return false;
+    *out = v;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool ParseMcapCodec(const std::string& codec,
+                    apollo::cyber::record::McapCompression* out) {
+  if (codec == "none") {
+    *out = apollo::cyber::record::McapCompression::kNone;
+    return true;
+  }
+  if (codec == "lz4") {
+    *out = apollo::cyber::record::McapCompression::kLz4;
+    return true;
+  }
+  if (codec == "zstd") {
+    *out = apollo::cyber::record::McapCompression::kZstd;
+    return true;
+  }
+  return false;
+}
+
+apollo::cyber::transport::TransportBackendPtr InitZeroDdsTransport(
+    const std::string& plugin_path, const std::string& zenoh_config,
+    const std::string& binary_path, std::string* error) {
+  auto* reg = apollo::cyber::transport::TransportRegistry::Instance();
+  std::string resolved_plugin = plugin_path;
+  if (resolved_plugin.empty()) {
+    const char* env_p = std::getenv("CYBER_ZENOH_PLUGIN_PATH");
+    if (env_p != nullptr && *env_p != '\0') {
+      resolved_plugin = env_p;
+    }
+  }
+  if (resolved_plugin.empty()) {
+    std::error_code ec;
+    std::filesystem::path exe_path =
+        std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || exe_path.empty()) {
+      exe_path = std::filesystem::weakly_canonical(binary_path, ec);
+    }
+    const std::filesystem::path bin_dir = exe_path.parent_path();
+    const std::vector<std::filesystem::path> candidates = {
+        bin_dir / "libcyber_transport_zenoh.so",
+        bin_dir.parent_path() / "lib" / "libcyber_transport_zenoh.so",
+        bin_dir.parent_path() / "plugins" / "libcyber_transport_zenoh.so",
+        "/usr/local/lib/libcyber_transport_zenoh.so",
+    };
+    for (const auto& c : candidates) {
+      if (std::filesystem::exists(c, ec)) {
+        resolved_plugin = c.string();
+        break;
+      }
+    }
+  }
+
+  std::string cfg = zenoh_config;
+  if (cfg.empty()) {
+    const char* env_cfg = std::getenv("CYBER_ZENOH_CONFIG");
+    if (env_cfg != nullptr && *env_cfg != '\0') {
+      cfg = env_cfg;
+    }
+  }
+
+  bool already_loaded = false;
+  bool loaded_now = false;
+  std::string loaded_name;
+  if (!resolved_plugin.empty()) {
+    if (!reg->LoadPlugin(resolved_plugin, &loaded_name,
+                         /*allow_existing=*/true, &already_loaded)) {
+      if (error) {
+        *error = "Failed to load transport plugin: " + resolved_plugin;
+      }
+      return nullptr;
+    }
+    loaded_now = !already_loaded;
+  }
+
+  auto zenoh = reg->GetBackend("zenoh");
+  if (!zenoh) {
+    if (loaded_now) reg->UnloadAllPlugins();
+    if (error) {
+      *error =
+          "No zero-DDS transport plugin loaded. Pass --plugin "
+          "<libcyber_transport_zenoh.so> or set CYBER_ZENOH_PLUGIN_PATH.";
+    }
+    return nullptr;
+  }
+  if (loaded_now) {
+    if (!zenoh->Init(cfg)) {
+      zenoh.reset();
+      reg->UnloadAllPlugins();
+      if (error) {
+        *error = "Failed to initialize Zenoh transport backend";
+      }
+      return nullptr;
+    }
+    apollo::cyber::transport::HybridTransportRouter::Global()
+        ->SetDefaultBackend("zenoh");
+  }
+  return zenoh;
+}
+
+}  // namespace
 
 void DisplayUsage(const std::string& binary);
 void DisplayUsage(const std::string& binary, const std::string& command);
@@ -70,9 +268,9 @@ void DisplayUsage(const std::string& binary, const std::string& command,
 void DisplayUsage(const std::string& binary) {
   std::cout << "usage: " << binary << " <command> [<args>]\n"
             << "The " << binary << " commands are:\n"
-            << "\tinfo\tShow information of an exist record.\n"
-            << "\tplay\tPlay an exist record.\n"
-            << "\trecord\tRecord same topic.\n"
+            << "\tinfo\tShow information of an exist record (.record or .mcap).\n"
+            << "\tplay\tPlay an exist record (.record or zero-DDS .mcap).\n"
+            << "\trecord\tRecord topics (.record or zero-DDS .mcap).\n"
             << "\tsplit\tSplit an exist record.\n"
             << "\trecover\tRecover an exist record.\n"
             << "\tconvert\tConvert an exist record to MCAP v0 (-f in.record -o out.mcap [-z zstd|lz4|none]).\n"
@@ -92,8 +290,17 @@ void DisplayUsage(const std::string& binary, const std::string& command) {
             << std::endl;
   if (command == "record") {
     DisplayUsage(binary, command, RECORD_OPTIONS);
+    std::cout << "\t--format <record|mcap>\t\toutput format (auto-detected from .mcap)\n"
+              << "\t--mcap, --zero-dds\t\trecord directly to MCAP v0 over V11 zero-DDS transport\n"
+              << "\t--plugin <path>\t\t\ttransport plugin .so path for zero-DDS mode\n"
+              << "\t--zenoh-config <kv>\t\tZenoh backend config string\n"
+              << "\t--backend <name>\t\tpin HybridTransportRouter backend\n";
   } else if (command == "play") {
     DisplayUsage(binary, command, PLAY_OPTIONS);
+    std::cout << "\t--zero-dds, --mcap\t\tforce V11 zero-DDS MCAP playback\n"
+              << "\t--plugin <path>\t\t\ttransport plugin .so path for zero-DDS mode\n"
+              << "\t--zenoh-config <kv>\t\tZenoh backend config string\n"
+              << "\t--backend <name>\t\tpin HybridTransportRouter backend\n";
   } else if (command == "split") {
     DisplayUsage(binary, command, SPLIT_OPTIONS);
   } else if (command == "recover") {
@@ -164,6 +371,10 @@ void DisplayUsage(const std::string& binary, const std::string& command,
       case 'm':
         std::cout << "\t-m, --segment-size <MB>\t\t\t" << command
                   << " segmented every n megabyte(s)" << std::endl;
+        break;
+      case 'z':
+        std::cout << "\t-z, --compression <zstd|lz4|none>\tMCAP chunk compression codec"
+                  << std::endl;
         break;
       case 'h':
         std::cout << "\t-h, --help\t\t\t\tshow help message" << std::endl;
@@ -243,13 +454,7 @@ int main(int argc, char** argv) {
       return -1;
     }
     apollo::cyber::record::McapWriterOptions opts;
-    if (codec == "none") {
-      opts.compression = apollo::cyber::record::McapCompression::kNone;
-    } else if (codec == "lz4") {
-      opts.compression = apollo::cyber::record::McapCompression::kLz4;
-    } else if (codec == "zstd") {
-      opts.compression = apollo::cyber::record::McapCompression::kZstd;
-    } else {
+    if (!ParseMcapCodec(codec, &opts.compression)) {
       std::cout << "Unsupported MCAP compression codec: " << codec << std::endl;
       return -1;
     }
@@ -263,15 +468,12 @@ int main(int argc, char** argv) {
               << " (codec=" << codec << ")" << std::endl;
     return 0;
   }
-  std::string file_path;
-  if (argc >= 3) {
-    file_path = std::string(argv[2]);
-  }
 
   int long_index = 0;
-  const std::string short_opts = "f:c:k:o:alr:b:e:s:d:p:i:m:hCH";
+  const std::string short_opts = "f:c:k:o:alr:b:e:s:d:p:i:m:z:hCH";
   static const struct option long_opts[] = {
       {"files", required_argument, nullptr, 'f'},
+      {"file", required_argument, nullptr, 'f'},
       {"white-channel", required_argument, nullptr, 'c'},
       {"black-channel", required_argument, nullptr, 'k'},
       {"output", required_argument, nullptr, 'o'},
@@ -285,9 +487,17 @@ int main(int argc, char** argv) {
       {"preload", required_argument, nullptr, 'p'},
       {"segment-interval", required_argument, nullptr, 'i'},
       {"segment-size", required_argument, nullptr, 'm'},
+      {"compression", required_argument, nullptr, 'z'},
+      {"format", required_argument, nullptr, kOptFormat},
+      {"mcap", no_argument, nullptr, kOptMcap},
+      {"zero-dds", no_argument, nullptr, kOptZeroDds},
+      {"plugin", required_argument, nullptr, kOptPlugin},
+      {"zenoh-config", required_argument, nullptr, kOptZenohConfig},
+      {"backend", required_argument, nullptr, kOptBackend},
       {"help", no_argument, nullptr, 'h'},
       {"cpu-profile", no_argument, nullptr, 'C'},
-      {"heap-profule", no_argument, nullptr, 'H'}};
+      {"heap-profule", no_argument, nullptr, 'H'},
+      {nullptr, 0, nullptr, 0}};
 
   std::vector<std::string> opt_file_vec;
   std::vector<std::string> opt_output_vec;
@@ -300,11 +510,20 @@ int main(int argc, char** argv) {
   float opt_rate = 1.0f;
   uint64_t opt_begin = 0;
   uint64_t opt_end = std::numeric_limits<uint64_t>::max();
-  double opt_start = 0;
+  double opt_start = 0.0;
   uint64_t opt_delay = 0;
   uint32_t opt_preload = 3;
+  std::string opt_compression = "zstd";
+  std::string opt_format;
+  bool opt_mcap = false;
+  bool opt_zero_dds = false;
+  std::string opt_plugin;
+  std::string opt_zenoh_config;
+  std::string opt_backend;
   auto opt_header = HeaderBuilder::GetHeader();
 
+  // Skip argv[1] (subcommand) when running getopt_long.
+  optind = 2;
   do {
     int opt =
         getopt_long(argc, argv, short_opts.c_str(), long_opts, &long_index);
@@ -319,30 +538,11 @@ int main(int argc, char** argv) {
         enable_heap_profile = true;
         break;
       case 'f':
-        if (!apollo::cyber::common::PathIsAbsolute(std::string(optarg))) {
-          auto opt_file_abs_path =
-              apollo::cyber::common::GetEnv("PWD") + "/" + std::string(optarg);
-          if (apollo::cyber::common::PathExists(opt_file_abs_path)) {
-            opt_file_vec.emplace_back(opt_file_abs_path);
-          } else {
-            opt_file_vec.emplace_back(std::string(optarg));
-          }
-        } else {
-          opt_file_vec.emplace_back(std::string(optarg));
-        }
+        opt_file_vec.emplace_back(ResolveRelativePath(std::string(optarg)));
         for (int i = optind; i < argc; i++) {
           if (*argv[i] != '-') {
-            if (!apollo::cyber::common::PathIsAbsolute(std::string(argv[i]))) {
-              auto opt_file_abs_path = apollo::cyber::common::GetEnv("PWD") +
-                                       "/" + std::string(argv[i]);
-              if (apollo::cyber::common::PathExists(opt_file_abs_path)) {
-                opt_file_vec.emplace_back(opt_file_abs_path);
-              } else {
-                opt_file_vec.emplace_back(std::string(argv[i]));
-              }
-            } else {
-              opt_file_vec.emplace_back(std::string(argv[i]));
-            }
+            opt_file_vec.emplace_back(ResolveRelativePath(std::string(argv[i])));
+            optind = i + 1;
           } else {
             break;
           }
@@ -353,6 +553,7 @@ int main(int argc, char** argv) {
         for (int i = optind; i < argc; i++) {
           if (*argv[i] != '-') {
             opt_white_channels.emplace_back(std::string(argv[i]));
+            optind = i + 1;
           } else {
             break;
           }
@@ -363,19 +564,14 @@ int main(int argc, char** argv) {
         for (int i = optind; i < argc; i++) {
           if (*argv[i] != '-') {
             opt_black_channels.emplace_back(std::string(argv[i]));
+            optind = i + 1;
           } else {
             break;
           }
         }
         break;
       case 'o':
-        if (!apollo::cyber::common::PathIsAbsolute(std::string(optarg))) {
-          auto opt_output_file_abs_path =
-              apollo::cyber::common::GetEnv("PWD") + "/" + std::string(optarg);
-          opt_output_vec.push_back(opt_output_file_abs_path);
-        } else {
-          opt_output_vec.push_back(std::string(optarg));
-        }
+        opt_output_vec.push_back(ResolveRelativePath(std::string(optarg)));
         break;
       case 'a':
         opt_all = true;
@@ -383,19 +579,16 @@ int main(int argc, char** argv) {
       case 'l':
         opt_loop = true;
         break;
-      case 'r':
-        try {
-          opt_rate = std::stof(optarg);
-        } catch (const std::invalid_argument& ia) {
+      case 'r': {
+        double v = 0.0;
+        if (!ParseStrictDouble(optarg, &v) || v <= 0.0 || v > 1e6) {
           std::cout << "Invalid argument: -r/--rate " << std::string(optarg)
                     << std::endl;
           return -1;
-        } catch (const std::out_of_range& e) {
-          std::cout << "Argument is out of range: -r/--rate "
-                    << std::string(optarg) << std::endl;
-          return -1;
         }
+        opt_rate = static_cast<float>(v);
         break;
+      }
       case 'b':
         opt_begin =
             StringToUnixSeconds(std::string(optarg)) * 1000 * 1000 * 1000ULL;
@@ -404,103 +597,131 @@ int main(int argc, char** argv) {
         opt_end =
             StringToUnixSeconds(std::string(optarg)) * 1000 * 1000 * 1000ULL;
         break;
-      case 's':
-        try {
-          opt_start = std::stod(optarg);
-        } catch (const std::invalid_argument& ia) {
+      case 's': {
+        double v = 0.0;
+        if (!ParseStrictDouble(optarg, &v) || v < 0.0 || v > 1e9) {
           std::cout << "Invalid argument: -s/--start " << std::string(optarg)
                     << std::endl;
           return -1;
-        } catch (const std::out_of_range& e) {
-          std::cout << "Argument is out of range: -s/--start "
-                    << std::string(optarg) << std::endl;
-          return -1;
         }
+        opt_start = v;
         break;
-      case 'd':
-        try {
-          opt_delay = std::stoi(optarg);
-        } catch (std::invalid_argument& ia) {
+      }
+      case 'd': {
+        int64_t v = 0;
+        if (!ParseStrictNonNegInt(optarg, &v) || v > 1000000000LL) {
           std::cout << "Invalid argument: -d/--delay " << std::string(optarg)
                     << std::endl;
           return -1;
-        } catch (const std::out_of_range& e) {
-          std::cout << "Argument is out of range: -d/--delay "
-                    << std::string(optarg) << std::endl;
-          return -1;
         }
+        opt_delay = static_cast<uint64_t>(v);
         break;
-      case 'p':
-        try {
-          opt_preload = std::stoi(optarg);
-        } catch (std::invalid_argument& ia) {
+      }
+      case 'p': {
+        int64_t v = 0;
+        if (!ParseStrictNonNegInt(optarg, &v) ||
+            v > std::numeric_limits<uint32_t>::max()) {
           std::cout << "Invalid argument: -p/--preload " << std::string(optarg)
                     << std::endl;
           return -1;
-        } catch (const std::out_of_range& e) {
-          std::cout << "Argument is out of range: -p/--preload "
-                    << std::string(optarg) << std::endl;
-          return -1;
         }
+        opt_preload = static_cast<uint32_t>(v);
         break;
-      case 'i':
-        try {
-          int interval_s = std::stoi(optarg);
-          if (interval_s < 0) {
-            std::cout << "Argument is less than zero: -i/--segment-interval "
-                      << std::string(optarg) << std::endl;
-            return -1;
-          }
-          opt_header.set_segment_interval(interval_s * 1000000000ULL);
-        } catch (std::invalid_argument& ia) {
+      }
+      case 'i': {
+        int64_t interval_s = 0;
+        if (!ParseStrictNonNegInt(optarg, &interval_s)) {
           std::cout << "Invalid argument: -i/--segment-interval "
                     << std::string(optarg) << std::endl;
           return -1;
-        } catch (const std::out_of_range& e) {
-          std::cout << "Argument is out of range: -i/--segment-interval "
-                    << std::string(optarg) << std::endl;
-          return -1;
         }
+        opt_header.set_segment_interval(static_cast<uint64_t>(interval_s) *
+                                        1000000000ULL);
         break;
-      case 'm':
-        try {
-          int size_mb = std::stoi(optarg);
-          if (size_mb < 0) {
-            std::cout << "Argument is less than zero: -m/--segment-size "
-                      << std::string(optarg) << std::endl;
-            return -1;
-          }
-          opt_header.set_segment_raw_size(size_mb * 1024 * 1024ULL);
-        } catch (std::invalid_argument& ia) {
+      }
+      case 'm': {
+        int64_t size_mb = 0;
+        if (!ParseStrictNonNegInt(optarg, &size_mb)) {
           std::cout << "Invalid argument: -m/--segment-size "
                     << std::string(optarg) << std::endl;
           return -1;
-        } catch (const std::out_of_range& e) {
-          std::cout << "Argument is out of range: -m/--segment-size "
-                    << std::string(optarg) << std::endl;
+        }
+        opt_header.set_segment_raw_size(static_cast<uint64_t>(size_mb) * 1024 *
+                                        1024ULL);
+        break;
+      }
+      case 'z':
+        opt_compression = std::string(optarg);
+        break;
+      case kOptFormat:
+        opt_format = std::string(optarg);
+        if (opt_format != "record" && opt_format != "mcap") {
+          std::cout << "Unsupported --format value: " << opt_format
+                    << " (expected 'record' or 'mcap')" << std::endl;
           return -1;
         }
+        break;
+      case kOptMcap:
+        opt_mcap = true;
+        break;
+      case kOptZeroDds:
+        opt_zero_dds = true;
+        break;
+      case kOptPlugin:
+        opt_plugin = std::string(optarg);
+        break;
+      case kOptZenohConfig:
+        opt_zenoh_config = std::string(optarg);
+        break;
+      case kOptBackend:
+        opt_backend = std::string(optarg);
         break;
       case 'h':
         DisplayUsage(binary, command);
         return 0;
+      case '?':
       default:
-        break;
+        DisplayUsage(binary, command);
+        return -1;
     }
   } while (true);
 
+  if (opt_format == "record" && (opt_mcap || opt_zero_dds)) {
+    std::cout << "Conflicting options: --format record cannot be combined with "
+                 "--mcap or --zero-dds."
+              << std::endl;
+    return -1;
+  }
+
   // cyber_recorder info
   if (command == "info") {
-    if (file_path.empty()) {
+    std::string file_path;
+    if (optind < argc) {
+      file_path = ResolveRelativePath(std::string(argv[optind]));
+    }
+    if (file_path.empty() || optind + 1 < argc) {
       std::cout << "usage: cyber_recorder info file" << std::endl;
       return -1;
     }
-    if (!apollo::cyber::common::PathIsAbsolute(file_path)) {
-      auto file_path_abs =
-          apollo::cyber::common::GetEnv("PWD") + "/" + std::string(file_path);
-      if (std::filesystem::exists(file_path_abs)) {
-        file_path = file_path_abs;
+    std::error_code ec;
+    if (!std::filesystem::exists(file_path, ec)) {
+      std::cerr << "File does not exist: " << file_path << std::endl;
+      return -1;
+    }
+    // Zero-DDS O(1) MCAP info path: no cyber::Init() / FastDDS required.
+    if (apollo::cyber::record::IsMcapFile(file_path) ||
+        EndsWithCaseInsensitive(file_path, ".mcap")) {
+      apollo::cyber::record::McapStreamReader probe;
+      std::string err;
+      if (!probe.Open(file_path, apollo::cyber::record::McapReadOptions{},
+                      &err)) {
+        std::cerr << "open mcap file error: " << err << " (file: " << file_path
+                  << ")" << std::endl;
+        return -1;
       }
+      probe.Close();
+      Info info;
+      return info.Display(file_path) ? 0 : -1;
     }
     ::apollo::cyber::Init(argv[0]);
     Info info;
@@ -530,6 +751,64 @@ int main(int argc, char** argv) {
       std::cout << "MUST specify file option (-f)." << std::endl;
       return -1;
     }
+    std::error_code ec;
+    std::size_t mcap_count = 0;
+    for (const auto& f : opt_file_vec) {
+      if (!std::filesystem::exists(f, ec)) {
+        std::cerr << "File does not exist: " << f << std::endl;
+        return -1;
+      }
+      if (apollo::cyber::record::IsMcapFile(f) ||
+          EndsWithCaseInsensitive(f, ".mcap")) {
+        ++mcap_count;
+      }
+    }
+    if (mcap_count > 0 && mcap_count < opt_file_vec.size()) {
+      std::cout << "Cannot mix legacy .record and .mcap files in a single play "
+                   "command."
+                << std::endl;
+      return -1;
+    }
+    const bool use_v11_mcap_play =
+        (opt_format != "record") &&
+        ((mcap_count == opt_file_vec.size()) || opt_mcap || opt_zero_dds ||
+         opt_format == "mcap");
+    if (use_v11_mcap_play) {
+      std::string err;
+      auto zenoh =
+          InitZeroDdsTransport(opt_plugin, opt_zenoh_config, argv[0], &err);
+      if (!zenoh) {
+        std::cerr << err << std::endl;
+        return -1;
+      }
+      ScopedPluginUnload plugin_guard{&zenoh};
+      ScopedV11Signals sig_guard;
+
+      apollo::cyber::record::V11McapPlayOptions popts;
+      popts.file_paths = opt_file_vec;
+      if (!opt_all) {
+        popts.white_channels = opt_white_channels;
+      }
+      popts.black_channels = opt_black_channels;
+      popts.play_rate = static_cast<double>(opt_rate);
+      popts.loop = opt_loop;
+      popts.begin_time_ns = opt_begin;
+      popts.end_time_ns = opt_end;
+      popts.start_offset_s = opt_start;
+      popts.delay_s = static_cast<double>(opt_delay);
+      popts.pinned_backend = opt_backend;
+
+      apollo::cyber::record::V11McapPlayer player;
+      const bool ok = player.Play(popts, zenoh, &err, &g_v11_stop_flag);
+      if (!ok) {
+        std::cerr << "V11 MCAP play failed: " << err << std::endl;
+        return -1;
+      }
+      std::cout << "V11 MCAP playback finished: " << player.played_messages()
+                << " messages published." << std::endl;
+      return 0;
+    }
+
     ::apollo::cyber::Init(argv[0], "cyber_recorder");
     PlayParam play_param;
     play_param.is_play_all_channels = opt_all || opt_white_channels.empty();
@@ -559,11 +838,63 @@ int main(int argc, char** argv) {
       std::cout << "TOO many output file option (-o)." << std::endl;
       return -1;
     }
+    const bool use_v11_mcap_record =
+        (opt_format != "record") &&
+        (opt_mcap || opt_zero_dds || opt_format == "mcap" ||
+         (!opt_output_vec.empty() &&
+          EndsWithCaseInsensitive(opt_output_vec[0], ".mcap")));
+    if (use_v11_mcap_record) {
+      if (opt_output_vec.empty()) {
+        opt_output_vec.push_back(ResolveRelativePath(
+            UnixSecondsToString(time(nullptr), "%Y%m%d%H%M%S") + ".mcap"));
+      }
+      apollo::cyber::record::V11McapRecordOptions ropts;
+      ropts.output_path = opt_output_vec[0];
+      if (!ParseMcapCodec(opt_compression, &ropts.compression)) {
+        std::cout << "Unsupported MCAP compression codec: " << opt_compression
+                  << std::endl;
+        return -1;
+      }
+      ropts.record_all = opt_all;
+      ropts.white_channels = opt_white_channels;
+      ropts.black_channels = opt_black_channels;
+      ropts.pinned_backend = opt_backend;
+
+      std::string err;
+      auto zenoh =
+          InitZeroDdsTransport(opt_plugin, opt_zenoh_config, argv[0], &err);
+      if (!zenoh) {
+        std::cerr << err << std::endl;
+        return -1;
+      }
+      ScopedPluginUnload plugin_guard{&zenoh};
+      ScopedV11Signals sig_guard;
+
+      apollo::cyber::record::V11McapRecorder recorder;
+      if (!recorder.Start(ropts, zenoh, &err)) {
+        std::cerr << "V11 MCAP record start failed: " << err << std::endl;
+        return -1;
+      }
+      std::cout << "Recording zero-DDS MCAP to " << ropts.output_path
+                << " (codec=" << opt_compression << "). Press Ctrl+C to stop."
+                << std::endl;
+      while (g_v11_stop_flag == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      const bool ok = recorder.Stop(&err);
+      if (!ok) {
+        std::cerr << "V11 MCAP record stop failed: " << err << std::endl;
+        return -1;
+      }
+      std::cout << "V11 MCAP recording finished: "
+                << recorder.recorded_messages() << " recorded, "
+                << recorder.dropped_messages() << " dropped." << std::endl;
+      return 0;
+    }
+
     if (opt_output_vec.empty()) {
-      std::string default_output_file =
-          apollo::cyber::common::GetEnv("PWD") + "/" +
-          UnixSecondsToString(time(nullptr), "%Y%m%d%H%M%S") + ".record";
-      opt_output_vec.push_back(default_output_file);
+      opt_output_vec.push_back(ResolveRelativePath(
+          UnixSecondsToString(time(nullptr), "%Y%m%d%H%M%S") + ".record"));
     }
     ::apollo::cyber::Init(argv[0]);
     auto recorder = std::make_shared<Recorder>(opt_output_vec[0], opt_all,
