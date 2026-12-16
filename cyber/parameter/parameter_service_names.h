@@ -26,11 +26,38 @@ constexpr auto SERVICE_NAME_DELIMITER = "/";
 constexpr auto GET_PARAMETER_SERVICE_NAME = "get_parameter";
 constexpr auto SET_PARAMETER_SERVICE_NAME = "set_parameter";
 constexpr auto LIST_PARAMETERS_SERVICE_NAME = "list_parameters";
+constexpr auto PARAMETER_EVENTS_CHANNEL_NAME = "parameter_events";
 
 static inline std::string FixParameterServiceName(const std::string& node_name,
                                                   const char* service_name) {
-  return node_name + std::string(SERVICE_NAME_DELIMITER) +
-         std::string(service_name);
+  std::string trimmed = node_name;
+  while (!trimmed.empty() && trimmed.back() == '/') {
+    trimmed.pop_back();
+  }
+  const std::string svc = (service_name != nullptr) ? std::string(service_name)
+                                                    : std::string();
+  if (trimmed.empty()) {
+    return std::string(SERVICE_NAME_DELIMITER) + svc;
+  }
+  return trimmed + std::string(SERVICE_NAME_DELIMITER) + svc;
+}
+
+static inline std::string FixParameterEventsChannelName(
+    const std::string& node_name) {
+  std::string trimmed = node_name;
+  while (!trimmed.empty() && trimmed.front() == '/') {
+    trimmed.erase(trimmed.begin());
+  }
+  while (!trimmed.empty() && trimmed.back() == '/') {
+    trimmed.pop_back();
+  }
+  if (trimmed.empty()) {
+    return std::string(SERVICE_NAME_DELIMITER) +
+           std::string(PARAMETER_EVENTS_CHANNEL_NAME);
+  }
+  return std::string(SERVICE_NAME_DELIMITER) + trimmed +
+         std::string(SERVICE_NAME_DELIMITER) +
+         std::string(PARAMETER_EVENTS_CHANNEL_NAME);
 }
 
 }  // namespace cyber

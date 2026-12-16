@@ -17,7 +17,9 @@
 #ifndef CYBER_NODE_NODE_SERVICE_IMPL_H_
 #define CYBER_NODE_NODE_SERVICE_IMPL_H_
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -40,11 +42,6 @@ class NodeServiceImpl {
  public:
   friend class Node;
 
-  /**
-   * @brief Construct a new Node Service Impl object
-   *
-   * @param node_name node name
-   */
   explicit NodeServiceImpl(const std::string& node_name)
       : node_name_(node_name) {
     attr_.set_host_name(common::GlobalData::Instance()->HostName());
@@ -54,16 +51,8 @@ class NodeServiceImpl {
     attr_.set_node_id(node_id);
   }
 
-  /**
-   * @brief Forbid default-constructor
-   */
   NodeServiceImpl() = delete;
-
-  /**
-   * @brief Destroy the Node Service Impl object
-   *
-   */
-  ~NodeServiceImpl() {}
+  ~NodeServiceImpl() = default;
 
  private:
   template <typename Request, typename Response>
@@ -76,9 +65,11 @@ class NodeServiceImpl {
   auto CreateClient(const std::string& service_name) ->
       typename std::shared_ptr<Client<Request, Response>>;
 
+  std::mutex service_mutex_;
   std::vector<std::weak_ptr<ServiceBase>> service_list_;
   std::vector<std::weak_ptr<ClientBase>> client_list_;
   std::string node_name_;
+  // Immutable node-level template initialized in ctor; copied per call.
   proto::RoleAttributes attr_;
 };
 
@@ -92,12 +83,30 @@ auto NodeServiceImpl::CreateService(
       node_name_, service_name, service_callback);
   RETURN_VAL_IF(!service_ptr->Init(), nullptr);
 
-  service_list_.emplace_back(service_ptr);
-  attr_.set_service_name(service_name);
-  auto service_id = common::GlobalData::RegisterService(service_name);
-  attr_.set_service_id(service_id);
-  service_discovery::TopologyManager::Instance()->service_manager()->Join(
-      attr_, RoleType::ROLE_SERVER);
+  {
+    std::lock_guard<std::mutex> lk(service_mutex_);
+    service_list_.erase(
+        std::remove_if(service_list_.begin(), service_list_.end(),
+                       [](const std::weak_ptr<ServiceBase>& w) {
+                         return w.expired();
+                       }),
+        service_list_.end());
+    service_list_.emplace_back(service_ptr);
+  }
+
+  // Zero-DDS V11 plugin RPC backends (e.g. Zenoh Queryable) bypass legacy
+  // FastRTPS TopologyManager service discovery.
+  if (service_ptr->ActiveBackendName() == "cyber_default") {
+    proto::RoleAttributes role_attr = attr_;
+    role_attr.set_service_name(service_name);
+    auto service_id = common::GlobalData::RegisterService(service_name);
+    role_attr.set_service_id(service_id);
+    auto svc_mgr =
+        service_discovery::TopologyManager::Instance()->service_manager();
+    if (svc_mgr != nullptr) {
+      svc_mgr->Join(role_attr, RoleType::ROLE_SERVER);
+    }
+  }
   return service_ptr;
 }
 
@@ -108,12 +117,28 @@ auto NodeServiceImpl::CreateClient(const std::string& service_name) ->
       std::make_shared<Client<Request, Response>>(node_name_, service_name);
   RETURN_VAL_IF(!client_ptr->Init(), nullptr);
 
-  client_list_.emplace_back(client_ptr);
-  attr_.set_service_name(service_name);
-  auto service_id = common::GlobalData::RegisterService(service_name);
-  attr_.set_service_id(service_id);
-  service_discovery::TopologyManager::Instance()->service_manager()->Join(
-      attr_, RoleType::ROLE_CLIENT);
+  {
+    std::lock_guard<std::mutex> lk(service_mutex_);
+    client_list_.erase(
+        std::remove_if(client_list_.begin(), client_list_.end(),
+                       [](const std::weak_ptr<ClientBase>& w) {
+                         return w.expired();
+                       }),
+        client_list_.end());
+    client_list_.emplace_back(client_ptr);
+  }
+
+  if (client_ptr->ActiveBackendName() == "cyber_default") {
+    proto::RoleAttributes role_attr = attr_;
+    role_attr.set_service_name(service_name);
+    auto service_id = common::GlobalData::RegisterService(service_name);
+    role_attr.set_service_id(service_id);
+    auto svc_mgr =
+        service_discovery::TopologyManager::Instance()->service_manager();
+    if (svc_mgr != nullptr) {
+      svc_mgr->Join(role_attr, RoleType::ROLE_CLIENT);
+    }
+  }
   return client_ptr;
 }
 
