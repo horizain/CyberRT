@@ -36,6 +36,19 @@
 #include "cyber/transport/security/security_policy.h"
 #include "cyber/transport/message/message_info.h"
 
+#if defined(_WIN32)
+#define CYBER_TRANSPORT_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define CYBER_TRANSPORT_EXPORT __attribute__((visibility("default")))
+#else
+#define CYBER_TRANSPORT_EXPORT
+#endif
+
+// Process-wide unique backend instance ID allocator exported from libcyber.so
+// so hidden-visibility plugin .so libraries never collide on backend_id_.
+extern "C" CYBER_TRANSPORT_EXPORT uint64_t
+cyber_allocate_transport_backend_id() noexcept;
+
 namespace apollo {
 namespace cyber {
 namespace transport {
@@ -166,11 +179,16 @@ class LoanedBuffer {
   std::string channel_key_;
 };
 
+
 // Pluggable V11 transport backend interface (pure C++20, zero DDS dependency).
 class ITransportBackend {
  public:
-  ITransportBackend() : backend_id_(NextBackendId()) {}
+  ITransportBackend() : backend_id_(::cyber_allocate_transport_backend_id()) {}
   virtual ~ITransportBackend() = default;
+  ITransportBackend(const ITransportBackend&) = delete;
+  ITransportBackend& operator=(const ITransportBackend&) = delete;
+  ITransportBackend(ITransportBackend&&) = delete;
+  ITransportBackend& operator=(ITransportBackend&&) = delete;
 
   uint64_t backend_id() const noexcept { return backend_id_; }
 
@@ -275,12 +293,7 @@ class ITransportBackend {
   }
 
  private:
-  static uint64_t NextBackendId() noexcept {
-    static std::atomic<uint64_t> counter{1};
-    return counter.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  uint64_t backend_id_ = 0;
+  const uint64_t backend_id_;
 };
 
 using TransportBackendPtr = std::shared_ptr<ITransportBackend>;

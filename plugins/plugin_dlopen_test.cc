@@ -431,6 +431,117 @@ TEST_F(TransportPluginDlopenTest, HybridRouterSplitsCtrlAndCloudChannels) {
   z->Shutdown();
   iox->Shutdown();
 }
+
+TEST_F(TransportPluginDlopenTest, CrossPluginBackendIdsUniqueAndSameTopicIsolated) {
+  auto* reg = TransportRegistry::Instance();
+  std::string zname, iname;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &zname, true));
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &iname, true));
+
+  auto z = reg->GetBackend(zname);
+  auto iox = reg->GetBackend(iname);
+  ASSERT_NE(z, nullptr);
+  ASSERT_NE(iox, nullptr);
+
+  struct LocalDummyBackend : public ITransportBackend {
+    std::string Name() const override { return "local_dummy"; }
+    bool Init(const std::string&) override { return true; }
+    void Shutdown() override {}
+    bool Publish(const std::string&, const void*, size_t,
+                 const MessageInfo&) override { return true; }
+    bool Subscribe(const std::string&, RawMessageCallback) override {
+      return true;
+    }
+    void Unsubscribe(const std::string&) override {}
+  };
+  LocalDummyBackend local;
+
+  EXPECT_NE(local.backend_id(), 0u);
+  EXPECT_NE(z->backend_id(), 0u);
+  EXPECT_NE(iox->backend_id(), 0u);
+  EXPECT_NE(local.backend_id(), z->backend_id());
+  EXPECT_NE(local.backend_id(), iox->backend_id());
+  EXPECT_NE(z->backend_id(), iox->backend_id());
+
+  const uint64_t first_z_id = z->backend_id();
+  auto builtin_local = reg->GetBackend("local");
+  ASSERT_NE(builtin_local, nullptr);
+  EXPECT_NE(builtin_local->backend_id(), z->backend_id());
+  EXPECT_NE(builtin_local->backend_id(), iox->backend_id());
+  EXPECT_NE(builtin_local->backend_id(), local.backend_id());
+  ASSERT_TRUE(z->Init("mode=peer;multicast=0;shm=0"));
+  ASSERT_TRUE(iox->Init("shm_hint=4096;buffer_size=4;wait_ms=2;spin_us=50"));
+
+  HybridTransportRouter router("", reg);
+  std::mutex rx_mtx;
+  std::vector<std::string> z_msgs;
+  std::vector<std::string> iox_msgs;
+
+  const std::string shared_topic = "/p0/same_topic_isolation";
+  auto z_sub = router.SubscribeScoped(
+      shared_topic,
+      [&](const void* data, size_t sz, const MessageInfo&) {
+        std::lock_guard<std::mutex> lk(rx_mtx);
+        z_msgs.emplace_back(static_cast<const char*>(data), sz);
+      },
+      TransportQos{}, nullptr, z);
+  auto iox_sub = router.SubscribeScoped(
+      shared_topic,
+      [&](const void* data, size_t sz, const MessageInfo&) {
+        std::lock_guard<std::mutex> lk(rx_mtx);
+        iox_msgs.emplace_back(static_cast<const char*>(data), sz);
+      },
+      TransportQos{}, nullptr, iox);
+  ASSERT_NE(z_sub, 0u);
+  ASSERT_NE(iox_sub, 0u);
+
+  const std::string payload_a = "A_from_zenoh";
+  const std::string payload_b = "B_from_iceoryx2";
+  ASSERT_TRUE(z->Publish(shared_topic, payload_a.data(), payload_a.size(),
+                         MessageInfo{}));
+  ASSERT_TRUE(iox->Publish(shared_topic, payload_b.data(), payload_b.size(),
+                           MessageInfo{}));
+
+  for (int i = 0; i < 200; ++i) {
+    {
+      std::lock_guard<std::mutex> lk(rx_mtx);
+      if (!z_msgs.empty() && !iox_msgs.empty()) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(rx_mtx);
+    ASSERT_EQ(z_msgs.size(), 1u);
+    ASSERT_EQ(iox_msgs.size(), 1u);
+    EXPECT_EQ(z_msgs[0], payload_a);
+    EXPECT_EQ(iox_msgs[0], payload_b);
+  }
+
+  router.UnsubscribeScoped(z_sub);
+  router.UnsubscribeScoped(iox_sub);
+  // Stale LoanedBuffer from z must be rejected by reloaded z2 (lifecycle identity).
+  auto stale_loan = z->Loan(shared_topic, 16);
+  ASSERT_TRUE(stale_loan.valid());
+  z->Shutdown();
+  iox->Shutdown();
+
+  ASSERT_TRUE(reg->UnregisterBackend(zname));
+  std::string zname2;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &zname2, false));
+  auto z2 = reg->GetBackend(zname2);
+  ASSERT_NE(z2, nullptr);
+  ASSERT_TRUE(z2->Init("mode=peer;multicast=0;shm=0"));
+  EXPECT_GT(z2->backend_id(), first_z_id);
+  EXPECT_NE(z2->backend_id(), iox->backend_id());
+  EXPECT_NE(z2->backend_id(), builtin_local->backend_id());
+  MessageInfo stale_info;
+  EXPECT_FALSE(z2->PublishLoaned(shared_topic, std::move(stale_loan), stale_info));
+  z2->Shutdown();
+  ASSERT_TRUE(reg->UnregisterBackend(zname2));
+  ASSERT_TRUE(reg->UnregisterBackend(iname));
+}
+
 #endif
 
 }  // namespace transport

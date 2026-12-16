@@ -24,6 +24,13 @@
 #include <string>
 #include <thread>
 
+#include <condition_variable>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+#include "cyber/component/component.h"
+#include "cyber/cyber.h"
 #include "cyber/message/raw_message.h"
 #include "cyber/node/reader.h"
 #include "cyber/node/writer.h"
@@ -416,6 +423,175 @@ TEST_F(NodeHybridRoutingTest, SubscribeScopedConcurrentRollbackAndRecovery) {
   EXPECT_EQ(mock->unsub_calls.load(), 1);
 
   reg->UnregisterBackend("flaky_mock");
+}
+
+
+class SingleInputPluginComponent : public Component<proto::UnitTest> {
+ public:
+  bool Init() override { return true; }
+  bool Proc(const std::shared_ptr<proto::UnitTest>& msg) override {
+    if (!msg) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    received_.push_back(msg->case_name());
+    cv_.notify_all();
+    return true;
+  }
+  bool WaitForCount(size_t target, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mtx_);
+    return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                        [&]() { return received_.size() >= target; });
+  }
+  std::vector<std::string> Received() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return received_;
+  }
+ private:
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::vector<std::string> received_;
+};
+
+class DualInputPluginComponent
+    : public Component<proto::UnitTest, proto::UnitTest> {
+ public:
+  bool Init() override { return true; }
+  bool Proc(const std::shared_ptr<proto::UnitTest>& m0,
+            const std::shared_ptr<proto::UnitTest>& m1) override {
+    if (!m0 || !m1) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    pairs_.emplace_back(m0->case_name(), m1->case_name());
+    cv_.notify_all();
+    return true;
+  }
+  bool WaitForCount(size_t target, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mtx_);
+    return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                        [&]() { return pairs_.size() >= target; });
+  }
+  size_t Count() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return pairs_.size();
+  }
+ private:
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::vector<std::pair<std::string, std::string>> pairs_;
+};
+
+TEST_F(NodeHybridRoutingTest, ComponentDagDrivenByPluginTransportAndDeduplicated) {
+  if (!apollo::cyber::OK()) {
+    ASSERT_TRUE(apollo::cyber::Init("node_hybrid_routing_dag_test"));
+  }
+  auto* reg = transport::TransportRegistry::Instance();
+  std::string zname, iname;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &zname, true));
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &iname, true));
+  auto z = reg->GetBackend(zname);
+  auto iox = reg->GetBackend(iname);
+  ASSERT_NE(z, nullptr);
+  ASSERT_NE(iox, nullptr);
+  ASSERT_TRUE(z->Init("mode=peer;multicast=0;shm=0"));
+  ASSERT_TRUE(iox->Init("shm_hint=65536;buffer_size=8;wait_ms=2;spin_us=50"));
+
+  auto* router = transport::HybridTransportRouter::Global();
+  router->AddRoute("/p0_dag_z/", zname);
+  router->AddRoute("/p0_dag_iox/", iname);
+
+  const std::string ch_primary = "/p0_dag_z/primary";
+  const std::string ch_aux = "/p0_dag_iox/aux";
+
+  auto make_single_cfg = [&](const std::string& name, const std::string& ch) {
+    proto::ComponentConfig cfg;
+    cfg.set_name(name);
+    auto* r = cfg.add_readers();
+    r->set_channel(ch);
+    r->set_pending_queue_size(16);
+    return cfg;
+  };
+
+  auto comp_a = std::make_shared<SingleInputPluginComponent>();
+  auto comp_b = std::make_shared<SingleInputPluginComponent>();
+  auto comp_fusion = std::make_shared<DualInputPluginComponent>();
+  struct CompGuard {
+    std::shared_ptr<SingleInputPluginComponent> a;
+    std::shared_ptr<SingleInputPluginComponent> b;
+    std::shared_ptr<DualInputPluginComponent> f;
+    ~CompGuard() {
+      if (f) f->Shutdown();
+      if (b) b->Shutdown();
+      if (a) a->Shutdown();
+    }
+  } comp_guard{comp_a, comp_b, comp_fusion};
+
+  ASSERT_TRUE(comp_a->Initialize(make_single_cfg("p0_comp_a", ch_primary)));
+  ASSERT_TRUE(comp_b->Initialize(make_single_cfg("p0_comp_b", ch_primary)));
+
+  // Mix a regular Node::CreateReader on the same channel to verify
+  // regular callbacks and Component DAG coexist without duplicate dispatch.
+  std::atomic<int> regular_reader_hits{0};
+  auto sub_node = CreateNode("p0_dag_regular_reader");
+  auto regular_reader = sub_node->CreateReader<proto::UnitTest>(
+      ch_primary,
+      [&regular_reader_hits](const std::shared_ptr<proto::UnitTest>&) {
+        regular_reader_hits.fetch_add(1, std::memory_order_relaxed);
+      });
+  ASSERT_NE(regular_reader, nullptr);
+
+  proto::ComponentConfig dual_cfg;
+  dual_cfg.set_name("p0_comp_fusion");
+  auto* r0 = dual_cfg.add_readers();
+  r0->set_channel(ch_primary);
+  r0->set_pending_queue_size(16);
+  auto* r1 = dual_cfg.add_readers();
+  r1->set_channel(ch_aux);
+  r1->set_pending_queue_size(16);
+  ASSERT_TRUE(comp_fusion->Initialize(dual_cfg));
+
+  auto pub_node = CreateNode("p0_dag_publisher");
+  auto w_primary = pub_node->CreateWriter<proto::UnitTest>(ch_primary);
+  auto w_aux = pub_node->CreateWriter<proto::UnitTest>(ch_aux);
+  ASSERT_NE(w_primary, nullptr);
+  ASSERT_NE(w_aux, nullptr);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  constexpr int kMsgs = 5;
+  for (int i = 0; i < kMsgs; ++i) {
+    auto m_aux = std::make_shared<proto::UnitTest>();
+    m_aux->set_case_name("aux_" + std::to_string(i));
+    ASSERT_TRUE(w_aux->Write(m_aux));
+
+    auto m_pri = std::make_shared<proto::UnitTest>();
+    m_pri->set_case_name("pri_" + std::to_string(i));
+    ASSERT_TRUE(w_primary->Write(m_pri));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  EXPECT_TRUE(comp_a->WaitForCount(kMsgs, 3000));
+  EXPECT_TRUE(comp_b->WaitForCount(kMsgs, 3000));
+  EXPECT_TRUE(comp_fusion->WaitForCount(1, 3000));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto got_a = comp_a->Received();
+  const auto got_b = comp_b->Received();
+  ASSERT_EQ(got_a.size(), static_cast<size_t>(kMsgs));
+  ASSERT_EQ(got_b.size(), static_cast<size_t>(kMsgs));
+  for (int i = 0; i < kMsgs; ++i) {
+    EXPECT_EQ(got_a[i], "pri_" + std::to_string(i));
+    EXPECT_EQ(got_b[i], "pri_" + std::to_string(i));
+  }
+  EXPECT_GE(comp_fusion->Count(), 1u);
+  EXPECT_LE(comp_fusion->Count(), static_cast<size_t>(kMsgs));
+  EXPECT_EQ(regular_reader_hits.load(), kMsgs);
+
+  // Partial shutdown: shutting down comp_b must leave comp_a receiving.
+  comp_b->Shutdown();
+  comp_guard.b.reset();
+  auto m_extra = std::make_shared<proto::UnitTest>();
+  m_extra->set_case_name("pri_extra");
+  ASSERT_TRUE(w_primary->Write(m_extra));
+  EXPECT_TRUE(comp_a->WaitForCount(kMsgs + 1, 3000));
+  EXPECT_EQ(comp_a->Received().back(), "pri_extra");
 }
 
 #endif

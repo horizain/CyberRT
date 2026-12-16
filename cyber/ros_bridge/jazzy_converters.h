@@ -298,8 +298,45 @@ inline bool Ros2PointCloud2ToCyber(const Ros2PointCloud2View& in,
   return true;
 }
 
+namespace detail {
+
+inline double FiniteOrZero(double v) noexcept {
+  return std::isfinite(v) ? v : 0.0;
+}
+
+// Rotate 3D vector v by unit Hamilton quaternion q = (qx, qy, qz, qw):
+// v' = R(q) * v. Callers must pass a unit quaternion (from NormalizeQuaternion).
+inline void RotateVectorByUnitQuaternion(double qx, double qy, double qz,
+                                         double qw, double vx, double vy,
+                                         double vz, double* ox, double* oy,
+                                         double* oz) {
+  if (!ox || !oy || !oz) return;
+  const double tx = 2.0 * (qy * vz - qz * vy);
+  const double ty = 2.0 * (qz * vx - qx * vz);
+  const double tz = 2.0 * (qx * vy - qy * vx);
+  *ox = vx + qw * tx + (qy * tz - qz * ty);
+  *oy = vy + qw * ty + (qz * tx - qx * tz);
+  *oz = vz + qw * tz + (qx * ty - qy * tx);
+}
+
+// Rotate 3D vector v by inverse unit quaternion q^-1 = (-qx, -qy, -qz, qw).
+inline void RotateVectorByInverseUnitQuaternion(double qx, double qy,
+                                                double qz, double qw,
+                                                double vx, double vy,
+                                                double vz, double* ox,
+                                                double* oy, double* oz) {
+  RotateVectorByUnitQuaternion(-qx, -qy, -qz, qw, vx, vy, vz, ox, oy, oz);
+}
+
+}  // namespace detail
+
 /**
  * @brief Convert CyberRT LocalizationEstimate to ROS 2 Odometry view.
+ *
+ * Assumes a shared child_frame_id body convention (e.g. FLU->ENU) for
+ * Pose::orientation, rotating map-frame linear/angular velocities into
+ * child_frame_id via v_body = R(q)^-1 * v_map. Unset or non-finite Point3D
+ * components (proto2 [default = nan]) are sanitized to 0.0 before rotation.
  */
 inline void CyberLocalizationToRos2Odometry(
     const apollo::localization::LocalizationEstimate& in,
@@ -311,23 +348,56 @@ inline void CyberLocalizationToRos2Odometry(
   out->child_frame_id = child_frame;
 
   const auto& pose = in.pose();
-  out->pos_x = pose.position().x();
-  out->pos_y = pose.position().y();
-  out->pos_z = pose.position().z();
-  NormalizeQuaternion(pose.orientation().qx(), pose.orientation().qy(),
-                      pose.orientation().qz(), pose.orientation().has_qw(),
-                      pose.orientation().qw(), &out->qx, &out->qy, &out->qz,
-                      &out->qw);
-  out->vx = pose.linear_velocity().x();
-  out->vy = pose.linear_velocity().y();
-  out->vz = pose.linear_velocity().z();
-  out->wx = pose.angular_velocity().x();
-  out->wy = pose.angular_velocity().y();
-  out->wz = pose.angular_velocity().z();
+  out->pos_x =
+      pose.has_position() ? detail::FiniteOrZero(pose.position().x()) : 0.0;
+  out->pos_y =
+      pose.has_position() ? detail::FiniteOrZero(pose.position().y()) : 0.0;
+  out->pos_z =
+      pose.has_position() ? detail::FiniteOrZero(pose.position().z()) : 0.0;
+  if (pose.has_orientation()) {
+    NormalizeQuaternion(pose.orientation().qx(), pose.orientation().qy(),
+                        pose.orientation().qz(), pose.orientation().has_qw(),
+                        pose.orientation().qw(), &out->qx, &out->qy, &out->qz,
+                        &out->qw);
+  } else {
+    out->qx = 0.0;
+    out->qy = 0.0;
+    out->qz = 0.0;
+    out->qw = 1.0;
+  }
+
+  if (pose.has_linear_velocity()) {
+    detail::RotateVectorByInverseUnitQuaternion(
+        out->qx, out->qy, out->qz, out->qw,
+        detail::FiniteOrZero(pose.linear_velocity().x()),
+        detail::FiniteOrZero(pose.linear_velocity().y()),
+        detail::FiniteOrZero(pose.linear_velocity().z()), &out->vx, &out->vy,
+        &out->vz);
+  } else {
+    out->vx = 0.0;
+    out->vy = 0.0;
+    out->vz = 0.0;
+  }
+
+  if (pose.has_angular_velocity()) {
+    detail::RotateVectorByInverseUnitQuaternion(
+        out->qx, out->qy, out->qz, out->qw,
+        detail::FiniteOrZero(pose.angular_velocity().x()),
+        detail::FiniteOrZero(pose.angular_velocity().y()),
+        detail::FiniteOrZero(pose.angular_velocity().z()), &out->wx, &out->wy,
+        &out->wz);
+  } else {
+    out->wx = 0.0;
+    out->wy = 0.0;
+    out->wz = 0.0;
+  }
 }
 
 /**
  * @brief Convert ROS 2 Odometry view to CyberRT LocalizationEstimate.
+ *
+ * Rotates ROS 2 child_frame_id linear/angular twist into Apollo map/world
+ * frame via v_map = R(q) * v_body, sanitizing non-finite inputs to 0.0.
  */
 inline void Ros2OdometryToCyberLocalization(
     const Ros2OdometryView& in,
@@ -339,21 +409,29 @@ inline void Ros2OdometryToCyberLocalization(
   out->mutable_header()->set_timestamp_sec(ts);
   out->set_measurement_time(ts);
   auto* pose = out->mutable_pose();
-  pose->mutable_position()->set_x(in.pos_x);
-  pose->mutable_position()->set_y(in.pos_y);
-  pose->mutable_position()->set_z(in.pos_z);
+  pose->mutable_position()->set_x(detail::FiniteOrZero(in.pos_x));
+  pose->mutable_position()->set_y(detail::FiniteOrZero(in.pos_y));
+  pose->mutable_position()->set_z(detail::FiniteOrZero(in.pos_z));
   double qx = 0.0, qy = 0.0, qz = 0.0, qw = 1.0;
   NormalizeQuaternion(in.qx, in.qy, in.qz, true, in.qw, &qx, &qy, &qz, &qw);
   pose->mutable_orientation()->set_qx(qx);
   pose->mutable_orientation()->set_qy(qy);
   pose->mutable_orientation()->set_qz(qz);
   pose->mutable_orientation()->set_qw(qw);
-  pose->mutable_linear_velocity()->set_x(in.vx);
-  pose->mutable_linear_velocity()->set_y(in.vy);
-  pose->mutable_linear_velocity()->set_z(in.vz);
-  pose->mutable_angular_velocity()->set_x(in.wx);
-  pose->mutable_angular_velocity()->set_y(in.wy);
-  pose->mutable_angular_velocity()->set_z(in.wz);
+  double vx_map = 0.0, vy_map = 0.0, vz_map = 0.0;
+  double wx_map = 0.0, wy_map = 0.0, wz_map = 0.0;
+  detail::RotateVectorByUnitQuaternion(
+      qx, qy, qz, qw, detail::FiniteOrZero(in.vx), detail::FiniteOrZero(in.vy),
+      detail::FiniteOrZero(in.vz), &vx_map, &vy_map, &vz_map);
+  detail::RotateVectorByUnitQuaternion(
+      qx, qy, qz, qw, detail::FiniteOrZero(in.wx), detail::FiniteOrZero(in.wy),
+      detail::FiniteOrZero(in.wz), &wx_map, &wy_map, &wz_map);
+  pose->mutable_linear_velocity()->set_x(vx_map);
+  pose->mutable_linear_velocity()->set_y(vy_map);
+  pose->mutable_linear_velocity()->set_z(vz_map);
+  pose->mutable_angular_velocity()->set_x(wx_map);
+  pose->mutable_angular_velocity()->set_y(wy_map);
+  pose->mutable_angular_velocity()->set_z(wz_map);
 }
 
 /**
