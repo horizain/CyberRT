@@ -329,11 +329,21 @@ if(CYBER_BUILD_TESTS)
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
     CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
   )
+  set_tests_properties(cyber_transport_plugin_dlopen_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
   cyber_add_gtest(cyber_node_hybrid_routing_test plugins/node_hybrid_routing_test.cc)
   add_dependencies(cyber_node_hybrid_routing_test cyber_transport_zenoh cyber_transport_iceoryx2)
   target_compile_definitions(cyber_node_hybrid_routing_test PRIVATE
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
     CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
+  set_tests_properties(cyber_node_hybrid_routing_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
   )
   cyber_add_gtest(cyber_mixed_workload_isolation_test plugins/mixed_workload_isolation_test.cc)
   add_dependencies(cyber_mixed_workload_isolation_test cyber_transport_zenoh cyber_transport_iceoryx2)
@@ -341,13 +351,37 @@ if(CYBER_BUILD_TESTS)
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
     CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
   )
+  set_tests_properties(cyber_mixed_workload_isolation_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
   cyber_add_gtest(cyber_zenoh_ros2_bridge_test cyber/ros_bridge/zenoh_ros2_bridge_test.cc)
   add_dependencies(cyber_zenoh_ros2_bridge_test cyber_transport_zenoh cyber_transport_iceoryx2)
   target_compile_definitions(cyber_zenoh_ros2_bridge_test PRIVATE
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
     CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
   )
-  set_tests_properties(cyber_zenoh_ros2_bridge_test PROPERTIES RESOURCE_LOCK cyber_plugins)
+  set_tests_properties(cyber_zenoh_ros2_bridge_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
+  cyber_add_gtest(cyber_plugin_chaos_recovery_test plugins/plugin_chaos_recovery_test.cc)
+  add_dependencies(cyber_plugin_chaos_recovery_test cyber_transport_zenoh cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_plugin_chaos_recovery_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
+  get_target_property(_cyber_iox_defs cyber_transport_iceoryx2 COMPILE_DEFINITIONS)
+  if(_cyber_iox_defs AND _cyber_iox_defs MATCHES "(^|;)CYBER_HAS_ICEORYX2(=1)?(;|$)")
+    target_compile_definitions(cyber_plugin_chaos_recovery_test PRIVATE CYBER_TEST_NATIVE_ICEORYX2=1)
+  endif()
+  set_tests_properties(cyber_plugin_chaos_recovery_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 120
+    LABELS "plugin;chaos"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
