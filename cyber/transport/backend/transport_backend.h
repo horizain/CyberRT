@@ -38,6 +38,13 @@ namespace transport {
 using RawMessageCallback =
     std::function<void(const void* data, size_t size, const MessageInfo& info)>;
 
+// Synchronous RPC handler invoked by RPC-capable transport backends (e.g.
+// Zenoh Queryable). Returns true and populates *out_resp_bytes on success;
+// returning false signals an error reply to the caller.
+using RpcRequestHandler =
+    std::function<bool(const void* req_data, size_t req_size,
+                       std::string* out_resp_bytes)>;
+
 class ITransportBackend;
 
 // Move-only RAII buffer returned by ITransportBackend::Loan().
@@ -202,6 +209,31 @@ class ITransportBackend {
     return ok;
   }
 
+  // Optional zero-DDS Request/Response RPC API (ABI v3, e.g. Zenoh Queryable).
+  virtual bool SupportsRpc() const { return false; }
+
+  virtual bool RegisterService(const std::string& service_name,
+                               RpcRequestHandler handler) {
+    (void)service_name;
+    (void)handler;
+    return false;
+  }
+
+  virtual void UnregisterService(const std::string& service_name) {
+    (void)service_name;
+  }
+
+  virtual bool CallService(const std::string& service_name,
+                           const void* req_data, size_t req_size,
+                           uint64_t timeout_ms, std::string* out_resp_bytes) {
+    (void)service_name;
+    (void)req_data;
+    (void)req_size;
+    (void)timeout_ms;
+    (void)out_resp_bytes;
+    return false;
+  }
+
  protected:
   LoanedBuffer MakeLoanedBuffer(uint8_t* data, size_t size, size_t capacity,
                                 bool is_zero_copy, std::shared_ptr<void> owner,
@@ -226,7 +258,7 @@ class ITransportBackend {
 
 using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 
-inline constexpr uint32_t kTransportPluginAbiVersion = 2;
+inline constexpr uint32_t kTransportPluginAbiVersion = 3;
 
 using PluginAbiVersionFn = uint32_t (*)();
 using CreateBackendFn = ITransportBackend* (*)();

@@ -397,6 +397,20 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 60
     LABELS "plugin"
   )
+  cyber_add_gtest(cyber_zenoh_rpc_service_test plugins/zenoh_rpc_service_test.cc)
+  add_dependencies(cyber_zenoh_rpc_service_test cyber_transport_zenoh)
+  target_compile_definitions(cyber_zenoh_rpc_service_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+  )
+  get_target_property(_cyber_rpc_zenoh_defs cyber_transport_zenoh COMPILE_DEFINITIONS)
+  if(_cyber_rpc_zenoh_defs AND _cyber_rpc_zenoh_defs MATCHES "(^|;)CYBER_HAS_ZENOHC(=1)?(;|$)")
+    target_compile_definitions(cyber_zenoh_rpc_service_test PRIVATE CYBER_TEST_NATIVE_ZENOH=1)
+  endif()
+  set_tests_properties(cyber_zenoh_rpc_service_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
 endif()
 
 # -----------------------------------------------------------------------------

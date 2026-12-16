@@ -17,15 +17,24 @@
 #ifndef CYBER_SERVICE_SERVICE_H_
 #define CYBER_SERVICE_SERVICE_H_
 
+#include <atomic>
+#include <condition_variable>
+#include <limits>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 
 #include "cyber/common/types.h"
+#include "cyber/message/message_traits.h"
+#include "cyber/message/pod_traits.h"
 #include "cyber/node/node_channel_impl.h"
 #include "cyber/scheduler/scheduler.h"
 #include "cyber/service/service_base.h"
+#include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
 namespace cyber {
@@ -43,13 +52,6 @@ class Service : public ServiceBase {
  public:
   using ServiceCallback = std::function<void(const std::shared_ptr<Request>&,
                                              std::shared_ptr<Response>&)>;
-  /**
-   * @brief Construct a new Service object
-   *
-   * @param node_name used to fill RoleAttribute when join the topology
-   * @param service_name the service name we provide
-   * @param service_callback reference of `ServiceCallback` object
-   */
   Service(const std::string& node_name, const std::string& service_name,
           const ServiceCallback& service_callback)
       : ServiceBase(service_name),
@@ -58,46 +60,103 @@ class Service : public ServiceBase {
         request_channel_(service_name + SRV_CHANNEL_REQ_SUFFIX),
         response_channel_(service_name + SRV_CHANNEL_RES_SUFFIX) {}
 
-  /**
-   * @brief Construct a new Service object
-   *
-   * @param node_name used to fill RoleAttribute when join the topology
-   * @param service_name the service name we provide
-   * @param service_callback rvalue reference of `ServiceCallback` object
-   */
   Service(const std::string& node_name, const std::string& service_name,
           ServiceCallback&& service_callback)
       : ServiceBase(service_name),
         node_name_(node_name),
-        service_callback_(service_callback),
+        service_callback_(std::move(service_callback)),
         request_channel_(service_name + SRV_CHANNEL_REQ_SUFFIX),
         response_channel_(service_name + SRV_CHANNEL_RES_SUFFIX) {}
 
-  /**
-   * @brief Forbid default constructing
-   */
   Service() = delete;
 
   ~Service() { destroy(); }
 
-  /**
-   * @brief Init the Service
-   */
   bool Init();
-
-  /**
-   * @brief Destroy the Service
-   */
   void destroy();
 
+  std::string ActiveBackendName() const {
+    std::lock_guard<std::mutex> lk(plugin_mtx_);
+    return plugin_backend_ != nullptr ? plugin_backend_->Name()
+                                      : "cyber_default";
+  }
+
  private:
+  struct PluginRpcState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool alive = true;
+    int in_flight = 0;
+    std::unordered_map<std::thread::id, int> active_threads;
+    std::mutex handle_request_mutex;
+    ServiceCallback callback;
+  };
+
+  static bool DecodeMessage(const void* data, size_t size, Request* out) {
+    if constexpr (message::IsPodMessageV<Request>) {
+      bool ok = false;
+      message::DispatchPodView<Request>(data, size,
+                                        [&](const Request& view, bool) {
+                                          *out = view;
+                                          ok = true;
+                                        });
+      return ok;
+    } else if constexpr (message::HasSerializer<Request>::value) {
+      if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return false;
+      }
+      if (size == 0) {
+        return message::ParseFromArray("", 0, out);
+      }
+      return data != nullptr &&
+             message::ParseFromArray(data, static_cast<int>(size), out);
+    } else {
+      (void)data;
+      (void)size;
+      (void)out;
+      return false;
+    }
+  }
+
+  static bool EncodeMessage(const Response& msg, std::string* out) {
+    if constexpr (message::IsPodMessageV<Response>) {
+      const size_t alloc_size = message::PodWireAllocSize<Response>();
+      out->resize(alloc_size);
+      return message::WritePodInBuffer<Response>(
+          reinterpret_cast<uint8_t*>(out->data()), out->size(), msg);
+    } else if constexpr (message::HasSerializer<Response>::value) {
+      return message::SerializeToString(msg, out);
+    } else {
+      (void)msg;
+      (void)out;
+      return false;
+    }
+  }
+
+  void DrainPluginState(const std::shared_ptr<PluginRpcState>& state) {
+    if (!state) return;
+    const auto self_tid = std::this_thread::get_id();
+    std::unique_lock<std::mutex> lk(state->mtx);
+    state->cv.wait(lk, [&]() {
+      auto it = state->active_threads.find(self_tid);
+      const int self_cnt =
+          (it == state->active_threads.end()) ? 0 : it->second;
+      return state->in_flight == self_cnt;
+    });
+  }
+
   void HandleRequest(const std::shared_ptr<Request>& request,
                      const transport::MessageInfo& message_info);
 
   void SendResponse(const transport::MessageInfo& message_info,
                     const std::shared_ptr<Response>& response);
 
-  bool IsInit(void) const { return request_receiver_ != nullptr; }
+  bool IsInit(void) const {
+    if (plugin_inited_.load(std::memory_order_acquire)) {
+      return true;
+    }
+    return request_receiver_ != nullptr;
+  }
 
   std::string node_name_;
   ServiceCallback service_callback_;
@@ -111,7 +170,14 @@ class Service : public ServiceBase {
   std::string response_channel_;
   std::mutex service_handle_request_mutex_;
 
-  volatile bool inited_ = false;
+  mutable std::mutex plugin_mtx_;
+  std::condition_variable plugin_init_cv_;
+  bool plugin_init_in_progress_ = false;
+  transport::TransportBackendPtr plugin_backend_;
+  std::shared_ptr<PluginRpcState> plugin_rpc_state_;
+  std::atomic<bool> plugin_inited_{false};
+
+  std::atomic<bool> inited_{false};
   void Enqueue(std::function<void()>&& task);
   void Process();
   std::thread thread_;
@@ -122,7 +188,34 @@ class Service : public ServiceBase {
 
 template <typename Request, typename Response>
 void Service<Request, Response>::destroy() {
-  inited_ = false;
+  transport::TransportBackendPtr backend_to_unreg;
+  std::shared_ptr<PluginRpcState> state_to_drain;
+  {
+    std::lock_guard<std::mutex> lk(plugin_mtx_);
+    plugin_inited_.store(false, std::memory_order_release);
+    backend_to_unreg = std::move(plugin_backend_);
+    // Copy (do not clear yet) so concurrent destroy() / ~Service() callers
+    // also wait in DrainPluginState() until all in-flight callbacks finish.
+    state_to_drain = plugin_rpc_state_;
+  }
+  if (state_to_drain) {
+    {
+      std::lock_guard<std::mutex> lk(state_to_drain->mtx);
+      state_to_drain->alive = false;
+    }
+    if (backend_to_unreg) {
+      backend_to_unreg->UnregisterService(service_name_);
+    }
+    DrainPluginState(state_to_drain);
+    {
+      std::lock_guard<std::mutex> lk(plugin_mtx_);
+      if (plugin_rpc_state_ == state_to_drain && !plugin_init_in_progress_) {
+        plugin_rpc_state_.reset();
+      }
+    }
+  }
+
+  inited_.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lg(queue_mutex_);
     this->tasks_.clear();
@@ -144,8 +237,10 @@ template <typename Request, typename Response>
 void Service<Request, Response>::Process() {
   while (!cyber::IsShutdown()) {
     std::unique_lock<std::mutex> ul(queue_mutex_);
-    condition_.wait(ul, [this]() { return !inited_ || !this->tasks_.empty(); });
-    if (!inited_) {
+    condition_.wait(ul, [this]() {
+      return !inited_.load(std::memory_order_acquire) || !this->tasks_.empty();
+    });
+    if (!inited_.load(std::memory_order_acquire)) {
       break;
     }
     if (!tasks_.empty()) {
@@ -162,6 +257,120 @@ bool Service<Request, Response>::Init() {
   if (IsInit()) {
     return true;
   }
+
+  // Zero-DDS V11 plugin RPC path (e.g., Zenoh Queryable) when routed via
+  // HybridTransportRouter::Global().
+  transport::HybridTransportRouter::Global()->EnsureEnvLoaded();
+  auto routed_backend =
+      transport::HybridTransportRouter::Global()->ResolveBackend(service_name_);
+  if (routed_backend != nullptr && routed_backend->SupportsRpc()) {
+    constexpr bool kCanCodec =
+        (message::HasSerializer<Request>::value ||
+         message::IsPodMessageV<Request>) &&
+        (message::HasSerializer<Response>::value ||
+         message::IsPodMessageV<Response>);
+    if constexpr (kCanCodec) {
+      auto state = std::make_shared<PluginRpcState>();
+      state->callback = service_callback_;
+      {
+        std::unique_lock<std::mutex> lk(plugin_mtx_);
+        plugin_init_cv_.wait(lk, [&]() { return !plugin_init_in_progress_; });
+        if (plugin_inited_.load(std::memory_order_acquire)) {
+          return true;
+        }
+        plugin_init_in_progress_ = true;
+        plugin_backend_ = routed_backend;
+        plugin_rpc_state_ = state;
+      }
+
+      const bool registered = routed_backend->RegisterService(
+          service_name_,
+          [state](const void* req_data, size_t req_size,
+                  std::string* out_resp_bytes) -> bool {
+            if (out_resp_bytes == nullptr) {
+              return false;
+            }
+            const auto tid = std::this_thread::get_id();
+            {
+              std::lock_guard<std::mutex> lk(state->mtx);
+              if (!state->alive || !state->callback) {
+                return false;
+              }
+              ++state->in_flight;
+              ++state->active_threads[tid];
+            }
+            struct InFlightGuard {
+              std::shared_ptr<PluginRpcState> s;
+              std::thread::id t;
+              ~InFlightGuard() {
+                std::lock_guard<std::mutex> lk(s->mtx);
+                --s->in_flight;
+                auto it = s->active_threads.find(t);
+                if (it != s->active_threads.end() && --it->second == 0) {
+                  s->active_threads.erase(it);
+                }
+                if (s->in_flight == 0 || !s->alive) {
+                  s->cv.notify_all();
+                }
+              }
+            } guard{state, tid};
+
+            auto req = std::make_shared<Request>();
+            if (!DecodeMessage(req_data, req_size, req.get())) {
+              return false;
+            }
+            auto resp = std::make_shared<Response>();
+            {
+              std::lock_guard<std::mutex> lk(state->handle_request_mutex);
+              state->callback(req, resp);
+            }
+            if (!resp) {
+              return false;
+            }
+            return EncodeMessage(*resp, out_resp_bytes);
+          });
+
+      bool destroyed_during_init = false;
+      {
+        std::lock_guard<std::mutex> lk(plugin_mtx_);
+        plugin_init_in_progress_ = false;
+        if (!registered) {
+          if (plugin_rpc_state_ == state) {
+            plugin_backend_.reset();
+            plugin_rpc_state_.reset();
+          }
+          plugin_init_cv_.notify_all();
+          return false;
+        }
+        {
+          std::lock_guard<std::mutex> slk(state->mtx);
+          destroyed_during_init = !state->alive;
+        }
+        if (destroyed_during_init) {
+          if (plugin_rpc_state_ == state) {
+            plugin_backend_.reset();
+            plugin_rpc_state_.reset();
+          }
+        } else {
+          plugin_inited_.store(true, std::memory_order_release);
+        }
+      }
+      plugin_init_cv_.notify_all();
+
+      if (destroyed_during_init) {
+        routed_backend->UnregisterService(service_name_);
+        DrainPluginState(state);
+        return false;
+      }
+      return true;
+    } else {
+      AWARN << "Routed RPC backend '" << routed_backend->Name()
+            << "' active for service '" << service_name_
+            << "', but Request/Response types lack serializer/POD traits; "
+               "falling back to legacy RTPS.";
+    }
+  }
+
   proto::RoleAttributes role;
   role.set_node_name(node_name_);
   role.set_channel_name(response_channel_);
@@ -187,8 +396,8 @@ bool Service<Request, Response>::Init() {
   request_receiver_ = transport->CreateReceiver<Request>(
       role,
       [=, this](const std::shared_ptr<Request>& request,
-          const transport::MessageInfo& message_info,
-          const proto::RoleAttributes& reader_attr) {
+                const transport::MessageInfo& message_info,
+                const proto::RoleAttributes& reader_attr) {
         (void)reader_attr;
         auto task = [this, request, message_info]() {
           this->HandleRequest(request, message_info);
@@ -196,13 +405,13 @@ bool Service<Request, Response>::Init() {
         Enqueue(std::move(task));
       },
       proto::OptionalMode::RTPS);
-  inited_ = true;
-  thread_ = std::thread(&Service<Request, Response>::Process, this);
   if (request_receiver_ == nullptr) {
     AERROR << " Create request sub failed." << request_channel_;
     response_transmitter_.reset();
     return false;
   }
+  inited_.store(true, std::memory_order_release);
+  thread_ = std::thread(&Service<Request, Response>::Process, this);
   return true;
 }
 
@@ -211,7 +420,6 @@ void Service<Request, Response>::HandleRequest(
     const std::shared_ptr<Request>& request,
     const transport::MessageInfo& message_info) {
   if (!IsInit()) {
-    // LOG_DEBUG << "not inited error.";
     return;
   }
   ADEBUG << "handling request:" << request_channel_;
@@ -228,11 +436,8 @@ void Service<Request, Response>::SendResponse(
     const transport::MessageInfo& message_info,
     const std::shared_ptr<Response>& response) {
   if (!IsInit()) {
-    // LOG_DEBUG << "not inited error.";
     return;
   }
-  // publish return value ?
-  // LOG_DEBUG << "send response id:" << message_id.sequence_number;
   response_transmitter_->Transmit(response, message_info);
 }
 
