@@ -540,6 +540,12 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 60
     LABELS "plugin"
   )
+  cyber_add_gtest(cyber_v11_metrics_exporter_test plugins/cyber_v11_metrics_exporter_test.cc)
+  set_tests_properties(cyber_v11_metrics_exporter_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
