@@ -37,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include "cyber/record/mcap_reader.h"
+#include "cyber/proto/unit_test.pb.h"
 #include "cyber/record/mcap_writer.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/tools/cyber_recorder/v11_mcap_engine.h"
@@ -549,6 +550,81 @@ TEST(V11McapRecorderPlayerTest, CrossProcessNativeZenohCliRecordInfoReplay) {
 #endif
 
 }  // namespace
+
+TEST(V11McapRecorderPlayerTest, ChannelMessageTypesEmbedsProtobufSchemaAndFallbacks) {
+  auto* router = transport::HybridTransportRouter::Global();
+  router->ClearRoutes();
+  router->SetDefaultBackend("local");
+  auto backend = transport::TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(backend, nullptr);
+
+  const std::string path =
+      "/tmp/cyber_v11_mcap_schema_rec_" + std::to_string(::getpid()) + ".mcap";
+  std::remove(path.c_str());
+
+  V11McapRecordOptions ropts;
+  ropts.output_path = path;
+  ropts.record_all = false;
+  ropts.white_channels = {"/v11/chatter_a", "/v11/chatter_b", "/v11/unknown"};
+  ropts.pinned_backend = "local";
+  ropts.channel_message_types = {
+      {"/v11/chatter_a", "apollo.cyber.proto.Chatter"},
+      {"/v11/chatter_b", "apollo.cyber.proto.Chatter"},
+      {"/v11/unknown", "no.such.MessageType"},
+  };
+
+  V11McapRecorder recorder;
+  ASSERT_TRUE(recorder.Start(ropts));
+
+  apollo::cyber::proto::Chatter c1, c2;
+  c1.set_seq(1);
+  c1.set_content("alpha");
+  c2.set_seq(2);
+  c2.set_content("beta");
+  std::string raw1, raw2;
+  ASSERT_TRUE(c1.SerializeToString(&raw1));
+  ASSERT_TRUE(c2.SerializeToString(&raw2));
+
+  transport::MessageInfo info;
+  EXPECT_TRUE(router->Publish("/v11/chatter_a", raw1.data(), raw1.size(), info));
+  EXPECT_TRUE(router->Publish("/v11/chatter_b", raw2.data(), raw2.size(), info));
+  const char raw3[] = "raw_bytes";
+  EXPECT_TRUE(router->Publish("/v11/unknown", raw3, sizeof(raw3), info));
+
+  ASSERT_TRUE(recorder.Stop());
+  EXPECT_EQ(recorder.recorded_messages(), 3ULL);
+  EXPECT_EQ(recorder.dropped_messages(), 0ULL);
+
+  McapReader reader;
+  std::string err;
+  ASSERT_TRUE(reader.OpenAndReadAll(path, &err)) << err;
+  // Two topics sharing the same protobuf type deduplicate to 1 MCAP Schema.
+  ASSERT_EQ(reader.schemas().size(), 1u);
+  ASSERT_EQ(reader.channels().size(), 3u);
+
+  uint16_t sid_a = 0, sid_b = 0;
+  for (const auto& kv : reader.channels()) {
+    const auto& ch = kv.second;
+    if (ch.topic == "/v11/chatter_a") {
+      sid_a = ch.schema_id;
+      EXPECT_EQ(ch.message_encoding, "protobuf");
+      EXPECT_EQ(ch.metadata.at("message_type"), "apollo.cyber.proto.Chatter");
+    } else if (ch.topic == "/v11/chatter_b") {
+      sid_b = ch.schema_id;
+      EXPECT_EQ(ch.message_encoding, "protobuf");
+      EXPECT_EQ(ch.metadata.at("message_type"), "apollo.cyber.proto.Chatter");
+    } else if (ch.topic == "/v11/unknown") {
+      EXPECT_EQ(ch.schema_id, 0u);
+      EXPECT_EQ(ch.message_encoding, "raw");
+      EXPECT_EQ(ch.metadata.at("unresolved_message_type"),
+                "no.such.MessageType");
+    }
+  }
+  EXPECT_GT(sid_a, 0u);
+  EXPECT_EQ(sid_a, sid_b);
+  std::remove(path.c_str());
+}
+
 }  // namespace record
 }  // namespace cyber
 }  // namespace apollo

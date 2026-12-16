@@ -95,7 +95,11 @@ struct V11McapRecordOptions {
   std::vector<std::string> white_channels;
   std::vector<std::string> black_channels;
   std::size_t max_pending_messages = 4096;  // Bounded async disk queue
-  std::string pinned_backend;               // Empty = HybridTransportRouter default
+  std::string pinned_backend;  // Empty = HybridTransportRouter default
+  // Optional topic -> Protobuf full message type name (e.g. "apollo.cyber.proto.Chatter").
+  // When resolved in DescriptorPool::generated_pool(), V11McapRecorder embeds
+  // a Foxglove-compatible FileDescriptorSet schema and sets encoding="protobuf".
+  std::map<std::string, std::string> channel_message_types;
 };
 
 /**
@@ -458,7 +462,20 @@ class V11McapRecorder {
         if (it == channel_ids_.end()) {
           std::map<std::string, std::string> meta;
           if (!rec.backend.empty()) meta["backend"] = rec.backend;
-          cid = writer_.AddChannel(rec.topic, "raw", /*schema_id=*/0, meta);
+          uint16_t sid = 0;
+          std::string msg_encoding = "raw";
+          auto mt_it = opts_.channel_message_types.find(rec.topic);
+          if (mt_it != opts_.channel_message_types.end() &&
+              !mt_it->second.empty()) {
+            sid = writer_.AddProtobufSchemaByName(mt_it->second);
+            if (sid != 0) {
+              msg_encoding = "protobuf";
+              meta["message_type"] = mt_it->second;
+            } else {
+              meta["unresolved_message_type"] = mt_it->second;
+            }
+          }
+          cid = writer_.AddChannel(rec.topic, msg_encoding, sid, meta);
           if (cid == 0) {
             st->dropped_messages.fetch_add(1, std::memory_order_relaxed);
             continue;
