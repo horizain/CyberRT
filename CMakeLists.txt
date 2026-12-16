@@ -552,6 +552,20 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 60
     LABELS "plugin"
   )
+  cyber_add_gtest(cyber_v11_e2e_system_test plugins/cyber_v11_e2e_system_test.cc)
+  add_dependencies(cyber_v11_e2e_system_test cyber_transport_zenoh)
+  target_compile_definitions(cyber_v11_e2e_system_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+  )
+  get_target_property(_cyber_e2e_zenoh_defs cyber_transport_zenoh COMPILE_DEFINITIONS)
+  if(_cyber_e2e_zenoh_defs AND _cyber_e2e_zenoh_defs MATCHES "(^|;)CYBER_HAS_ZENOHC(=1)?(;|$)")
+    target_compile_definitions(cyber_v11_e2e_system_test PRIVATE CYBER_TEST_NATIVE_ZENOH=1)
+  endif()
+  set_tests_properties(cyber_v11_e2e_system_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 120
+    LABELS "plugin;e2e"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
