@@ -279,6 +279,19 @@ class ITransportBackend {
     return Subscribe(channel, std::move(callback));
   }
 
+  // Replays latched TRANSIENT_LOCAL history for `channel` directly to
+  // `callback` (up to `qos.EffectiveDepth()`) without registering a duplicate
+  // live subscription. Returns true if the backend handled the replay (even if
+  // 0 samples are currently latched), or false if unsupported / no latch source
+  // is available so the caller may fall back to router-side replay.
+  virtual bool ReplayLatch(const std::string& channel, const TransportQos& qos,
+                           RawMessageCallback callback) {
+    (void)channel;
+    (void)qos;
+    (void)callback;
+    return false;
+  }
+
  protected:
   LoanedBuffer MakeLoanedBuffer(uint8_t* data, size_t size, size_t capacity,
                                 bool is_zero_copy, std::shared_ptr<void> owner,
@@ -299,7 +312,7 @@ class ITransportBackend {
 using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 
 inline constexpr uint32_t kMinTransportPluginAbiVersion = 3;
-inline constexpr uint32_t kTransportPluginAbiVersion = 4;
+inline constexpr uint32_t kTransportPluginAbiVersion = 5;
 
 using PluginAbiVersionFn = uint32_t (*)();
 using CreateBackendFn = ITransportBackend* (*)();
@@ -332,6 +345,7 @@ class TransportRegistry {
   TransportBackendPtr GetBackend(const std::string& name) const;
   uint32_t GetBackendAbiVersion(const std::string& name) const;
   bool IsV4Capable(const ITransportBackend* backend) const;
+  bool IsV5Capable(const ITransportBackend* backend) const;
   // Registers an explicit ABI version for testing backward compatibility.
   bool RegisterBackendWithAbi(TransportBackendPtr backend,
                               uint32_t abi_version);
@@ -443,6 +457,7 @@ class HybridTransportRouter {
 
   bool LoadFromEnvLocked();
   bool BackendSupportsNativeQos(const ITransportBackend* backend) const;
+  bool BackendSupportsReplayLatch(const ITransportBackend* backend) const;
   void RecordLatchSample(const ITransportBackend* backend,
                          const std::string& channel, const void* data,
                          size_t size, const MessageInfo& info) const;

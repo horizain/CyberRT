@@ -516,6 +516,10 @@ if(CYBER_BUILD_TESTS)
   if(_cyber_qos_zenoh_defs AND _cyber_qos_zenoh_defs MATCHES "(^|;)CYBER_HAS_ZENOHC(=1)?(;|$)")
     target_compile_definitions(cyber_v11_qos_test PRIVATE CYBER_TEST_NATIVE_ZENOH=1)
   endif()
+  get_target_property(_cyber_qos_iox2_defs cyber_transport_iceoryx2 COMPILE_DEFINITIONS)
+  if(_cyber_qos_iox2_defs AND _cyber_qos_iox2_defs MATCHES "(^|;)CYBER_HAS_ICEORYX2(=1)?(;|$)")
+    target_compile_definitions(cyber_v11_qos_test PRIVATE CYBER_TEST_NATIVE_ICEORYX2=1)
+  endif()
   set_tests_properties(cyber_v11_qos_test PROPERTIES
     RESOURCE_LOCK cyber_plugins
     TIMEOUT 60
