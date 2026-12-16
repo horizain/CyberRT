@@ -1,20 +1,17 @@
 project(tools VERSION 1.0.0)
 
 find_package(Curses REQUIRED)
+find_package(Threads REQUIRED)
 
-# cyber monitor
+# cyber monitor (V11 zero-DDS lazy-subscribing TUI)
 add_executable(cyber_monitor
-  cyber_monitor/cyber_topology_message.cc
-  cyber_monitor/general_channel_message.cc
-  cyber_monitor/general_message.cc
-  cyber_monitor/general_message_base.cc
-  cyber_monitor/renderable_message.cc
-  cyber_monitor/screen.cc
+  cyber_monitor/v11_monitor_tui.cc
   cyber_monitor/main.cc
 )
+target_include_directories(cyber_monitor PRIVATE ${CURSES_INCLUDE_DIRS})
 target_link_libraries(cyber_monitor
-  pthread
-  ncurses
+  Threads::Threads
+  ${CURSES_LIBRARIES}
   ${TARGET_NAME}
 )
 set_target_properties(cyber_monitor PROPERTIES

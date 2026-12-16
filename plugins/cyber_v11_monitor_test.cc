@@ -1,0 +1,672 @@
+/******************************************************************************
+ * Copyright 2026 The CyberRT V11 Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *****************************************************************************/
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "cyber/cyber.h"
+#include "cyber/message/external_memory_handle.h"
+#include "cyber/message/raw_message.h"
+#include "cyber/node/node.h"
+#include "cyber/proto/topology_change.pb.h"
+#include "cyber/service_discovery/zenoh_topology_beacon.h"
+#include "cyber/tools/cyber_monitor/v11_monitor_engine.h"
+#include "cyber/transport/backend/transport_backend.h"
+
+namespace apollo {
+namespace cyber {
+namespace tools {
+namespace {
+
+#ifdef CYBER_TEST_NATIVE_ZENOH
+class ScopedFd {
+ public:
+  ScopedFd() = default;
+  explicit ScopedFd(int fd) : fd_(fd) {}
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ~ScopedFd() { Reset(); }
+  int get() const { return fd_; }
+  void Reset(int fd = -1) {
+    if (fd_ >= 0) close(fd_);
+    fd_ = fd;
+  }
+
+ private:
+  int fd_ = -1;
+};
+
+class ScopeGuard {
+ public:
+  explicit ScopeGuard(std::function<void()> fn) : fn_(std::move(fn)) {}
+  ~ScopeGuard() {
+    if (fn_) fn_();
+  }
+  ScopeGuard(const ScopeGuard&) = delete;
+  ScopeGuard& operator=(const ScopeGuard&) = delete;
+
+ private:
+  std::function<void()> fn_;
+};
+
+bool WriteAll(int fd, const void* buf, size_t len) {
+  const auto* p = static_cast<const uint8_t*>(buf);
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = write(fd, p + off, len - off);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ReadExact(int fd, void* buf, size_t len) {
+  auto* p = static_cast<uint8_t*>(buf);
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = read(fd, p + off, len - off);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool PollReadable(int fd, int timeout_ms) {
+  struct pollfd pfd {};
+  pfd.fd = fd;
+  pfd.events = POLLIN | POLLHUP;
+  int rc = -1;
+  do {
+    rc = poll(&pfd, 1, timeout_ms);
+  } while (rc < 0 && errno == EINTR);
+  return rc > 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0;
+}
+
+uint16_t PickEphemeralLoopbackPort() {
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return 0;
+  ScopedFd sock_guard(fd);
+  int opt = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    return 0;
+  }
+  socklen_t len = sizeof(addr);
+  if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &len) != 0) {
+    return 0;
+  }
+  return ntohs(addr.sin_port);
+}
+
+class ScopedChild {
+ public:
+  ScopedChild() = default;
+  ~ScopedChild() { KillAndReap(); }
+  void Set(pid_t pid) {
+    KillAndReap();
+    pid_ = pid;
+  }
+  bool ReapWithTimeout(int* status, int timeout_ms = 5000) {
+    if (pid_ <= 0) return false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const pid_t rc = waitpid(pid_, status, WNOHANG);
+      if (rc == pid_) {
+        pid_ = -1;
+        return true;
+      }
+      if (rc < 0 && errno != EINTR) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+  }
+  void KillAndReap() {
+    if (pid_ > 0) {
+      kill(pid_, SIGKILL);
+      int st = 0;
+      while (waitpid(pid_, &st, 0) < 0 && errno == EINTR) {
+      }
+      pid_ = -1;
+    }
+  }
+
+ private:
+  pid_t pid_ = -1;
+};
+#endif
+
+void EnsureCyberInit() {
+  static bool inited = false;
+  if (!inited && !OK()) {
+    Init("cyber_v11_monitor_test");
+    inited = true;
+  }
+}
+
+// =============================================================================
+// 1. Cross-Process Native Zenoh Lazy Discovery & Live Probe
+//    (Runs FIRST while process is single-threaded before fork())
+// =============================================================================
+TEST(CyberV11MonitorTest, CrossProcessZenohLazyDiscoveryAndLiveProbe) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping live Zenoh monitor test.";
+#else
+  ASSERT_FALSE(OK()) << "Cross-process fork test must run before CyberRT Init()";
+  signal(SIGPIPE, SIG_IGN);
+  const std::string prod_node = "mon_prod_" + std::to_string(getpid());
+
+  std::string endpoint;
+  ScopedFd stop_w;
+  ScopedChild child;
+  bool ready = false;
+
+  for (int attempt = 0; attempt < 3 && !ready; ++attempt) {
+    const uint16_t port = PickEphemeralLoopbackPort();
+    ASSERT_GT(port, 0u);
+    endpoint = "tcp/127.0.0.1:" + std::to_string(port);
+
+    int ready_pipe[2] = {-1, -1};
+    int stop_pipe[2] = {-1, -1};
+    ASSERT_EQ(pipe2(ready_pipe, O_CLOEXEC), 0);
+    ScopedFd ready_r(ready_pipe[0]);
+    ScopedFd ready_w(ready_pipe[1]);
+    ASSERT_EQ(pipe2(stop_pipe, O_CLOEXEC), 0);
+    ScopedFd stop_r(stop_pipe[0]);
+    stop_w.Reset(stop_pipe[1]);
+
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      ready_r.Reset();
+      stop_w.Reset();
+
+      Init("mon_prod_proc");
+      auto* router = transport::HybridTransportRouter::Global();
+      router->ClearRoutes();
+      router->SetDefaultBackend("local");
+      auto* registry = transport::TransportRegistry::Instance();
+      registry->UnloadAllPlugins();
+
+      std::string loaded;
+      if (!registry->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &loaded)) _exit(10);
+      auto backend = registry->GetBackend(loaded);
+      const std::string cfg = "mode=peer;multicast=0;shm=0;listen=" + endpoint;
+      if (!backend || !backend->Init(cfg)) _exit(11);
+      router->SetDefaultBackend(loaded);
+
+      auto node = CreateNode(prod_node);
+      if (!node) _exit(12);
+      auto writer = node->CreateWriter<message::RawMessage>("/telemetry/odom");
+      if (!writer) _exit(13);
+
+      service_discovery::TopologyNodeSnapshot snap;
+      snap.node_name = prod_node;
+      snap.host_name = "edge-rk3588";
+      snap.pid = static_cast<int32_t>(getpid());
+      snap.writers = {"/sensor/lidar", "/telemetry/odom"};
+      snap.channel_backends["/sensor/lidar"] = "iceoryx2";
+      snap.channel_backends["/telemetry/odom"] = "zenoh";
+
+      service_discovery::ZenohTopologyBeacon beacon;
+      if (!beacon.Start(backend, snap)) _exit(14);
+
+      const uint8_t ok = 1;
+      if (!WriteAll(ready_w.get(), &ok, 1)) _exit(15);
+      ready_w.Reset();
+
+      // Publish periodic messages until parent writes stop byte.
+      uint64_t seq = 0;
+      while (!PollReadable(stop_r.get(), 40)) {
+        auto msg = std::make_shared<message::RawMessage>(
+            "odom_payload_" + std::to_string(++seq));
+        writer->Write(msg);
+      }
+
+      beacon.Stop();
+      writer.reset();
+      node.reset();
+      backend.reset();
+      router->ClearRoutes();
+      router->SetDefaultBackend("local");
+      registry->UnloadAllPlugins();
+      _exit(0);
+    }
+
+    child.Set(pid);
+    ready_w.Reset();
+    stop_r.Reset();
+    uint8_t b = 0;
+    if (PollReadable(ready_r.get(), 8000) && ReadExact(ready_r.get(), &b, 1) &&
+        b == 1) {
+      ready = true;
+    } else {
+      stop_w.Reset();
+      child.KillAndReap();
+    }
+  }
+  ASSERT_TRUE(ready);
+
+  EnsureCyberInit();
+  auto* router = transport::HybridTransportRouter::Global();
+  router->ClearRoutes();
+  router->SetDefaultBackend("local");
+  auto* registry = transport::TransportRegistry::Instance();
+  registry->UnloadAllPlugins();
+
+  transport::TransportBackendPtr backend;
+  MonitorConfig cfg;
+  cfg.sample_interval_ms = 50;
+  cfg.max_active_subs = 4;
+  V11MonitorEngine engine(cfg);
+
+  // Guarantee clean shutdown of engine, backend, and plugins even if an
+  // ASSERT_* fails mid-test.
+  ScopeGuard cleanup_guard([&]() {
+    engine.Shutdown();
+    backend.reset();
+    router->ClearRoutes();
+    router->SetDefaultBackend("local");
+    registry->UnloadAllPlugins();
+  });
+
+  std::string loaded;
+  ASSERT_TRUE(registry->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &loaded));
+  backend = registry->GetBackend(loaded);
+  ASSERT_NE(backend, nullptr);
+  ASSERT_TRUE(backend->Init("mode=peer;multicast=0;shm=0;connect=" + endpoint));
+  router->SetDefaultBackend(loaded);
+  ASSERT_TRUE(engine.AttachZenohBeacon(backend));
+
+  // Wait for discovery without subscribing to ANY channel.
+  bool discovered = false;
+  const auto disc_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (std::chrono::steady_clock::now() < disc_deadline) {
+    (void)engine.RequestTopologyRefresh();
+    const auto ov = engine.BuildOverviewSnapshot("", ChannelSortMode::kName);
+    if (ov.total_channels >= 2) {
+      discovered = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  }
+  ASSERT_TRUE(discovered);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u)
+      << "Lazy monitor must maintain 0 active subscriptions during discovery";
+
+  const auto ov_before =
+      engine.BuildOverviewSnapshot("", ChannelSortMode::kName);
+  ASSERT_EQ(ov_before.channels.size(), 2u);
+  EXPECT_EQ(ov_before.channels[0].channel_name, "/sensor/lidar");
+  EXPECT_EQ(ov_before.channels[0].backend, "iceoryx2");
+  EXPECT_FALSE(ov_before.channels[0].subscribed);
+  EXPECT_EQ(ov_before.channels[1].channel_name, "/telemetry/odom");
+  EXPECT_EQ(ov_before.channels[1].backend, "zenoh");
+
+  // Lazily subscribe ONLY to /telemetry/odom and verify live traffic capture.
+  std::string err;
+  ASSERT_TRUE(engine.AttachChannel("/telemetry/odom", /*pin=*/false, &err))
+      << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 1u);
+
+  ChannelSnapshot detail;
+  bool got_msgs = false;
+  const auto msg_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (std::chrono::steady_clock::now() < msg_deadline) {
+    if (engine.BuildChannelDetail("/telemetry/odom", &detail) &&
+        detail.total_msgs >= 3) {
+      got_msgs = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(got_msgs);
+  EXPECT_FALSE(detail.preview_bytes.empty());
+  EXPECT_NE(detail.preview_bytes.find("odom_payload_"), std::string::npos);
+
+  // Detaching restores 0 active subscriptions (zero observer effect), AND
+  // re-attaching the same channel must succeed (verifies DeleteReader cleanup).
+  engine.DetachChannel("/telemetry/odom", /*force_unpin=*/false);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u);
+  ASSERT_TRUE(engine.AttachChannel("/telemetry/odom", /*pin=*/false, &err))
+      << "Re-attach after DetachChannel failed: " << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 1u);
+  engine.DetachChannel("/telemetry/odom", /*force_unpin=*/false);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u);
+
+  const uint8_t stop = 1;
+  (void)WriteAll(stop_w.get(), &stop, 1);
+  stop_w.Reset();
+  int st = 0;
+  ASSERT_TRUE(child.ReapWithTimeout(&st, 5000));
+  EXPECT_TRUE(WIFEXITED(st));
+  EXPECT_EQ(WEXITSTATUS(st), 0);
+#endif
+}
+
+// =============================================================================
+// 2. Zero-Observer-Effect Lazy Subscription, Re-Attach & Pinning Cap
+// =============================================================================
+TEST(CyberV11MonitorTest, LazySubscriptionReattachAndPinningCap) {
+  EnsureCyberInit();
+  MonitorConfig cfg;
+  cfg.max_active_subs = 2;
+  V11MonitorEngine engine(cfg);
+
+  service_discovery::TopologyNodeSnapshot snap;
+  snap.node_name = "perception_node";
+  for (int i = 0; i < 20; ++i) {
+    const std::string ch = "/ch_" + std::to_string(i);
+    snap.writers.push_back(ch);
+    snap.channel_backends[ch] = (i % 2 == 0) ? "iceoryx2" : "zenoh";
+  }
+  engine.IngestTopologySnapshot(snap);
+
+  const auto ov = engine.BuildOverviewSnapshot("", ChannelSortMode::kName);
+  EXPECT_EQ(ov.total_nodes, 1u);
+  EXPECT_EQ(ov.total_channels, 20u);
+  EXPECT_EQ(ov.active_subs, 0u);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u);
+
+  // Transient inspect attaches, auto-detaches, and can be re-attached cleanly.
+  std::string err;
+  ASSERT_TRUE(engine.AttachChannel("/ch_0", /*pin=*/false, &err)) << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 1u);
+  engine.DetachChannel("/ch_0", /*force_unpin=*/false);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u);
+  ASSERT_TRUE(engine.AttachChannel("/ch_0", /*pin=*/false, &err))
+      << "Re-attach failed: " << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 1u);
+  engine.DetachChannel("/ch_0", /*force_unpin=*/false);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u);
+
+  // Pinning respects max_active_subs = 2.
+  ASSERT_TRUE(engine.TogglePin("/ch_1", &err)) << err;
+  ASSERT_TRUE(engine.TogglePin("/ch_2", &err)) << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 2u);
+  EXPECT_FALSE(engine.TogglePin("/ch_3", &err));
+  EXPECT_NE(err.find("Max pinned subscriptions"), std::string::npos);
+
+  // Non-forced detach keeps pinned channel active; TogglePin unpins it.
+  engine.DetachChannel("/ch_1", /*force_unpin=*/false);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 2u);
+  ASSERT_TRUE(engine.TogglePin("/ch_1", &err));
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 1u);
+
+  engine.Shutdown();
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u);
+}
+
+// =============================================================================
+// 3. Hot-Path Throttling, Bounded Preview, Pause/Resume & ClearStats
+// =============================================================================
+TEST(CyberV11MonitorTest, HotPathThrottlingBoundedPreviewPauseAndClear) {
+  MonitorConfig cfg;
+  cfg.sample_interval_ms = 500;
+  cfg.max_preview_bytes = 512;
+  V11MonitorEngine engine(cfg);
+
+  const std::string big_payload(8192, 'A');
+  for (int i = 0; i < 500; ++i) {
+    engine.InjectMessageForTest("/camera/front", big_payload);
+  }
+
+  ChannelSnapshot snap;
+  ASSERT_TRUE(engine.BuildChannelDetail("/camera/front", &snap));
+  EXPECT_EQ(snap.total_msgs, 500u);
+  EXPECT_EQ(snap.total_bytes, 500u * 8192u);
+  EXPECT_GE(snap.sampled_msgs, 1u);
+  EXPECT_LE(snap.sampled_msgs, 3u);
+  EXPECT_EQ(snap.sampled_msgs + snap.throttled_msgs, 500u);
+  EXPECT_EQ(snap.last_msg_size, 8192u);
+  EXPECT_EQ(snap.preview_orig_size, 8192u);
+  EXPECT_EQ(snap.preview_bytes.size(), 512u);
+  EXPECT_TRUE(snap.preview_truncated);
+
+  // Pause freezes preview even after sample interval elapses, while counters
+  // continue to advance.
+  engine.SetPaused("/camera/front", true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(550));
+  const std::string new_payload(128, 'B');
+  engine.InjectMessageForTest("/camera/front", new_payload);
+
+  const uint64_t sampled_before = snap.sampled_msgs;
+  ASSERT_TRUE(engine.BuildChannelDetail("/camera/front", &snap));
+  EXPECT_EQ(snap.total_msgs, 501u);
+  EXPECT_EQ(snap.sampled_msgs, sampled_before);
+  EXPECT_EQ(snap.preview_bytes[0], 'A');
+  EXPECT_TRUE(snap.paused);
+
+  // Unpause resumes preview updates immediately (interval already elapsed).
+  EXPECT_FALSE(engine.TogglePause("/camera/front"));
+  engine.InjectMessageForTest("/camera/front", new_payload);
+  ASSERT_TRUE(engine.BuildChannelDetail("/camera/front", &snap));
+  EXPECT_EQ(snap.total_msgs, 502u);
+  EXPECT_EQ(snap.sampled_msgs, sampled_before + 1);
+  EXPECT_EQ(snap.preview_bytes.size(), 128u);
+  EXPECT_EQ(snap.preview_bytes[0], 'B');
+  EXPECT_FALSE(snap.preview_truncated);
+  EXPECT_FALSE(snap.paused);
+
+  // ClearStats resets all counters, timestamps, and preview buffers cleanly.
+  engine.ClearStats();
+  ASSERT_TRUE(engine.BuildChannelDetail("/camera/front", &snap));
+  EXPECT_EQ(snap.total_msgs, 0u);
+  EXPECT_EQ(snap.total_bytes, 0u);
+  EXPECT_EQ(snap.last_msg_size, 0u);
+  EXPECT_EQ(snap.last_msg_ns, 0u);
+  EXPECT_TRUE(snap.preview_bytes.empty());
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kNone);
+}
+
+// =============================================================================
+// 4. V11 Payload Inspection: ExternalMemoryDescriptor & POD Hex Preview
+// =============================================================================
+TEST(CyberV11MonitorTest, ExternalMemoryAndPodPayloadInspection) {
+  V11MonitorEngine engine;
+  service_discovery::TopologyNodeSnapshot topo;
+  topo.node_name = "cam_node";
+  topo.writers = {"/cam/dmabuf", "/imu/pod"};
+  topo.channel_backends["/cam/dmabuf"] = "iceoryx2";
+  topo.channel_backends["/imu/pod"] = "iceoryx2";
+  engine.IngestTopologySnapshot(topo);
+
+  // 192B ExternalMemoryDescriptor (DMA-BUF NV12 1920x1080)
+  message::ExternalMemoryDescriptor desc{};
+  desc.kind = static_cast<uint32_t>(message::ExternalMemoryKind::kDmaBufFd);
+  desc.format = static_cast<uint32_t>(message::PixelOrTensorFormat::kNv12);
+  desc.width = 1920;
+  desc.height = 1080;
+  desc.num_planes = 2;
+  desc.flags = message::kExternalMemoryFlagNeedsDmaSync;
+  desc.byte_size = 3110400;
+  desc.timestamp_ns = 123456789ULL;
+  desc.sequence_id = 42;
+  desc.fd_token = 777;
+  desc.producer_pid = 1234;
+  desc.plane_offsets[0] = 0;
+  desc.plane_strides[0] = 1920;
+  desc.plane_offsets[1] = 1920 * 1080;
+  desc.plane_strides[1] = 1920;
+
+  std::string raw_desc(reinterpret_cast<const char*>(&desc), sizeof(desc));
+  engine.InjectMessageForTest("/cam/dmabuf", raw_desc);
+
+  // Overview snapshot must ALSO classify ExternalMemoryDescriptor accurately.
+  const auto ov = engine.BuildOverviewSnapshot("dmabuf", ChannelSortMode::kName);
+  ASSERT_EQ(ov.channels.size(), 1u);
+  EXPECT_EQ(ov.channels[0].payload_kind, PayloadKind::kExternalMemory);
+
+  ChannelSnapshot snap;
+  ASSERT_TRUE(engine.BuildChannelDetail("/cam/dmabuf", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kExternalMemory);
+  snap.subscribed = true;  // For DecodePayloadPreviewLines
+  const auto lines = DecodePayloadPreviewLines(snap);
+  std::string joined;
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_NE(joined.find("DMA_BUF_FD"), std::string::npos) << joined;
+  EXPECT_NE(joined.find("NV12"), std::string::npos) << joined;
+  EXPECT_NE(joined.find("1920 x 1080"), std::string::npos) << joined;
+  EXPECT_NE(joined.find("NEEDS_DMA_SYNC"), std::string::npos) << joined;
+
+  // Binary POD preview
+  engine.InjectMessageForTest("/imu/pod", std::string("\x01\x02\x03HelloPOD", 11));
+  ASSERT_TRUE(engine.BuildChannelDetail("/imu/pod", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kPodOrBinary);
+  snap.subscribed = true;
+  const auto pod_lines = DecodePayloadPreviewLines(snap);
+  std::string pod_joined;
+  for (const auto& l : pod_lines) pod_joined += l + "\n";
+  EXPECT_NE(pod_joined.find("01 02 03"), std::string::npos) << pod_joined;
+  EXPECT_NE(pod_joined.find("HelloPOD"), std::string::npos) << pod_joined;
+}
+
+// =============================================================================
+// 5. Filtering, All Sort Modes, Legacy DDS Topology & Hybrid Node Deduplication
+// =============================================================================
+TEST(CyberV11MonitorTest, FilteringSortingLegacyDdsAndHybridDedup) {
+  V11MonitorEngine engine;
+
+  service_discovery::TopologyNodeSnapshot n1;
+  n1.node_name = "node_lidar";
+  n1.writers = {"/perception/lidar", "/common/clock"};
+  n1.channel_backends["/perception/lidar"] = "iceoryx2";
+  n1.channel_backends["/common/clock"] = "zenoh";
+  engine.IngestTopologySnapshot(n1);
+
+  service_discovery::TopologyNodeSnapshot n2;
+  n2.node_name = "node_ctrl";
+  n2.writers = {"/common/clock", "/control/cmd"};
+  n2.channel_backends["/control/cmd"] = "local";
+  engine.IngestTopologySnapshot(n2);
+
+  // Hybrid node_lidar also reports over legacy DDS -> must NOT double-count!
+  proto::ChangeMsg dds_join;
+  dds_join.set_operate_type(proto::OperateType::OPT_JOIN);
+  dds_join.set_role_type(proto::RoleType::ROLE_WRITER);
+  dds_join.mutable_role_attr()->set_node_name("node_lidar");
+  dds_join.mutable_role_attr()->set_channel_name("/legacy/status");
+  dds_join.mutable_role_attr()->set_message_type("apollo.cyber.proto.Chatter");
+  engine.OnLegacyTopologyChange(dds_join);
+
+  // Non-writer/reader role (ROLE_NODE) must be ignored cleanly.
+  proto::ChangeMsg node_only;
+  node_only.set_operate_type(proto::OperateType::OPT_JOIN);
+  node_only.set_role_type(proto::RoleType::ROLE_NODE);
+  node_only.mutable_role_attr()->set_node_name("ghost_node");
+  node_only.mutable_role_attr()->set_channel_name("/ghost");
+  engine.OnLegacyTopologyChange(node_only);
+
+  auto ov = engine.BuildOverviewSnapshot("", ChannelSortMode::kName);
+  EXPECT_EQ(ov.total_nodes, 2u) << "Hybrid Zenoh+DDS node must be deduplicated";
+  EXPECT_FALSE(engine.HasChannel("/ghost"));
+
+  // DDS leave decrements refcount and removes writer.
+  dds_join.set_operate_type(proto::OperateType::OPT_LEAVE);
+  engine.OnLegacyTopologyChange(dds_join);
+  ChannelSnapshot leg_snap;
+  ASSERT_TRUE(engine.BuildChannelDetail("/legacy/status", &leg_snap));
+  EXPECT_TRUE(leg_snap.writers.empty());
+
+  // Filter by backend name ("ICEORYX2" case-insensitive)
+  const auto filtered =
+      engine.BuildOverviewSnapshot("ICEORYX2", ChannelSortMode::kName);
+  ASSERT_EQ(filtered.channels.size(), 1u);
+  EXPECT_EQ(filtered.channels[0].channel_name, "/perception/lidar");
+
+  // Sort by Writers descending (/common/clock has 2 writers)
+  const auto by_writers =
+      engine.BuildOverviewSnapshot("", ChannelSortMode::kWritersDesc);
+  ASSERT_GE(by_writers.channels.size(), 3u);
+  EXPECT_EQ(by_writers.channels[0].channel_name, "/common/clock");
+  EXPECT_EQ(by_writers.channels[0].writers.size(), 2u);
+
+  // Sort by Backend ascending (dds < iceoryx2 < local < zenoh)
+  const auto by_backend =
+      engine.BuildOverviewSnapshot("", ChannelSortMode::kBackend);
+  ASSERT_EQ(by_backend.channels.size(), 4u);
+  EXPECT_EQ(by_backend.channels[0].backend, "dds");
+  EXPECT_EQ(by_backend.channels[1].backend, "iceoryx2");
+  EXPECT_EQ(by_backend.channels[2].backend, "local");
+  EXPECT_EQ(by_backend.channels[3].backend, "zenoh");
+
+  // Sort by Hz and Bandwidth after >= 500 ms window elapsed:
+  // /common/clock gets 10 small msgs (higher Hz), /perception/lidar gets 2 large
+  // msgs (higher Bandwidth).
+  for (int i = 0; i < 10; ++i) {
+    engine.InjectMessageForTest("/common/clock", "12345678");
+  }
+  for (int i = 0; i < 2; ++i) {
+    engine.InjectMessageForTest("/perception/lidar", std::string(4096, 'L'));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(550));
+
+  const auto by_hz = engine.BuildOverviewSnapshot("", ChannelSortMode::kHzDesc);
+  ASSERT_GE(by_hz.channels.size(), 2u);
+  EXPECT_EQ(by_hz.channels[0].channel_name, "/common/clock");
+  EXPECT_GT(by_hz.channels[0].hz, by_hz.channels[1].hz);
+
+  const auto by_bw =
+      engine.BuildOverviewSnapshot("", ChannelSortMode::kBandwidthDesc);
+  ASSERT_GE(by_bw.channels.size(), 2u);
+  EXPECT_EQ(by_bw.channels[0].channel_name, "/perception/lidar");
+  EXPECT_GT(by_bw.channels[0].bytes_per_sec, by_bw.channels[1].bytes_per_sec);
+
+  // Update node_lidar snapshot removing /common/clock -> writer count drops to 1
+  n1.writers = {"/perception/lidar"};
+  engine.IngestTopologySnapshot(n1);
+  ChannelSnapshot clk;
+  ASSERT_TRUE(engine.BuildChannelDetail("/common/clock", &clk));
+  EXPECT_EQ(clk.writers.size(), 1u);
+}
+
+}  // namespace
+}  // namespace tools
+}  // namespace cyber
+}  // namespace apollo
