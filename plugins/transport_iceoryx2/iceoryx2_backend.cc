@@ -269,6 +269,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
         auto pub =
             pubsub_svc->publisher_builder()
                 .initial_max_slice_len(hint)
+                .max_loaned_samples(kMaxLoanedSamples)
                 .allocation_strategy(iox2::AllocationStrategy::BestFit)
                 .create();
         if (!pub.has_value()) {
@@ -291,6 +292,11 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     }
 
     std::lock_guard<std::mutex> pub_lk(entry->mtx);
+    // Guard against upstream iceoryx2-cxx 0.10.1 loan_slice_uninit() calling
+    // placement_default(sample) before checking result == IOX2_OK on exhaustion.
+    if (entry->active_loans >= entry->max_loaned_samples) {
+      return false;
+    }
     auto sample_res = entry->publisher.loan_slice_uninit(size);
     if (!sample_res.has_value()) {
       return false;
@@ -365,6 +371,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
         auto pub =
             pubsub_svc->publisher_builder()
                 .initial_max_slice_len(hint)
+                .max_loaned_samples(kMaxLoanedSamples)
                 .allocation_strategy(iox2::AllocationStrategy::BestFit)
                 .create();
         if (!pub.has_value()) {
@@ -384,21 +391,28 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       }
     }
 
-    std::optional<Iox2SampleMutUninit> loaned;
+    // Allocate state before acquiring pub_lk so a std::bad_alloc can never
+    // unwind an active sample outside pub_entry->mtx or leak active_loans.
+    auto state = std::make_shared<Iox2LoanState>();
+    state->node = std::move(node_ref);
+    state->pub_entry = entry;
+    state->epoch = epoch;
     {
       std::lock_guard<std::mutex> pub_lk(entry->mtx);
+      // Guard against upstream iceoryx2-cxx 0.10.1 loan_slice_uninit() calling
+      // placement_default(sample) before checking result == IOX2_OK on
+      // ExceedsMaxLoanedSamples (note: /dev/shm OOM or ExceedsMaxLoanSize
+      // remains subject to the upstream 0.10.1 C++ binding).
+      if (entry->active_loans >= entry->max_loaned_samples) {
+        return LoanedBuffer{};
+      }
       auto sample_res = entry->publisher.loan_slice_uninit(size);
       if (!sample_res.has_value()) {
         return LoanedBuffer{};
       }
-      loaned.emplace(std::move(sample_res.value()));
+      state->sample.emplace(std::move(sample_res.value()));
+      ++entry->active_loans;
     }
-
-    auto state = std::make_shared<Iox2LoanState>();
-    state->node = std::move(node_ref);
-    state->pub_entry = std::move(entry);
-    state->sample = std::move(loaned);
-    state->epoch = epoch;
 
     uint8_t* dst_ptr = nullptr;
     if (size > 0) {
@@ -441,10 +455,18 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       return false;
     }
     if (logical_size != cap) {
-      // Caller shrunk payload via resize(); copy exact logical_size bytes via
-      // Publish() so uninitialized trailing SHM bytes are never exposed.
+      // Caller shrunk payload via resize(); copy exact logical_size bytes and
+      // release the SHM loan before Publish() so a full loan pool
+      // (active_loans == max_loaned_samples) does not cause Publish() to fail.
+      std::vector<uint8_t> tmp;
+      if (logical_size > 0 && raw_data != nullptr) {
+        tmp.assign(raw_data, raw_data + logical_size);
+      }
+      state.reset();
       life_lk.unlock();
-      return Publish(channel, raw_data, logical_size, info);
+      static const uint8_t kEmptyByte = 0;
+      const uint8_t* ptr = tmp.empty() ? &kEmptyByte : tmp.data();
+      return Publish(channel, ptr, logical_size, info);
     }
 
     CyberIox2Header& hdr = state->sample->user_header_mut();
@@ -468,6 +490,9 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     state->sample.reset();
     state->consumed = true;
     auto send_res = iox2::send(iox2::assume_init(std::move(sample)));
+    if (state->pub_entry->active_loans > 0) {
+      --state->pub_entry->active_loans;
+    }
     if (!send_res.has_value()) {
       return false;
     }
@@ -644,12 +669,19 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
                                 .loan_slice_uninit(0)
                                 .value())>;
 
+  static constexpr size_t kMaxLoanedSamples = 16;
+
   struct PubEntry {
     PubEntry(Iox2Publisher&& p, iox2::Notifier<iox2::ServiceType::Ipc>&& n)
-        : publisher(std::move(p)), notifier(std::move(n)) {}
+        : publisher(std::move(p)),
+          notifier(std::move(n)),
+          max_loaned_samples(std::max<size_t>(
+              1, static_cast<size_t>(publisher.max_loaned_samples()))) {}
     std::mutex mtx;
     Iox2Publisher publisher;
     iox2::Notifier<iox2::ServiceType::Ipc> notifier;
+    size_t active_loans = 0;
+    size_t max_loaned_samples = kMaxLoanedSamples;
   };
 
   // Declaration order guarantees sample is dropped before pub_entry and node.
@@ -665,6 +697,9 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       if (sample.has_value() && pub_entry) {
         std::lock_guard<std::mutex> pub_lk(pub_entry->mtx);
         sample.reset();
+        if (pub_entry->active_loans > 0) {
+          --pub_entry->active_loans;
+        }
       }
     }
   };

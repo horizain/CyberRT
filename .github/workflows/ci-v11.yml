@@ -118,3 +118,132 @@ jobs:
             tail -n 20 /tmp/edge_ctest.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  build-native-plugins:
+    name: Build Native Plugins (zenoh-c 1.10.2 + iceoryx2-cxx 0.10.1) & Chaos Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDK_DIR: /tmp/cyber-v11-native-sdk
+      ZENOHC_VERSION: "1.10.2"
+      ZENOHC_SHA256: "5f76498fe5723226653d0667a768ccc4d4aa9202324b52e7367dc5c14b7524e4"
+      ICEORYX2_VERSION: "0.10.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config unzip curl git \
+            libprotobuf-dev protobuf-compiler libprotoc-dev \
+            libgoogle-glog-dev libgflags-dev nlohmann-json3-dev \
+            uuid-dev libeigen3-dev libgtest-dev libgmock-dev \
+            libncurses-dev libtinyxml2-dev libzstd-dev liblz4-dev
+
+      - name: Restore cached native SDK (zenoh-c + iceoryx2-cxx)
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SDK_DIR }}
+          key: v11-native-sdk-ubuntu2404-${{ runner.arch }}-zenoh-${{ env.ZENOHC_VERSION }}-iox2-${{ env.ICEORYX2_VERSION }}-v1
+
+      - name: Build & install native zenoh-c and iceoryx2-cxx (on cache miss)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "${SDK_DIR}" /tmp/sdk-build
+
+          # 0. Ensure Rust toolchain >= 1.89 (required by iceoryx2 v0.10.1 and zenoh-c fallback)
+          if [ -d "$HOME/.cargo/bin" ]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          need_rust=0
+          if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+            need_rust=1
+          else
+            rust_ver=$(rustc --version | awk '{print $2}')
+            if ! dpkg --compare-versions "$rust_ver" ge "1.89.0"; then
+              need_rust=1
+            fi
+          fi
+          if [ "$need_rust" -eq 1 ]; then
+            if command -v rustup >/dev/null 2>&1; then
+              rustup update stable --no-self-update
+              rustup default stable
+            else
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+          fi
+          rustc --version
+
+          # 1. Pre-built standalone zenoh-c 1.10.2 (verified via SHA-256)
+          curl -fSL --retry 3 --retry-delay 5 --retry-all-errors \
+            "https://github.com/eclipse-zenoh/zenoh-c/releases/download/${ZENOHC_VERSION}/zenoh-c-${ZENOHC_VERSION}-x86_64-unknown-linux-gnu-standalone.zip" \
+            -o /tmp/sdk-build/zenohc.zip
+          echo "${ZENOHC_SHA256}  /tmp/sdk-build/zenohc.zip" | sha256sum -c -
+          rm -rf "${SDK_DIR}/zenohc"
+          mkdir -p "${SDK_DIR}/zenohc"
+          unzip -q /tmp/sdk-build/zenohc.zip -d "${SDK_DIR}/zenohc"
+          if [ ! -d "${SDK_DIR}/zenohc/lib/cmake/zenohc" ]; then
+            echo "zenoh-c standalone archive missing cmake config, falling back to source build"
+            rm -rf "${SDK_DIR}/zenohc"
+            git clone --depth 1 --branch "${ZENOHC_VERSION}" https://github.com/eclipse-zenoh/zenoh-c.git /tmp/sdk-build/zenoh-c-src
+            cmake -G Ninja -S /tmp/sdk-build/zenoh-c-src -B /tmp/sdk-build/zenoh-c-build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="${SDK_DIR}/zenohc" \
+              -DZENOHC_BUILD_WITH_SHARED_MEMORY=ON \
+              -DZENOHC_BUILD_WITH_UNSTABLE_API=ON
+            cmake --build /tmp/sdk-build/zenoh-c-build -j$(nproc)
+            cmake --install /tmp/sdk-build/zenoh-c-build
+          fi
+
+          # 2. Native iceoryx2-cxx 0.10.1
+          git clone --depth 1 --branch "v${ICEORYX2_VERSION}" https://github.com/eclipse-iceoryx/iceoryx2.git /tmp/sdk-build/iceoryx2-src
+          cmake -G Ninja -S /tmp/sdk-build/iceoryx2-src -B /tmp/sdk-build/iceoryx2-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${SDK_DIR}/iceoryx2" \
+            -DBUILD_CXX=ON \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/sdk-build/iceoryx2-build -j$(nproc)
+          cmake --install /tmp/sdk-build/iceoryx2-build
+
+          # Reclaim 2-4 GB of temporary Rust/C++ build artifacts before building CyberRT
+          rm -rf /tmp/sdk-build
+
+      - name: Configure & Build CyberRT with native zenoh-c + iceoryx2-cxx
+        run: |
+          set -euo pipefail
+          cmake -G Ninja -S . -B build/native-plugins \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${SDK_DIR}/zenohc;${SDK_DIR}/iceoryx2" \
+            -DCYBER_ENABLE_DDS=OFF \
+            -DCYBER_ENABLE_ZENOH=ON \
+            -DCYBER_ENABLE_ICEORYX2=ON \
+            -DCYBER_BUILD_TESTS=ON \
+            -DCYBER_BUILD_TOOLS=OFF \
+            -DCYBER_BUILD_EXAMPLES=OFF \
+            -DCYBER_BUILD_BENCHMARK=OFF \
+            | tee /tmp/native_cmake.log
+          grep -q "linked against zenohc" /tmp/native_cmake.log
+          grep -q "linked against iceoryx2-cxx" /tmp/native_cmake.log
+          cmake --build build/native-plugins -j$(nproc)
+
+      - name: Run Native Plugin, Bridge & SIGKILL Chaos Tests
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="${SDK_DIR}/zenohc/lib:${SDK_DIR}/iceoryx2/lib:${LD_LIBRARY_PATH:-}"
+          ctest --test-dir build/native-plugins --output-on-failure \
+            -L plugin --no-tests=error \
+            | tee /tmp/native_ctest.log
+          {
+            echo "## 原生插件（zenoh-c ${{ env.ZENOHC_VERSION }} + iceoryx2-cxx ${{ env.ICEORYX2_VERSION }}）与 SIGKILL 混沌自愈验证"
+            echo ""
+            echo "- 缓存命中：\`${{ steps.cache-sdk.outputs.cache-hit == 'true' }}\`"
+            echo "- 覆盖项：原生 \`dlopen\` 插件、声明式混合路由、三路混跑与 1-to-4 扇出、零 DDS ROS 2 Jazzy 桥接、\`SIGKILL\` 强杀自愈、16 槽位出借耗尽恢复与 15 轮启停长稳测试"
+            echo '```text'
+            tail -n 20 /tmp/native_ctest.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
