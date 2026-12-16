@@ -27,4 +27,6 @@ message QosProfile {
   optional QosReliabilityPolicy reliability = 4
       [default = RELIABILITY_RELIABLE];
   optional QosDurabilityPolicy durability = 5 [default = DURABILITY_VOLATILE];
+  optional uint32 deadline_ms = 6 [default = 0];          // 0 = disabled
+  optional uint32 liveliness_lease_ms = 7 [default = 0];  // 0 = disabled
 };

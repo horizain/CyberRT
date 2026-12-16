@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -214,6 +215,8 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       }
       lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
       pubs.swap(publishers_);
+      channel_qos_.clear();
+      pub_qos_refs_.clear();
       subs.swap(subscribers_);
     }
 
@@ -645,6 +648,9 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
         removed = std::move(it->second);
         subscribers_.erase(it);
       }
+      if (pub_qos_refs_.find(key) == pub_qos_refs_.end()) {
+        channel_qos_.erase(key);
+      }
     }
     if (removed) {
       StopSubscriberEntry(removed);
@@ -749,10 +755,21 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       return std::move(opened.value());
     }
 
+    size_t eff_buf = buffer_size_;
+    size_t eff_hist = 0;
+    auto qit = channel_qos_.find(key);
+    if (qit != channel_qos_.end()) {
+      const size_t d = std::min<size_t>(qit->second.EffectiveDepth(), 64);
+      eff_buf = std::max(eff_buf, d);
+      if (qit->second.IsTransientLocal()) {
+        eff_hist = d;
+      }
+    }
     auto created = node_->service_builder(svc_name.value())
                        .publish_subscribe<iox2::bb::Slice<uint8_t>>()
                        .user_header<CyberIox2Header>()
-                       .subscriber_max_buffer_size(buffer_size_)
+                       .subscriber_max_buffer_size(eff_buf)
+                       .history_size(eff_hist)
                        .max_publishers(max_pubs_)
                        .max_subscribers(max_subs_)
                        .enable_safe_overflow(true)
@@ -832,6 +849,92 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   std::atomic<uint64_t> lifecycle_epoch_{0};
   std::shared_ptr<iox2::Node<iox2::ServiceType::Ipc>> node_;
   std::unordered_map<std::string, std::shared_ptr<PubEntry>> publishers_;
+ public:
+  bool SupportsQos() const override { return true; }
+
+  bool ConfigurePublisher(const std::string& channel,
+                          const TransportQos& qos) override {
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return false;
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    std::shared_ptr<PubEntry> dropped_pub;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) return false;
+      channel_qos_[key] = qos;
+      ++pub_qos_refs_[key];
+      auto pit = publishers_.find(key);
+      if (pit != publishers_.end()) {
+        dropped_pub = std::move(pit->second);
+        publishers_.erase(pit);
+      }
+    }
+    dropped_pub.reset();
+    return true;
+  }
+
+  void ReleasePublisher(const std::string& channel) override {
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return;
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    std::shared_ptr<PubEntry> dropped_pub;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = pub_qos_refs_.find(key);
+      if (it != pub_qos_refs_.end()) {
+        if (it->second > 1) {
+          --it->second;
+        } else {
+          pub_qos_refs_.erase(it);
+          channel_qos_.erase(key);
+          auto pit = publishers_.find(key);
+          if (pit != publishers_.end()) {
+            dropped_pub = std::move(pit->second);
+            publishers_.erase(pit);
+          }
+        }
+      }
+    }
+    dropped_pub.reset();
+  }
+
+  bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
+                        RawMessageCallback callback,
+                        QosEventCallback /*event_cb*/ = nullptr) override {
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty() || !callback) return false;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) return false;
+      if (channel_qos_.find(key) == channel_qos_.end()) {
+        channel_qos_[key] = qos;
+      }
+    }
+    if (!Subscribe(channel, std::move(callback))) {
+      return false;
+    }
+    if (qos.IsTransientLocal()) {
+      std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+      std::shared_ptr<PubEntry> local_pub;
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto pit = publishers_.find(key);
+        if (pit != publishers_.end()) {
+          local_pub = pit->second;
+        }
+      }
+      if (local_pub) {
+        std::lock_guard<std::mutex> plk(local_pub->mtx);
+        (void)local_pub->publisher.update_connections();
+        (void)local_pub->notifier.notify();
+      }
+    }
+    return true;
+  }
+
+ private:
+  std::unordered_map<std::string, TransportQos> channel_qos_;
+  std::unordered_map<std::string, uint32_t> pub_qos_refs_;
   std::unordered_map<std::string, std::shared_ptr<SubEntry>> subscribers_;
   std::vector<std::shared_ptr<SubEntry>> retired_subs_;
 #else
@@ -846,6 +949,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     std::lock_guard<std::mutex> lk(mtx_);
     initialized_.store(false, std::memory_order_release);
     subscribers_.clear();
+    latch_caches_.clear();
   }
 
   bool Publish(const std::string& channel, const void* data, size_t size,
@@ -867,6 +971,24 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       auto it = subscribers_.find(key);
       if (it != subscribers_.end()) {
         cbs = it->second;
+      }
+      auto lit = latch_caches_.find(key);
+      if (lit != latch_caches_.end() && lit->second &&
+          size <= TransportQos::kMaxLatchBytesPerChannel) {
+        auto& c = *lit->second;
+        ShimLatchSample s;
+        if (data != nullptr && size > 0) {
+          s.payload.assign(static_cast<const char*>(data), size);
+        }
+        s.info = info;
+        c.total_bytes += s.payload.size();
+        c.samples.push_back(std::move(s));
+        while (c.samples.size() > c.max_depth ||
+               (c.samples.size() > 1 &&
+                c.total_bytes > TransportQos::kMaxLatchBytesPerChannel)) {
+          c.total_bytes -= c.samples.front().payload.size();
+          c.samples.pop_front();
+        }
       }
     }
     for (const auto& cb : cbs) {
@@ -903,7 +1025,86 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   std::mutex mtx_;
   std::atomic<bool> initialized_{false};
   std::string config_;
+ public:
+  bool SupportsQos() const override { return true; }
+
+  bool ConfigurePublisher(const std::string& channel,
+                          const TransportQos& qos) override {
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) return false;
+    ++shim_pub_refs_[key];
+    if (qos.IsTransientLocal()) {
+      auto& c = latch_caches_[key];
+      if (!c) {
+        c = std::make_shared<ShimLatchCache>();
+        c->max_depth = qos.EffectiveDepth();
+      } else {
+        c->max_depth = std::max(c->max_depth, qos.EffectiveDepth());
+      }
+    }
+    return true;
+  }
+
+  void ReleasePublisher(const std::string& channel) override {
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto pit = shim_pub_refs_.find(key);
+    if (pit != shim_pub_refs_.end()) {
+      if (pit->second > 1) {
+        --pit->second;
+        return;
+      }
+      shim_pub_refs_.erase(pit);
+    }
+    latch_caches_.erase(key);
+  }
+
+  bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
+                        RawMessageCallback callback,
+                        QosEventCallback /*event_cb*/ = nullptr) override {
+    if (!callback) return false;
+    auto cb_copy = qos.IsTransientLocal() ? callback : nullptr;
+    if (!Subscribe(channel, std::move(callback))) return false;
+    if (qos.IsTransientLocal() && cb_copy) {
+      const std::string key = NormalizeIox2Key(channel);
+      std::vector<ShimLatchSample> snap;
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = latch_caches_.find(key);
+        if (it != latch_caches_.end() && it->second) {
+          const auto& samples = it->second->samples;
+          const uint32_t lim = qos.EffectiveDepth();
+          const size_t start =
+              (samples.size() > lim) ? (samples.size() - lim) : 0;
+          snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
+                      samples.end());
+        }
+      }
+      for (const auto& s : snap) {
+        cb_copy(s.payload.data(), s.payload.size(), s.info);
+      }
+    }
+    return true;
+  }
+
+ private:
+  struct ShimLatchSample {
+    std::string payload;
+    MessageInfo info;
+  };
+  struct ShimLatchCache {
+    uint32_t max_depth = 1;
+    uint32_t ref_count = 0;
+    size_t total_bytes = 0;
+    std::deque<ShimLatchSample> samples;
+  };
   std::unordered_map<std::string, std::vector<RawMessageCallback>> subscribers_;
+  std::unordered_map<std::string, std::shared_ptr<ShimLatchCache>>
+      latch_caches_;
+  std::unordered_map<std::string, uint32_t> shim_pub_refs_;
 #endif
 };
 

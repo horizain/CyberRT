@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <utility>
@@ -62,14 +63,76 @@ std::vector<std::string> SplitChar(const std::string& s, char delim) {
 
 }  // namespace
 
+namespace {
+
+uint64_t NowMonoNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+uint64_t NowSysNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
+std::string MakeChannelKey(const ITransportBackend* backend,
+                           const std::string& channel) {
+  return std::to_string(backend->backend_id()) + ":" + channel;
+}
+
+}  // namespace
+
+struct HybridTransportRouter::LatchCache {
+  struct Sample {
+    std::string payload;
+    MessageInfo info;
+  };
+  uint32_t max_depth = 1;
+  uint32_t ref_count = 0;
+  size_t total_bytes = 0;
+  std::deque<Sample> samples;
+};
+
+struct HybridTransportRouter::MonitoredSub {
+  SubscriptionId id = 0;
+  std::string channel;
+  uint64_t deadline_ns = 0;
+  uint64_t liveliness_lease_ns = 0;
+  QosEventCallback event_cb;
+  std::atomic<bool> alive{true};
+  std::atomic<uint64_t> last_msg_mono_ns{0};
+  std::atomic<uint64_t> last_deadline_anchor_ns{0};
+  std::atomic<uint64_t> deadline_missed_count{0};
+  std::atomic<bool> liveliness_alive{true};
+  std::atomic<uint64_t> liveliness_lost_count{0};
+  std::atomic<uint64_t> liveliness_restored_count{0};
+};
+
 struct HybridTransportRouter::ScopedChannelEntry {
   enum class State { kSubscribing, kActive, kUnsubscribing, kFailed };
+
+  struct SubSlot {
+    SubscriptionId id = 0;
+    RawMessageCallback cb;
+    std::shared_ptr<MonitoredSub> monitor;
+  };
 
   TransportBackendPtr backend;
   std::string channel;
   State state = State::kSubscribing;
+  struct RecentSample {
+    std::string payload;
+    MessageInfo info;
+  };
   std::mutex cb_mtx;
-  std::vector<std::pair<SubscriptionId, RawMessageCallback>> callbacks;
+  std::vector<SubSlot> callbacks;
+  std::deque<RecentSample> recent_samples;
+  size_t recent_bytes = 0;
+  uint32_t recent_max_depth = 0;
 };
 
 bool LocalTransportBackend::Init(const std::string& /*config*/) {
@@ -134,24 +197,34 @@ TransportRegistry::TransportRegistry() {
   auto local = std::make_shared<LocalTransportBackend>();
   local->Init();
   const std::string local_name = local->Name();
-  backends_[local_name] = Entry{std::move(local), false};
+  const uint64_t bid = local->backend_id();
+  backends_[local_name] = Entry{std::move(local), false, kTransportPluginAbiVersion};
+  backend_abi_by_id_[bid] = kTransportPluginAbiVersion;
 }
 
 TransportRegistry::~TransportRegistry() { UnloadAllPlugins(); }
 
 bool TransportRegistry::RegisterBackend(TransportBackendPtr backend) {
-  if (!backend) {
+  return RegisterBackendWithAbi(std::move(backend), kTransportPluginAbiVersion);
+}
+
+bool TransportRegistry::RegisterBackendWithAbi(TransportBackendPtr backend,
+                                               uint32_t abi_version) {
+  if (!backend || abi_version < kMinTransportPluginAbiVersion ||
+      abi_version > kTransportPluginAbiVersion) {
     return false;
   }
   const std::string name = backend->Name();
   if (name.empty()) {
     return false;
   }
+  const uint64_t bid = backend->backend_id();
   std::lock_guard<std::mutex> lk(mtx_);
   if (backends_.count(name) > 0) {
     return false;
   }
-  backends_[name] = Entry{std::move(backend), false};
+  backends_[name] = Entry{std::move(backend), false, abi_version};
+  backend_abi_by_id_[bid] = abi_version;
   return true;
 }
 
@@ -162,6 +235,9 @@ bool TransportRegistry::UnregisterBackend(const std::string& name) {
     auto it = backends_.find(name);
     if (it == backends_.end()) {
       return false;
+    }
+    if (it->second.backend && it->second.abi_version >= kTransportPluginAbiVersion) {
+      backend_abi_by_id_.erase(it->second.backend->backend_id());
     }
     removed = std::move(it->second.backend);
     backends_.erase(it);
@@ -180,6 +256,28 @@ TransportBackendPtr TransportRegistry::GetBackend(
     return nullptr;
   }
   return it->second.backend;
+}
+
+uint32_t TransportRegistry::GetBackendAbiVersion(
+    const std::string& name) const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = backends_.find(name);
+  if (it == backends_.end()) {
+    return 0;
+  }
+  return it->second.abi_version;
+}
+
+bool TransportRegistry::IsV4Capable(const ITransportBackend* backend) const {
+  if (!backend) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = backend_abi_by_id_.find(backend->backend_id());
+  if (it == backend_abi_by_id_.end()) {
+    return true;  // In-process C++ subclass compiled against current header.
+  }
+  return it->second >= 4;
 }
 
 std::vector<std::string> TransportRegistry::ListBackends() const {
@@ -224,9 +322,11 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
     return false;
   }
   const uint32_t plugin_abi = abi_fn();
-  if (plugin_abi != kTransportPluginAbiVersion) {
-    AERROR << "Transport plugin " << so_path << " ABI version mismatch: got "
-           << plugin_abi << ", expected " << kTransportPluginAbiVersion;
+  if (plugin_abi < kMinTransportPluginAbiVersion ||
+      plugin_abi > kTransportPluginAbiVersion) {
+    AERROR << "Transport plugin " << so_path << " ABI version unsupported: got "
+           << plugin_abi << ", supported [" << kMinTransportPluginAbiVersion
+           << ", " << kTransportPluginAbiVersion << "]";
     return false;
   }
 
@@ -281,7 +381,9 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
              << "' already registered; refusing duplicate plugin " << so_path;
       return false;
     }
-    backends_[name] = Entry{backend, true};
+    const uint64_t bid = backend->backend_id();
+    backends_[name] = Entry{backend, true, plugin_abi};
+    backend_abi_by_id_[bid] = plugin_abi;
   }
 
   if (loaded_name != nullptr) {
@@ -297,6 +399,9 @@ void TransportRegistry::UnloadAllPlugins() {
     std::lock_guard<std::mutex> lk(mtx_);
     for (auto it = backends_.begin(); it != backends_.end();) {
       if (it->second.is_plugin) {
+        if (it->second.backend && it->second.abi_version >= kTransportPluginAbiVersion) {
+          backend_abi_by_id_.erase(it->second.backend->backend_id());
+        }
         to_shutdown.push_back(std::move(it->second.backend));
         it = backends_.erase(it);
       } else {
@@ -324,6 +429,25 @@ HybridTransportRouter::HybridTransportRouter(std::string default_backend,
       default_backend_(std::move(default_backend)) {}
 
 HybridTransportRouter::~HybridTransportRouter() {
+  {
+    std::lock_guard<std::mutex> lk(qos_mtx_);
+    qos_stop_ = true;
+    for (auto& kv : monitored_subs_) {
+      if (kv.second) {
+        kv.second->alive.store(false, std::memory_order_release);
+      }
+    }
+    monitored_subs_.clear();
+  }
+  qos_cv_.notify_all();
+  if (qos_thread_.joinable()) {
+    qos_thread_.join();
+  }
+  {
+    std::lock_guard<std::mutex> lk(latch_mtx_);
+    latch_caches_.clear();
+  }
+
   std::vector<std::pair<TransportBackendPtr, std::string>> to_unsub;
   {
     std::lock_guard<std::mutex> lk(sub_mtx_);
@@ -500,22 +624,169 @@ LoanedBuffer HybridTransportRouter::Loan(const std::string& channel,
   return b ? b->Loan(channel, size) : LoanedBuffer{};
 }
 
-bool HybridTransportRouter::PublishLoaned(const std::string& channel,
-                                          LoanedBuffer&& buffer,
-                                          const MessageInfo& info) const {
-  auto b = ResolveBackend(channel);
+bool HybridTransportRouter::BackendSupportsNativeQos(
+    const ITransportBackend* backend) const {
+  if (!backend) return false;
+  if (registry_ && !registry_->IsV4Capable(backend)) return false;
+  return backend->SupportsQos();
+}
+
+void HybridTransportRouter::RecordLatchSample(const ITransportBackend* backend,
+                                              const std::string& channel,
+                                              const void* data, size_t size,
+                                              const MessageInfo& info) const {
+  if (!backend || channel.empty()) return;
+  const std::string key = MakeChannelKey(backend, channel);
+  std::lock_guard<std::mutex> lk(latch_mtx_);
+  auto it = latch_caches_.find(key);
+  if (it == latch_caches_.end() || !it->second) return;
+  auto& cache = *it->second;
+  if (size > TransportQos::kMaxLatchBytesPerChannel) {
+    return;  // Single sample exceeds per-channel latch budget.
+  }
+  LatchCache::Sample sample;
+  if (data != nullptr && size > 0) {
+    sample.payload.assign(static_cast<const char*>(data), size);
+  }
+  sample.info = info;
+  cache.total_bytes += sample.payload.size();
+  cache.samples.push_back(std::move(sample));
+  while (cache.samples.size() > cache.max_depth ||
+         (cache.samples.size() > 1 &&
+          cache.total_bytes > TransportQos::kMaxLatchBytesPerChannel)) {
+    cache.total_bytes -= cache.samples.front().payload.size();
+    cache.samples.pop_front();
+  }
+}
+
+void HybridTransportRouter::ReplayLatchSamples(
+    const ITransportBackend* backend, const std::string& channel,
+    uint32_t max_depth, const RawMessageCallback& callback) const {
+  if (!backend || channel.empty() || !callback) return;
+  const std::string key = MakeChannelKey(backend, channel);
+  std::vector<LatchCache::Sample> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(latch_mtx_);
+    auto it = latch_caches_.find(key);
+    if (it == latch_caches_.end() || !it->second ||
+        it->second->samples.empty()) {
+      return;
+    }
+    const auto& samples = it->second->samples;
+    const size_t start =
+        (samples.size() > max_depth) ? (samples.size() - max_depth) : 0;
+    snapshot.reserve(samples.size() - start);
+    for (size_t i = start; i < samples.size(); ++i) {
+      snapshot.push_back(samples[i]);
+    }
+  }
+  for (const auto& s : snapshot) {
+    callback(s.payload.data(), s.payload.size(), s.info);
+  }
+}
+
+bool HybridTransportRouter::ConfigurePublisher(
+    const std::string& channel, const TransportQos& qos,
+    TransportBackendPtr pinned_backend) {
+  if (channel.empty()) return false;
+  auto b = pinned_backend ? std::move(pinned_backend) : ResolveBackend(channel);
+  if (!b) return false;
+
+  if (BackendSupportsNativeQos(b.get())) {
+    return b->ConfigurePublisher(channel, qos);
+  }
+
+  const std::string key = MakeChannelKey(b.get(), channel);
+  std::lock_guard<std::mutex> lk(latch_mtx_);
+  ++pub_refs_[key];
+  if (qos.IsTransientLocal()) {
+    auto& entry = latch_caches_[key];
+    if (!entry) {
+      entry = std::make_shared<LatchCache>();
+      entry->max_depth = qos.EffectiveDepth();
+    } else {
+      entry->max_depth = std::max(entry->max_depth, qos.EffectiveDepth());
+    }
+  }
+  return true;
+}
+
+void HybridTransportRouter::ReleasePublisher(
+    const std::string& channel, TransportBackendPtr pinned_backend) {
+  if (channel.empty()) return;
+  auto b = pinned_backend ? std::move(pinned_backend) : ResolveBackend(channel);
+  if (!b) return;
+
+  if (BackendSupportsNativeQos(b.get())) {
+    b->ReleasePublisher(channel);
+    return;
+  }
+
+  const std::string key = MakeChannelKey(b.get(), channel);
+  std::lock_guard<std::mutex> lk(latch_mtx_);
+  auto pit = pub_refs_.find(key);
+  if (pit != pub_refs_.end()) {
+    if (pit->second > 1) {
+      --pit->second;
+      return;
+    }
+    pub_refs_.erase(pit);
+  }
+  latch_caches_.erase(key);
+}
+
+bool HybridTransportRouter::PublishLoanedOnBackend(
+    const TransportBackendPtr& b, const std::string& channel,
+    LoanedBuffer&& buffer, const MessageInfo& info) const {
   if (!b) {
     buffer.reset();
     return false;
   }
-  return b->PublishLoaned(channel, std::move(buffer), info);
+  std::string latch_copy;
+  bool need_latch = false;
+  if (buffer.valid() && !BackendSupportsNativeQos(b.get())) {
+    const std::string key = MakeChannelKey(b.get(), channel);
+    std::lock_guard<std::mutex> lk(latch_mtx_);
+    if (latch_caches_.count(key) > 0 &&
+        buffer.size() <= TransportQos::kMaxLatchBytesPerChannel) {
+      need_latch = true;
+      if (buffer.data() != nullptr && buffer.size() > 0) {
+        latch_copy.assign(reinterpret_cast<const char*>(buffer.data()),
+                          buffer.size());
+      }
+    }
+  }
+  const bool ok = b->PublishLoaned(channel, std::move(buffer), info);
+  if (ok && need_latch) {
+    RecordLatchSample(b.get(), channel, latch_copy.data(), latch_copy.size(),
+                      info);
+  }
+  return ok;
+}
+
+bool HybridTransportRouter::PublishLoaned(const std::string& channel,
+                                          LoanedBuffer&& buffer,
+                                          const MessageInfo& info) const {
+  return PublishLoanedOnBackend(ResolveBackend(channel), channel,
+                                std::move(buffer), info);
+}
+
+bool HybridTransportRouter::PublishOnBackend(const TransportBackendPtr& b,
+                                             const std::string& channel,
+                                             const void* data, size_t size,
+                                             const MessageInfo& info) const {
+  if (!b) return false;
+  const bool ok = b->Publish(channel, data, size, info);
+  if (ok && !BackendSupportsNativeQos(b.get())) {
+    RecordLatchSample(b.get(), channel, data, size, info);
+  }
+  return ok;
 }
 
 bool HybridTransportRouter::Publish(const std::string& channel,
                                     const void* data, size_t size,
                                     const MessageInfo& info) const {
-  auto b = ResolveBackend(channel);
-  return b ? b->Publish(channel, data, size, info) : false;
+  return PublishOnBackend(ResolveBackend(channel), channel, data, size, info);
 }
 
 bool HybridTransportRouter::Subscribe(const std::string& channel,
@@ -531,8 +802,139 @@ void HybridTransportRouter::Unsubscribe(const std::string& channel) const {
   }
 }
 
+void HybridTransportRouter::EnsureQosWatchdogStartedLocked() {
+  if (qos_thread_started_ || qos_stop_) return;
+  qos_thread_started_ = true;
+  qos_thread_ = std::thread([this]() { QosWatchdogLoop(); });
+}
+
+void HybridTransportRouter::RegisterMonitoredSub(
+    std::shared_ptr<MonitoredSub> mon) {
+  if (!mon) return;
+  {
+    std::lock_guard<std::mutex> lk(qos_mtx_);
+    if (qos_stop_) return;
+    monitored_subs_[mon->id] = std::move(mon);
+    ++qos_generation_;
+    EnsureQosWatchdogStartedLocked();
+  }
+  qos_cv_.notify_one();
+}
+
+void HybridTransportRouter::UnregisterMonitoredSub(SubscriptionId id) {
+  std::lock_guard<std::mutex> lk(qos_mtx_);
+  auto it = monitored_subs_.find(id);
+  if (it != monitored_subs_.end()) {
+    if (it->second) {
+      it->second->alive.store(false, std::memory_order_release);
+    }
+    monitored_subs_.erase(it);
+  }
+}
+
+void HybridTransportRouter::QosWatchdogLoop() {
+  while (true) {
+    std::vector<std::shared_ptr<MonitoredSub>> snapshot;
+    uint64_t sleep_ms = 25;
+    uint64_t seen_gen = 0;
+    {
+      std::unique_lock<std::mutex> lk(qos_mtx_);
+      if (qos_stop_) break;
+      if (monitored_subs_.empty()) {
+        qos_cv_.wait(lk, [this]() {
+          return qos_stop_ || !monitored_subs_.empty();
+        });
+        if (qos_stop_) break;
+      }
+      seen_gen = qos_generation_;
+      snapshot.reserve(monitored_subs_.size());
+      for (const auto& kv : monitored_subs_) {
+        if (kv.second && kv.second->alive.load(std::memory_order_acquire)) {
+          snapshot.push_back(kv.second);
+          if (kv.second->deadline_ns > 0) {
+            const uint64_t half_ms =
+                std::max<uint64_t>(5, kv.second->deadline_ns / 2000000ULL);
+            sleep_ms = std::min(sleep_ms, half_ms);
+          }
+          if (kv.second->liveliness_lease_ns > 0) {
+            const uint64_t half_ms = std::max<uint64_t>(
+                5, kv.second->liveliness_lease_ns / 2000000ULL);
+            sleep_ms = std::min(sleep_ms, half_ms);
+          }
+        }
+      }
+    }
+
+    const uint64_t now_mono = NowMonoNs();
+    for (const auto& mon : snapshot) {
+      if (!mon->alive.load(std::memory_order_acquire) || !mon->event_cb) {
+        continue;
+      }
+      if (mon->deadline_ns > 0) {
+        uint64_t anchor =
+            mon->last_deadline_anchor_ns.load(std::memory_order_acquire);
+        if (now_mono >= anchor && (now_mono - anchor) >= mon->deadline_ns) {
+          if (mon->last_deadline_anchor_ns.compare_exchange_strong(
+                  anchor, now_mono, std::memory_order_acq_rel)) {
+            const uint64_t cnt =
+                mon->deadline_missed_count.fetch_add(
+                    1, std::memory_order_relaxed) +
+                1;
+            QosEvent ev;
+            ev.type = QosEventType::kDeadlineMissed;
+            ev.channel = mon->channel;
+            ev.timestamp_ns = NowSysNs();
+            ev.total_count = cnt;
+            if (mon->alive.load(std::memory_order_acquire)) {
+              mon->event_cb(ev);
+            }
+          }
+        }
+      }
+      if (mon->liveliness_lease_ns > 0) {
+        const uint64_t last_msg =
+            mon->last_msg_mono_ns.load(std::memory_order_acquire);
+        if (now_mono >= last_msg &&
+            (now_mono - last_msg) >= mon->liveliness_lease_ns) {
+          bool expected = true;
+          if (mon->liveliness_alive.compare_exchange_strong(
+                  expected, false, std::memory_order_acq_rel)) {
+            const uint64_t cnt =
+                mon->liveliness_lost_count.fetch_add(
+                    1, std::memory_order_relaxed) +
+                1;
+            QosEvent ev;
+            ev.type = QosEventType::kLivelinessLost;
+            ev.channel = mon->channel;
+            ev.timestamp_ns = NowSysNs();
+            ev.total_count = cnt;
+            if (mon->alive.load(std::memory_order_acquire)) {
+              mon->event_cb(ev);
+            }
+          }
+        }
+      }
+    }
+
+    std::unique_lock<std::mutex> lk(qos_mtx_);
+    qos_cv_.wait_for(lk, std::chrono::milliseconds(sleep_ms),
+                     [this, seen_gen]() {
+                       return qos_stop_ || qos_generation_ != seen_gen;
+                     });
+    if (qos_stop_) break;
+  }
+}
+
 HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
     const std::string& channel, RawMessageCallback callback,
+    TransportBackendPtr pinned_backend) {
+  return SubscribeScoped(channel, std::move(callback), TransportQos{}, nullptr,
+                         std::move(pinned_backend));
+}
+
+HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
+    const std::string& channel, RawMessageCallback callback,
+    const TransportQos& qos, QosEventCallback event_cb,
     TransportBackendPtr pinned_backend) {
   if (channel.empty() || !callback) {
     return 0;
@@ -543,11 +945,26 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
     return 0;
   }
 
-  const std::string key =
-      std::to_string(backend->backend_id()) + ":" + channel;
+  const std::string key = MakeChannelKey(backend.get(), channel);
   const SubscriptionId sub_id =
       next_sub_id_.fetch_add(1, std::memory_order_relaxed);
+  const bool native_qos = BackendSupportsNativeQos(backend.get());
 
+  std::shared_ptr<MonitoredSub> monitor;
+  if (qos.HasTimers() && event_cb) {
+    monitor = std::make_shared<MonitoredSub>();
+    monitor->id = sub_id;
+    monitor->channel = channel;
+    monitor->deadline_ns = static_cast<uint64_t>(qos.deadline_ms) * 1000000ULL;
+    monitor->liveliness_lease_ns =
+        static_cast<uint64_t>(qos.liveliness_lease_ms) * 1000000ULL;
+    monitor->event_cb = std::move(event_cb);
+    const uint64_t now_mono = NowMonoNs();
+    monitor->last_msg_mono_ns.store(now_mono, std::memory_order_release);
+    monitor->last_deadline_anchor_ns.store(now_mono, std::memory_order_release);
+  }
+
+  RawMessageCallback replay_cb_copy = qos.IsTransientLocal() ? callback : nullptr;
   std::shared_ptr<ScopedChannelEntry> entry;
   bool need_backend_subscribe = false;
   {
@@ -561,7 +978,12 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
         entry->state = ScopedChannelEntry::State::kSubscribing;
         {
           std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
-          entry->callbacks.emplace_back(sub_id, std::move(callback));
+          if (qos.IsTransientLocal()) {
+            entry->recent_max_depth =
+                std::max(entry->recent_max_depth, qos.EffectiveDepth());
+          }
+          entry->callbacks.push_back(
+              ScopedChannelEntry::SubSlot{sub_id, std::move(callback), monitor});
         }
         scoped_channels_[key] = entry;
         scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
@@ -570,14 +992,42 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
       }
       auto existing = it->second;
       if (existing->state == ScopedChannelEntry::State::kActive) {
+        std::vector<ScopedChannelEntry::RecentSample> entry_replay;
         {
           std::lock_guard<std::mutex> cb_lk(existing->cb_mtx);
-          existing->callbacks.emplace_back(sub_id, std::move(callback));
+          if (qos.IsTransientLocal()) {
+            existing->recent_max_depth =
+                std::max(existing->recent_max_depth, qos.EffectiveDepth());
+            if (native_qos && !existing->recent_samples.empty()) {
+              const uint32_t lim = qos.EffectiveDepth();
+              const size_t start = existing->recent_samples.size() > lim
+                                       ? existing->recent_samples.size() - lim
+                                       : 0;
+              entry_replay.assign(existing->recent_samples.begin() + start,
+                                  existing->recent_samples.end());
+            }
+          }
+          existing->callbacks.push_back(
+              ScopedChannelEntry::SubSlot{sub_id, std::move(callback), monitor});
         }
         scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
+        lk.unlock();
+        if (monitor) {
+          RegisterMonitoredSub(monitor);
+        }
+        if (qos.IsTransientLocal()) {
+          if (!native_qos) {
+            ReplayLatchSamples(backend.get(), channel, qos.EffectiveDepth(),
+                               replay_cb_copy);
+          } else if (replay_cb_copy) {
+            for (const auto& sample : entry_replay) {
+              replay_cb_copy(sample.payload.data(), sample.payload.size(),
+                             sample.info);
+            }
+          }
+        }
         return sub_id;
       }
-      // Wait for in-flight Subscribe or Unsubscribe on this key to settle.
       sub_cv_.wait(lk);
     }
   }
@@ -585,22 +1035,65 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
   if (need_backend_subscribe) {
     auto dispatch_cb = [entry](const void* data, size_t size,
                                const MessageInfo& info) {
-      std::vector<RawMessageCallback> snapshot;
+      std::vector<ScopedChannelEntry::SubSlot> snapshot;
       {
         std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
-        snapshot.reserve(entry->callbacks.size());
-        for (const auto& pair : entry->callbacks) {
-          snapshot.push_back(pair.second);
+        snapshot = entry->callbacks;
+        if (entry->recent_max_depth > 0 &&
+            size <= TransportQos::kMaxLatchBytesPerChannel) {
+          ScopedChannelEntry::RecentSample rs;
+          if (data != nullptr && size > 0) {
+            rs.payload.assign(reinterpret_cast<const char*>(data), size);
+          }
+          rs.info = info;
+          entry->recent_bytes += rs.payload.size();
+          entry->recent_samples.push_back(std::move(rs));
+          while (entry->recent_samples.size() > entry->recent_max_depth ||
+                 (entry->recent_bytes > TransportQos::kMaxLatchBytesPerChannel &&
+                  entry->recent_samples.size() > 1)) {
+            entry->recent_bytes -= entry->recent_samples.front().payload.size();
+            entry->recent_samples.pop_front();
+          }
         }
       }
-      for (const auto& cb : snapshot) {
-        if (cb) {
-          cb(data, size, info);
+      const uint64_t now_mono = NowMonoNs();
+      for (const auto& slot : snapshot) {
+        if (slot.monitor && slot.monitor->alive.load(std::memory_order_acquire)) {
+          slot.monitor->last_msg_mono_ns.store(now_mono,
+                                               std::memory_order_release);
+          slot.monitor->last_deadline_anchor_ns.store(
+              now_mono, std::memory_order_release);
+          if (slot.monitor->liveliness_lease_ns > 0) {
+            bool expected_dead = false;
+            if (slot.monitor->liveliness_alive.compare_exchange_strong(
+                    expected_dead, true, std::memory_order_acq_rel)) {
+              const uint64_t cnt =
+                  slot.monitor->liveliness_restored_count.fetch_add(
+                      1, std::memory_order_relaxed) +
+                  1;
+              if (slot.monitor->event_cb &&
+                  slot.monitor->alive.load(std::memory_order_acquire)) {
+                QosEvent ev;
+                ev.type = QosEventType::kLivelinessRestored;
+                ev.channel = slot.monitor->channel;
+                ev.timestamp_ns = NowSysNs();
+                ev.total_count = cnt;
+                slot.monitor->event_cb(ev);
+              }
+            }
+          }
+        }
+        if (slot.cb) {
+          slot.cb(data, size, info);
         }
       }
     };
 
-    const bool ok = backend->Subscribe(channel, std::move(dispatch_cb));
+    const bool ok =
+        native_qos
+            ? backend->SubscribeWithQos(channel, qos, std::move(dispatch_cb),
+                                        nullptr)
+            : backend->Subscribe(channel, std::move(dispatch_cb));
     {
       std::lock_guard<std::mutex> lk(sub_mtx_);
       if (ok) {
@@ -618,6 +1111,13 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
     if (!ok) {
       return 0;
     }
+    if (monitor) {
+      RegisterMonitoredSub(monitor);
+    }
+    if (qos.IsTransientLocal() && !native_qos) {
+      ReplayLatchSamples(backend.get(), channel, qos.EffectiveDepth(),
+                         replay_cb_copy);
+    }
   }
 
   return sub_id;
@@ -627,6 +1127,8 @@ void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
   if (id == 0) {
     return;
   }
+  UnregisterMonitoredSub(id);
+
   TransportBackendPtr backend_to_unsub;
   std::string channel_to_unsub;
   std::string key_to_erase;
@@ -653,8 +1155,11 @@ void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
       {
         std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
         entry->callbacks.erase(
-            std::remove_if(entry->callbacks.begin(), entry->callbacks.end(),
-                           [id](const auto& p) { return p.first == id; }),
+            std::remove_if(
+                entry->callbacks.begin(), entry->callbacks.end(),
+                [id](const ScopedChannelEntry::SubSlot& p) {
+                  return p.id == id;
+                }),
             entry->callbacks.end());
         empty_now = entry->callbacks.empty();
       }

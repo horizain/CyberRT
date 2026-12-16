@@ -43,6 +43,7 @@
 #include "cyber/statistics/statistics.h"
 #include "cyber/time/time.h"
 #include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/backend/transport_qos_proto.h"
 #include "cyber/transport/common/identity.h"
 #include "cyber/transport/transport.h"
 
@@ -107,6 +108,17 @@ class Reader : public ReaderBase {
   void GetWriters(std::vector<proto::RoleAttributes>* writers) override;
   std::string ActiveBackendName() const;
 
+  // Register a QoS event callback (DeadlineMissed / LivelinessLost / Restored)
+  // before or after Init() when using V11 plugin/router transport.
+  void SetQosEventCallback(transport::QosEventCallback cb) {
+    std::lock_guard<std::mutex> lk(plugin_mtx_);
+    qos_event_cb_ = cb;
+    if (plugin_sub_state_) {
+      std::lock_guard<std::mutex> slk(plugin_sub_state_->mtx);
+      plugin_sub_state_->qos_event_cb = std::move(cb);
+    }
+  }
+
  protected:
   mutable std::mutex recv_time_mtx_;
   double latest_recv_time_sec_ = -1.0;
@@ -120,6 +132,7 @@ class Reader : public ReaderBase {
     bool alive = true;
     int in_flight = 0;
     std::unordered_map<std::thread::id, int> active_threads;
+    transport::QosEventCallback qos_event_cb;
   };
 
   void DrainPluginState(const std::shared_ptr<PluginSubState>& state);
@@ -139,6 +152,7 @@ class Reader : public ReaderBase {
   transport::TransportBackendPtr plugin_backend_ = nullptr;
   transport::HybridTransportRouter::SubscriptionId plugin_sub_id_ = 0;
   std::shared_ptr<PluginSubState> plugin_sub_state_;
+  transport::QosEventCallback qos_event_cb_;
 
   ChangeConnection change_conn_;
   service_discovery::ChannelManagerPtr channel_manager_ = nullptr;
@@ -233,6 +247,48 @@ bool Reader<MessageT>::Init() {
         plugin_sub_state_ = state;
       }
 
+      const auto qos =
+          transport::TransportQosFromProto(role_attr_.qos_profile());
+      {
+        std::lock_guard<std::mutex> lk(plugin_mtx_);
+        std::lock_guard<std::mutex> slk(state->mtx);
+        state->qos_event_cb = qos_event_cb_;
+      }
+      transport::QosEventCallback qos_cb_copy;
+      if (qos.HasTimers()) {
+        qos_cb_copy = [state](const transport::QosEvent& ev) {
+          const auto tid = std::this_thread::get_id();
+          transport::QosEventCallback cb;
+          {
+            std::lock_guard<std::mutex> slk(state->mtx);
+            if (!state->alive) {
+              return;
+            }
+            cb = state->qos_event_cb;
+            if (!cb) {
+              return;
+            }
+            ++state->in_flight;
+            ++state->active_threads[tid];
+          }
+          struct QosInFlightGuard {
+            std::shared_ptr<PluginSubState> st;
+            std::thread::id tid;
+            ~QosInFlightGuard() {
+              std::lock_guard<std::mutex> slk(st->mtx);
+              --st->in_flight;
+              auto it = st->active_threads.find(tid);
+              if (it != st->active_threads.end() && --it->second <= 0) {
+                st->active_threads.erase(it);
+              }
+              if (st->in_flight == 0) {
+                st->cv.notify_all();
+              }
+            }
+          } guard{state, tid};
+          cb(ev);
+        };
+      }
       auto sub_id = transport::HybridTransportRouter::Global()->SubscribeScoped(
           role_attr_.channel_name(),
           [this, state](const void* data, size_t size,
@@ -304,7 +360,7 @@ bool Reader<MessageT>::Init() {
               }
             }
           },
-          routed_backend);
+          qos, std::move(qos_cb_copy), routed_backend);
 
       if (sub_id == 0) {
         {
