@@ -257,6 +257,12 @@ endif()
 # -----------------------------------------------------------------------------
 add_subdirectory(cyber/mainboard)
 
+# Zero-DDS V11 CLI diagnostic & parameter control tool
+if(CYBER_BUILD_TOOLS OR CYBER_BUILD_TESTS)
+  add_executable(cyber_v11_ctl cyber/tools/cyber_v11_ctl/cyber_v11_ctl.cc)
+  target_link_libraries(cyber_v11_ctl PRIVATE ${TARGET_NAME})
+endif()
+
 if(CYBER_BUILD_ROS_BRIDGE)
   add_subdirectory(cyber/ros_bridge)
 endif()
@@ -440,6 +446,21 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 60
     LABELS "plugin"
   )
+  cyber_add_gtest(cyber_v11_ctl_test plugins/cyber_v11_ctl_test.cc)
+  add_dependencies(cyber_v11_ctl_test cyber_v11_ctl cyber_transport_zenoh)
+  target_compile_definitions(cyber_v11_ctl_test PRIVATE
+    CYBER_V11_CTL_BIN="$<TARGET_FILE:cyber_v11_ctl>"
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+  )
+  get_target_property(_cyber_ctl_zenoh_defs cyber_transport_zenoh COMPILE_DEFINITIONS)
+  if(_cyber_ctl_zenoh_defs AND _cyber_ctl_zenoh_defs MATCHES "(^|;)CYBER_HAS_ZENOHC(=1)?(;|$)")
+    target_compile_definitions(cyber_v11_ctl_test PRIVATE CYBER_TEST_NATIVE_ZENOH=1)
+  endif()
+  set_tests_properties(cyber_v11_ctl_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
@@ -493,6 +514,11 @@ install(TARGETS ${TARGET_NAME} cyber_proto
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
+if(TARGET cyber_v11_ctl)
+  install(TARGETS cyber_v11_ctl
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  )
+endif()
 install(EXPORT ${TARGET_NAME}-targets
   NAMESPACE cyber::
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${TARGET_NAME}"
