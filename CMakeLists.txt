@@ -425,6 +425,20 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 60
     LABELS "plugin"
   )
+  cyber_add_gtest(cyber_external_memory_dmabuf_test plugins/external_memory_dmabuf_test.cc)
+  add_dependencies(cyber_external_memory_dmabuf_test cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_external_memory_dmabuf_test PRIVATE
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
+  get_target_property(_cyber_extmem_iox_defs cyber_transport_iceoryx2 COMPILE_DEFINITIONS)
+  if(_cyber_extmem_iox_defs AND _cyber_extmem_iox_defs MATCHES "(^|;)CYBER_HAS_ICEORYX2(=1)?(;|$)")
+    target_compile_definitions(cyber_external_memory_dmabuf_test PRIVATE CYBER_TEST_NATIVE_ICEORYX2=1)
+  endif()
+  set_tests_properties(cyber_external_memory_dmabuf_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
 endif()
 
 # -----------------------------------------------------------------------------
