@@ -17,12 +17,17 @@
 #ifndef CYBER_PARAMETER_PARAMETER_CLIENT_H_
 #define CYBER_PARAMETER_PARAMETER_CLIENT_H_
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "cyber/proto/parameter.pb.h"
 
+#include "cyber/node/reader.h"
 #include "cyber/parameter/parameter.h"
 #include "cyber/service/client.h"
 
@@ -33,8 +38,9 @@ class Node;
 
 /**
  * @class ParameterClient
- * @brief Parameter Client is used to set/get/list parameter(s)
- * by sending a request to ParameterServer
+ * @brief Parameter Client used to get/set/list/watch parameters on a remote
+ * ParameterServer (supports both zero-DDS V11 Zenoh RPC/PubSub and legacy
+ * RTPS).
  */
 class ParameterClient {
  public:
@@ -46,50 +52,52 @@ class ParameterClient {
   using GetParameterClient = Client<ParamName, Param>;
   using SetParameterClient = Client<Param, BoolResult>;
   using ListParametersClient = Client<NodeName, Params>;
-  /**
-   * @brief Construct a new ParameterClient object
-   *
-   * @param node shared_ptr of the node handler
-   * @param service_node_name node name which provide a param services
-   */
+  using ParamChangedCallback = std::function<void(const Parameter&)>;
+
   ParameterClient(const std::shared_ptr<Node>& node,
                   const std::string& service_node_name);
+  ~ParameterClient();
 
-  /**
-   * @brief Get the Parameter object
-   *
-   * @param param_name
-   * @param parameter the pointer to store
-   * @return true
-   * @return false call service fail or timeout
-   */
+  ParameterClient(const ParameterClient&) = delete;
+  ParameterClient& operator=(const ParameterClient&) = delete;
+  ParameterClient(ParameterClient&&) = delete;
+  ParameterClient& operator=(ParameterClient&&) = delete;
+
+  bool IsReady() const;
+  std::string ActiveBackendName() const;
+
+  // Sets the default RPC timeout in milliseconds (0 is clamped to 1 ms).
+  void SetDefaultTimeoutMs(uint64_t timeout_ms);
+  uint64_t DefaultTimeoutMs() const;
+
   bool GetParameter(const std::string& param_name, Parameter* parameter);
+  bool GetParameterMs(const std::string& param_name, Parameter* parameter,
+                      uint64_t timeout_ms);
 
-  /**
-   * @brief Set the Parameter object
-   *
-   * @param parameter parameter to be set
-   * @return true set parameter success
-   * @return false 1. call service timeout
-   *               2. parameter not exists
-   *               The corresponding log will be recorded at the same time
-   */
   bool SetParameter(const Parameter& parameter);
+  bool SetParameterMs(const Parameter& parameter, uint64_t timeout_ms);
 
-  /**
-   * @brief Get all the Parameter objects
-   *
-   * @param parameters pointer of vector to store all the parameters
-   * @return true
-   * @return false call service fail or timeout
-   */
   bool ListParameters(std::vector<Parameter>* parameters);
+  bool ListParametersMs(std::vector<Parameter>* parameters,
+                        uint64_t timeout_ms);
+
+  // Subscribe to live parameter change pushes from the target ParameterServer.
+  bool WatchParameters(ParamChangedCallback callback);
+  void StopWatching();
 
  private:
   std::shared_ptr<Node> node_;
+  std::string service_node_name_;
   std::shared_ptr<GetParameterClient> get_parameter_client_;
   std::shared_ptr<SetParameterClient> set_parameter_client_;
   std::shared_ptr<ListParametersClient> list_parameters_client_;
+
+  std::atomic<uint64_t> default_timeout_ms_{5000};
+  std::atomic<bool> closing_{false};
+  std::mutex watch_mutex_;
+  uint64_t watch_generation_ = 0;
+  std::string watched_channel_;
+  std::shared_ptr<Reader<Param>> param_event_reader_;
 };
 
 }  // namespace cyber
