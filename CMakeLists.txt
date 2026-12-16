@@ -382,6 +382,21 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 120
     LABELS "plugin;chaos"
   )
+  cyber_add_gtest(cyber_pod_zero_deserialize_test plugins/pod_zero_deserialize_test.cc)
+  add_dependencies(cyber_pod_zero_deserialize_test cyber_transport_zenoh cyber_transport_iceoryx2)
+  target_compile_definitions(cyber_pod_zero_deserialize_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+    CYBER_ICEORYX2_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_iceoryx2>"
+  )
+  get_target_property(_cyber_pod_iox_defs cyber_transport_iceoryx2 COMPILE_DEFINITIONS)
+  if(_cyber_pod_iox_defs AND _cyber_pod_iox_defs MATCHES "(^|;)CYBER_HAS_ICEORYX2(=1)?(;|$)")
+    target_compile_definitions(cyber_pod_zero_deserialize_test PRIVATE CYBER_TEST_NATIVE_ICEORYX2=1)
+  endif()
+  set_tests_properties(cyber_pod_zero_deserialize_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 60
+    LABELS "plugin"
+  )
 endif()
 
 # -----------------------------------------------------------------------------

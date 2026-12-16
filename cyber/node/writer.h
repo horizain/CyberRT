@@ -27,6 +27,7 @@
 
 #include "cyber/common/log.h"
 #include "cyber/message/message_traits.h"
+#include "cyber/message/pod_traits.h"
 #include "cyber/node/writer_base.h"
 #include "cyber/service_discovery/topology_manager.h"
 #include "cyber/transport/backend/transport_backend.h"
@@ -55,6 +56,13 @@ class Writer : public WriterBase {
   bool SupportsZeroCopyLoan() const;
   transport::LoanedBuffer LoanRaw(size_t size);
   bool WriteLoaned(transport::LoanedBuffer&& buffer);
+
+  message::LoanedPod<MessageT> LoanPod()
+    requires message::IsPodMessageV<MessageT>;
+
+  bool WriteLoaned(message::LoanedPod<MessageT>&& pod)
+    requires message::IsPodMessageV<MessageT>;
+
   std::string ActiveBackendName() const;
 
   bool HasReader() override;
@@ -100,7 +108,8 @@ bool Writer<MessageT>::Init() {
       transport::HybridTransportRouter::Global()->ResolveBackend(
           role_attr_.channel_name());
   if (routed_backend != nullptr) {
-    if constexpr (!message::HasSerializer<MessageT>::value) {
+    if constexpr (!message::HasSerializer<MessageT>::value &&
+                  !message::IsPodMessageV<MessageT>) {
       AWARN << "Channel '" << role_attr_.channel_name()
             << "' routed to plugin backend '" << routed_backend->Name()
             << "' but MessageT has no serializer; falling back to CyberRT "
@@ -165,23 +174,42 @@ bool Writer<MessageT>::WriteToPlugin(
       plugin_seq_num_.fetch_add(1, std::memory_order_relaxed),
       transport::Identity(false));
   const std::string& channel = role_attr_.channel_name();
-  if (backend->SupportsZeroCopyLoan()) {
-    const int byte_size = message::ByteSize(msg);
-    if (byte_size > 0) {
-      auto buf = backend->Loan(channel, static_cast<size_t>(byte_size));
-      if (buf.valid() && buf.data() != nullptr &&
-          buf.capacity() >= static_cast<size_t>(byte_size) &&
-          buf.resize(static_cast<size_t>(byte_size)) &&
-          message::SerializeToArray(msg, buf.data(), byte_size)) {
+  if constexpr (message::IsPodMessageV<MessageT>) {
+    const size_t alloc_size = message::PodWireAllocSize<MessageT>();
+    if (backend->SupportsZeroCopyLoan()) {
+      auto buf = backend->Loan(channel, alloc_size);
+      if (buf.valid() && buf.data() != nullptr && buf.capacity() >= alloc_size &&
+          (buf.size() >= alloc_size || buf.resize(alloc_size)) &&
+          message::WritePodInBuffer<MessageT>(buf.data(), buf.size(), msg)) {
         return backend->PublishLoaned(channel, std::move(buf), info);
       }
     }
+    std::vector<uint8_t> framed(alloc_size);
+    if (!message::WritePodInBuffer<MessageT>(framed.data(), framed.size(),
+                                             msg)) {
+      return false;
+    }
+    return backend->Publish(channel, framed.data(), framed.size(), info);
+  } else {
+    if (backend->SupportsZeroCopyLoan()) {
+      const int byte_size = message::ByteSize(msg);
+      if (byte_size > 0) {
+        auto buf = backend->Loan(channel, static_cast<size_t>(byte_size));
+        if (buf.valid() && buf.data() != nullptr &&
+            buf.capacity() >= static_cast<size_t>(byte_size) &&
+            buf.resize(static_cast<size_t>(byte_size)) &&
+            message::SerializeToArray(msg, buf.data(), byte_size)) {
+          return backend->PublishLoaned(channel, std::move(buf), info);
+        }
+      }
+    }
+    std::string serialized;
+    if (!message::SerializeToString(msg, &serialized)) {
+      return false;
+    }
+    return backend->Publish(channel, serialized.data(), serialized.size(),
+                            info);
   }
-  std::string serialized;
-  if (!message::SerializeToString(msg, &serialized)) {
-    return false;
-  }
-  return backend->Publish(channel, serialized.data(), serialized.size(), info);
 }
 
 template <typename MessageT>
@@ -273,6 +301,36 @@ bool Writer<MessageT>::WriteLoaned(transport::LoanedBuffer&& buffer) {
       transport::Identity(false));
   return backend->PublishLoaned(role_attr_.channel_name(), std::move(buffer),
                                 info);
+}
+
+template <typename MessageT>
+message::LoanedPod<MessageT> Writer<MessageT>::LoanPod()
+  requires message::IsPodMessageV<MessageT>
+{
+  const size_t alloc_size = message::PodWireAllocSize<MessageT>();
+  auto buf = LoanRaw(alloc_size);
+  if (!buf.valid() || buf.data() == nullptr || buf.capacity() < alloc_size) {
+    return message::LoanedPod<MessageT>{};
+  }
+  if (buf.size() < alloc_size && !buf.resize(alloc_size)) {
+    return message::LoanedPod<MessageT>{};
+  }
+  MessageT* ptr = message::InitPodInBuffer<MessageT>(buf.data(), buf.size());
+  if (ptr == nullptr) {
+    return message::LoanedPod<MessageT>{};
+  }
+  return message::LoanedPod<MessageT>(std::move(buf), ptr);
+}
+
+template <typename MessageT>
+bool Writer<MessageT>::WriteLoaned(message::LoanedPod<MessageT>&& pod)
+  requires message::IsPodMessageV<MessageT>
+{
+  if (!pod.valid()) {
+    pod.reset();
+    return false;
+  }
+  return WriteLoaned(pod.ReleaseBuffer());
 }
 
 template <typename MessageT>
