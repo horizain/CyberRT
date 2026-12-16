@@ -16,7 +16,7 @@ target_link_libraries(cyber_transport_zenoh
 set_target_properties(cyber_transport_zenoh PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
-  INSTALL_RPATH "$ORIGIN;$ORIGIN/.."
+  INSTALL_RPATH "$ORIGIN;$ORIGIN/../.."
   INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 

@@ -1,0 +1,18 @@
+@PACKAGE_INIT@
+
+# Strictly bind to the sibling cyber-config.cmake in the same install prefix
+# so a cached cyber_DIR from another prefix cannot hijack find_package(CyberRT).
+include("${CMAKE_CURRENT_LIST_DIR}/../@TARGET_NAME@/@TARGET_NAME@-config.cmake")
+
+set(CyberRT_INCLUDE_DIRS "${@TARGET_NAME@_INCLUDE_DIRS}")
+set(CyberRT_LIBRARY_DIRS "${@TARGET_NAME@_LIBRARY_DIRS}")
+set(CyberRT_PLUGIN_DIR "${@TARGET_NAME@_PLUGIN_DIR}")
+set(CyberRT_LIBRARIES CyberRT::cyber)
+
+set(CyberRT_core_FOUND "${@TARGET_NAME@_core_FOUND}")
+set(CyberRT_record_FOUND "${@TARGET_NAME@_record_FOUND}")
+set(CyberRT_proto_FOUND "${@TARGET_NAME@_proto_FOUND}")
+set(CyberRT_zenoh_FOUND "${@TARGET_NAME@_zenoh_FOUND}")
+set(CyberRT_iceoryx2_FOUND "${@TARGET_NAME@_iceoryx2_FOUND}")
+
+check_required_components(CyberRT)
