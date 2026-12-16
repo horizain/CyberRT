@@ -21,6 +21,7 @@
 #include "cyber/common/log.h"
 #include "cyber/node/node.h"
 #include "cyber/parameter/parameter_service_names.h"
+#include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
 namespace cyber {
@@ -42,6 +43,12 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
         if (!request || !response) {
           return;
         }
+        if (!transport::HybridTransportRouter::Global()->Authorize(
+                transport::security::ResourceType::kParam,
+                transport::security::AccessAction::kRead, request->value())) {
+          AWARN << "ACL denied parameter read for '" << request->value() << "'";
+          return;
+        }
         std::lock_guard<std::mutex> lock(param_map_mutex_);
         auto it = param_map_.find(request->value());
         if (it != param_map_.end()) {
@@ -56,6 +63,13 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
       [this](const std::shared_ptr<Param>& request,
              std::shared_ptr<BoolResult>& response) {
         if (!request || !response) {
+          return;
+        }
+        if (!transport::HybridTransportRouter::Global()->Authorize(
+                transport::security::ResourceType::kParam,
+                transport::security::AccessAction::kWrite, request->name())) {
+          AWARN << "ACL denied parameter write for '" << request->name() << "'";
+          response->set_value(false);
           return;
         }
         Param updated;
@@ -76,10 +90,23 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
         if (!response) {
           return;
         }
-        std::lock_guard<std::mutex> lock(param_map_mutex_);
-        for (const auto& item : param_map_) {
+        std::vector<Param> snapshot;
+        {
+          std::lock_guard<std::mutex> lock(param_map_mutex_);
+          snapshot.reserve(param_map_.size());
+          for (const auto& item : param_map_) {
+            snapshot.push_back(item.second);
+          }
+        }
+        auto* router = transport::HybridTransportRouter::Global();
+        for (const auto& item : snapshot) {
+          if (!router->Authorize(transport::security::ResourceType::kParam,
+                                 transport::security::AccessAction::kRead,
+                                 item.name())) {
+            continue;
+          }
           auto* param = response->add_param();
-          param->CopyFrom(item.second);
+          param->CopyFrom(item);
         }
       });
 
@@ -152,7 +179,10 @@ void ParameterServer::NotifyParameterChanged(const Param& param_proto) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     cb = on_param_changed_;
   }
-  if (writer) {
+  if (writer &&
+      transport::HybridTransportRouter::Global()->Authorize(
+          transport::security::ResourceType::kParam,
+          transport::security::AccessAction::kRead, param_proto.name())) {
     auto msg = std::make_shared<Param>(param_proto);
     writer->Write(msg);
   }

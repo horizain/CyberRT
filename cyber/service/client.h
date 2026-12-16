@@ -315,6 +315,12 @@ Client<Request, Response>::SendRequestMs(SharedRequest request,
     backend = plugin_backend_;
   }
   if (backend != nullptr) {
+    if (!transport::HybridTransportRouter::Global()->Authorize(
+            transport::security::ResourceType::kRpc,
+            transport::security::AccessAction::kCall, service_name_)) {
+      AWARN << "ACL denied RPC call for service '" << service_name_ << "'";
+      return nullptr;
+    }
     std::string req_bytes;
     if (!EncodeRequest(*request, &req_bytes)) {
       return nullptr;
@@ -406,6 +412,12 @@ Client<Request, Response>::AsyncSendRequest(SharedRequest request,
                                             uint64_t timeout_ms,
                                             CallbackType&& cb) {
   if (!IsInit() || !request) {
+    return std::shared_future<std::shared_ptr<Response>>();
+  }
+  if (!transport::HybridTransportRouter::Global()->Authorize(
+          transport::security::ResourceType::kRpc,
+          transport::security::AccessAction::kCall, service_name_)) {
+    AWARN << "ACL denied async RPC call for service '" << service_name_ << "'";
     return std::shared_future<std::shared_ptr<Response>>();
   }
 

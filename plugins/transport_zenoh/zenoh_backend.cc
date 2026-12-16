@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/security/security_policy.h"
 
 #ifdef CYBER_HAS_ZENOHC
 #include <zenoh.h>
@@ -324,6 +325,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     shm_threshold_.store(4096, std::memory_order_release);
     express_ = true;
     congestion_ = Z_CONGESTION_CONTROL_DROP;
+    bool tls_enabled = false;
 
     if (!trimmed.empty() && trimmed.front() == '{') {
       if (zc_config_from_str(&zcfg, trimmed.c_str()) != Z_OK) {
@@ -333,6 +335,45 @@ class ZenohTransportBackend final : public ITransportBackend {
       if (trimmed.find("shared_memory") != std::string::npos &&
           trimmed.find("false") != std::string::npos) {
         use_shm = false;
+      }
+      // Detect and validate TLS settings if present in JSON5 config.
+      if (trimmed.find("tls") != std::string::npos) {
+        auto get_json5_str = [&](const char* key) -> std::string {
+          z_owned_string_t s;
+          z_internal_null(&s);
+          if (zc_config_get_from_str(z_loan(zcfg), key, &s) != Z_OK) {
+            return "";
+          }
+          std::string val(z_string_data(z_loan(s)), z_string_len(z_loan(s)));
+          z_drop(z_move(s));
+          val = Trim(val);
+          if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+            val = val.substr(1, val.size() - 2);
+          }
+          return val;
+        };
+        security::TlsConfig jcfg;
+        jcfg.root_ca_cert = get_json5_str("transport/link/tls/root_ca_certificate");
+        jcfg.cert_chain = get_json5_str("transport/link/tls/listen_certificate");
+        if (jcfg.cert_chain.empty()) {
+          jcfg.cert_chain = get_json5_str("transport/link/tls/connect_certificate");
+        }
+        jcfg.private_key = get_json5_str("transport/link/tls/listen_private_key");
+        if (jcfg.private_key.empty()) {
+          jcfg.private_key = get_json5_str("transport/link/tls/connect_private_key");
+        }
+        const std::string mtls_s = get_json5_str("transport/link/tls/enable_mtls");
+        jcfg.enable_mtls = (mtls_s == "true");
+        jcfg.enable_tls = jcfg.enable_mtls || !jcfg.root_ca_cert.empty() ||
+                          !jcfg.cert_chain.empty() || !jcfg.private_key.empty();
+        if (jcfg.IsEnabled()) {
+          std::string tls_err;
+          if (!security::ValidateTlsConfig(jcfg, &tls_err)) {
+            z_drop(z_move(zcfg));
+            return false;
+          }
+          tls_enabled = true;
+        }
       }
     } else {
       if (z_config_default(&zcfg) != Z_OK) {
@@ -417,6 +458,37 @@ class ZenohTransportBackend final : public ITransportBackend {
         arr += "]";
         if (!insert_cfg("listen/endpoints", arr)) return false;
       }
+      security::TlsConfig tls_cfg;
+      std::string tls_err;
+      if (!security::ParseTlsConfigFromKv(trimmed, &tls_cfg, &tls_err)) {
+        z_drop(z_move(zcfg));
+        return false;
+      }
+      if (tls_cfg.IsEnabled()) {
+        if (!security::ValidateTlsConfig(tls_cfg, &tls_err)) {
+          z_drop(z_move(zcfg));
+          return false;
+        }
+        // Prevent silent plaintext downgrade when TLS/mTLS is enabled.
+        for (const auto& ep : connects) {
+          if (ep.rfind("tls/", 0) != 0) {
+            z_drop(z_move(zcfg));
+            return false;
+          }
+        }
+        for (const auto& ep : listens) {
+          if (ep.rfind("tls/", 0) != 0) {
+            z_drop(z_move(zcfg));
+            return false;
+          }
+        }
+        for (const auto& kv : security::BuildZenohTlsJson5Entries(tls_cfg)) {
+          if (!insert_cfg(kv.first.c_str(), kv.second)) {
+            return false;
+          }
+        }
+        tls_enabled = true;
+      }
       if (multicast == 0) {
         if (!insert_cfg("scouting/multicast/enabled", "false")) return false;
       } else if (multicast == 1) {
@@ -490,6 +562,9 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
 #endif
 
+    if (tls_enabled) {
+      security::SecurityPolicy::Global()->RecordTlsSession();
+    }
     config_ = config;
     lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
     state_ = LifecycleState::kRunning;
@@ -1669,6 +1744,20 @@ class ZenohTransportBackend final : public ITransportBackend {
 #else
   bool Init(const std::string& config) override {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (initialized_.load(std::memory_order_acquire)) {
+      return true;
+    }
+    security::TlsConfig tls_cfg;
+    std::string tls_err;
+    if (!security::ParseTlsConfigFromKv(config, &tls_cfg, &tls_err)) {
+      return false;
+    }
+    if (tls_cfg.IsEnabled()) {
+      if (!security::ValidateTlsConfig(tls_cfg, &tls_err)) {
+        return false;
+      }
+      security::SecurityPolicy::Global()->RecordTlsSession();
+    }
     config_ = config;
     initialized_.store(true, std::memory_order_release);
     return true;

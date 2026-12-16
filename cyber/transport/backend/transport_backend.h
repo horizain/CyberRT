@@ -33,6 +33,7 @@
 #include <thread>
 
 #include "cyber/transport/backend/transport_qos.h"
+#include "cyber/transport/security/security_policy.h"
 #include "cyber/transport/message/message_info.h"
 
 namespace apollo {
@@ -364,6 +365,15 @@ class HybridTransportRouter {
   void RemoveRoute(const std::string& channel_prefix);
   void ClearRoutes();
 
+  // Security & ACL enforcement (Topic / RPC / Parameter).
+  void SetSecurityPolicy(std::shared_ptr<security::SecurityPolicy> policy);
+  std::shared_ptr<security::SecurityPolicy> GetSecurityPolicy() const;
+  void SetSecurityRole(const std::string& role);
+  std::string GetSecurityRole() const;
+  bool Authorize(security::ResourceType resource, security::AccessAction action,
+                 const std::string& target,
+                 const std::string& role_override = "") const;
+
   size_t LoadRoutesFromString(const std::string& routes_spec);
   bool LoadFromEnv();
   void EnsureEnvLoaded();
@@ -435,6 +445,8 @@ class HybridTransportRouter {
   mutable std::mutex mtx_;
   std::string default_backend_;
   std::unordered_map<std::string, std::string> routes_;
+  std::shared_ptr<security::SecurityPolicy> security_policy_;
+  std::string security_role_;
 
   std::atomic<bool> env_loaded_{false};
   std::mutex env_mtx_;
