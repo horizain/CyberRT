@@ -3,6 +3,8 @@ project(tools VERSION 1.0.0)
 find_package(Curses REQUIRED)
 find_package(Threads REQUIRED)
 
+file(RELATIVE_PATH _cyber_tools_rel_libdir "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+
 # cyber monitor (V11 zero-DDS lazy-subscribing TUI)
 add_executable(cyber_monitor
   cyber_monitor/v11_monitor_tui.cc
@@ -16,6 +18,8 @@ target_link_libraries(cyber_monitor
 )
 set_target_properties(cyber_monitor PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_monitor/"
+  INSTALL_RPATH "$ORIGIN/${_cyber_tools_rel_libdir}:$ORIGIN/${_cyber_tools_rel_libdir}/cyber/plugins"
+  INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 
 # cyber_recorder
@@ -36,6 +40,8 @@ target_link_libraries(cyber_recorder
 )
 set_target_properties(cyber_recorder PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_recorder/"
+  INSTALL_RPATH "$ORIGIN/${_cyber_tools_rel_libdir}:$ORIGIN/${_cyber_tools_rel_libdir}/cyber/plugins"
+  INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 
 # cyber_channel cyber_launch cyber_node cyber_service
@@ -65,15 +71,16 @@ file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/cyber_launch.py ${C
 file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node)
 file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service)
 
+install(TARGETS cyber_monitor cyber_recorder
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
 install(FILES
   ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/cyber_channel
   ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/cyber_launch
   ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node
   ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service
-  ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_monitor/cyber_monitor
-  ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_recorder/cyber_recorder
   PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-  DESTINATION bin
+  DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES
   ${CMAKE_BINARY_DIR}/cyber_tools_auto_complete.bash

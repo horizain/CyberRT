@@ -1,39 +1,51 @@
-#!/usr/bin/bash
+#!/usr/bin/env bash
 
-_SETUP_PATH=$(cd `dirname $BASH_SOURCE[0]`; pwd)
-USER_HOME_DIR=$(getent passwd $USER | cut -d: -f6)
+_SETUP_PATH=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)
+USER_HOME_DIR=$(getent passwd "${USER:-$(id -un 2>/dev/null || true)}" 2>/dev/null | cut -d: -f6 || true)
+if [ -z "$USER_HOME_DIR" ]; then
+    USER_HOME_DIR="${HOME:-/tmp}"
+fi
 
-CYBERRT_PATH=$(dirname "$_SETUP_PATH")
-BUILD_PATH=$_SETUP_PATH
-PATH=$_SETUP_PATH/bin/cyber/tools:$_SETUP_PATH/bin/cyber/mainboard:$PATH
-PYTHONPATH=$_SETUP_PATH/lib/python@Python_VERSION@/site-packages:$_SETUP_PATH/lib/python@Python_VERSION@/site-packages/cyber/python/internal:$PYTHONPATH
-LD_LIBRARY_PATH=$_SETUP_PATH/lib:$LD_LIBRARY_PATH
-LIBRARY_PATH=$_SETUP_PATH/lib:$LIBRARY_PATH
-CMAKE_PREFIX_PATH=$_SETUP_PATH:$CMAKE_PREFIX_PATH
-PKG_CONFIG_PATH=$_SETUP_PATH/lib/pkgconfig:$_SETUP_PATH/share/pkgconfig:$PKG_CONFIG_PATH
-CYBER_PATH=$_SETUP_PATH/share/
+CYBERRT_PATH=$(dirname -- "$_SETUP_PATH")
+BUILD_PATH="$_SETUP_PATH"
+_CYBER_LIBDIR="@CMAKE_INSTALL_LIBDIR@"
+PATH="$_SETUP_PATH/bin:$_SETUP_PATH/bin/cyber/tools:$_SETUP_PATH/bin/cyber/mainboard${PATH:+:$PATH}"
+PYTHONPATH="$_SETUP_PATH/${_CYBER_LIBDIR}/python@Python_VERSION@/site-packages:$_SETUP_PATH/${_CYBER_LIBDIR}/python@Python_VERSION@/site-packages/cyber/python/internal${PYTHONPATH:+:$PYTHONPATH}"
+LD_LIBRARY_PATH="$_SETUP_PATH/${_CYBER_LIBDIR}:$_SETUP_PATH/${_CYBER_LIBDIR}/cyber/plugins${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+LIBRARY_PATH="$_SETUP_PATH/${_CYBER_LIBDIR}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+CMAKE_PREFIX_PATH="$_SETUP_PATH${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+PKG_CONFIG_PATH="$_SETUP_PATH/${_CYBER_LIBDIR}/pkgconfig:$_SETUP_PATH/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+CYBER_PATH="$_SETUP_PATH/share/"
+
+if [ -z "${CYBER_ZENOH_PLUGIN_PATH:-}" ]; then
+    for _zenoh_so in \
+        "$_SETUP_PATH/${_CYBER_LIBDIR}/cyber/plugins/libcyber_transport_zenoh.so" \
+        "$_SETUP_PATH/lib/cyber/plugins/libcyber_transport_zenoh.so" \
+        "$_SETUP_PATH/lib64/cyber/plugins/libcyber_transport_zenoh.so" \
+        "$_SETUP_PATH/plugins/transport_zenoh/libcyber_transport_zenoh.so"; do
+        if [ -f "$_zenoh_so" ]; then
+            export CYBER_ZENOH_PLUGIN_PATH="$_zenoh_so"
+            break
+        fi
+    done
+    unset _zenoh_so
+fi
 export PATH LIBRARY_PATH LD_LIBRARY_PATH CMAKE_PREFIX_PATH PKG_CONFIG_PATH PYTHONPATH CYBER_PATH
 
-bazel_bin_path="${BUILD_PATH}/bin"
-mainboard_path="${bazel_bin_path}/cyber/mainboard"
-cyber_tool_path="${bazel_bin_path}/cyber/tools"
-recorder_path="${cyber_tool_path}/cyber_recorder"
-launch_path="${cyber_tool_path}/cyber_launch"
-channel_path="${cyber_tool_path}/cyber_channel"
-node_path="${cyber_tool_path}/cyber_node"
-service_path="${cyber_tool_path}/cyber_service"
-monitor_path="${cyber_tool_path}/cyber_monitor"
-visualizer_path="${bazel_bin_path}/modules/tools/visualizer"
-
-for entry in "${mainboard_path}" \
-    "${recorder_path}" "${monitor_path}"  \
-    "${channel_path}" "${node_path}" \
-    "${service_path}" \
-    "${launch_path}" \
-    "${bazel_bin_path}" \
-    "${visualizer_path}" ; do
-    export PATH="${entry}":$PATH
+_cyber_tool_path="${BUILD_PATH}/bin/cyber/tools"
+for _entry in \
+    "${_cyber_tool_path}/cyber_recorder" \
+    "${_cyber_tool_path}/cyber_monitor" \
+    "${_cyber_tool_path}/cyber_channel" \
+    "${_cyber_tool_path}/cyber_node" \
+    "${_cyber_tool_path}/cyber_service" \
+    "${_cyber_tool_path}/cyber_launch" \
+    "${BUILD_PATH}/bin/modules/tools/visualizer"; do
+    if [ -d "${_entry}" ]; then
+        export PATH="${_entry}:${PATH}"
+    fi
 done
+unset _entry _cyber_tool_path _CYBER_LIBDIR
 
 # create log dir
 CYBER_LOG_DIR_PREFIX="$USER_HOME_DIR/.cyber/log"
@@ -49,4 +61,6 @@ export sysmo_start=0
 export CYBER_DOMAIN_ID=80
 export CYBER_IP=127.0.0.1
 
-source ${BUILD_PATH}/cyber_tools_auto_complete.bash
+if [ -n "${BASH_VERSION:-}" ] && [[ $- == *i* ]] && [ -f "${BUILD_PATH}/cyber_tools_auto_complete.bash" ]; then
+    . "${BUILD_PATH}/cyber_tools_auto_complete.bash"
+fi

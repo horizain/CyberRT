@@ -820,7 +820,26 @@ TEST(CyberV11CtlTest, CrossProcessNodeAndParameterCli) {
               0);
   }
 
-  // Cleanly stop server child.
+  // Verify health watch --stale-ms emits HEALTHY -> STALE -> DEAD when node stops.
+  SpawnedCtl stale_watcher;
+  ASSERT_TRUE(stale_watcher.Spawn(with_base(
+      {"health", "watch", srv_node_a, "--stale-ms", "250", "--count", "0",
+       "--timeout-ms", "2000", "--json"})));
+  bool saw_healthy = false;
+  const auto hw_wait_dl =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  while (std::chrono::steady_clock::now() < hw_wait_dl) {
+    stale_watcher.Pump(20);
+    if (stale_watcher.result.out.find("\"health\":\"HEALTHY\"") !=
+        std::string::npos) {
+      saw_healthy = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_healthy) << stale_watcher.result.out
+                           << " err=" << stale_watcher.result.err;
+
+  // Cleanly stop server child so heartbeat stops and triggers STALE -> DEAD.
   const uint8_t stop = 1;
   (void)WriteAll(stop_w.get(), &stop, 1);
   stop_w.Reset();
@@ -828,6 +847,20 @@ TEST(CyberV11CtlTest, CrossProcessNodeAndParameterCli) {
   ASSERT_TRUE(server_child.ReapWithTimeout(&status, 5000));
   EXPECT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
+
+  const auto stale_res = stale_watcher.Finish(3000);
+  EXPECT_EQ(stale_res.exit_code, 0) << stale_res.err;
+  const auto pos_h = stale_res.out.find("\"health\":\"HEALTHY\"");
+  const auto pos_s = stale_res.out.find("\"health\":\"STALE\"");
+  const auto pos_d = stale_res.out.find("\"health\":\"DEAD\"");
+  EXPECT_NE(pos_h, std::string::npos) << stale_res.out;
+  EXPECT_NE(pos_s, std::string::npos) << stale_res.out;
+  EXPECT_NE(pos_d, std::string::npos) << stale_res.out;
+  if (pos_h != std::string::npos && pos_s != std::string::npos &&
+      pos_d != std::string::npos) {
+    EXPECT_LT(pos_h, pos_s);
+    EXPECT_LT(pos_s, pos_d);
+  }
 #endif
 }
 
@@ -903,6 +936,8 @@ TEST(CyberV11CtlTest, SecurityCheckOfflineAndNewCommandUsageErrors) {
   EXPECT_EQ(RunCtl({"lifecycle", "get"}).exit_code, 2);
   EXPECT_EQ(RunCtl({"lifecycle", "set", "n1", "bogus"}).exit_code, 2);
   EXPECT_EQ(RunCtl({"health", "watch", "n1", "extra"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"node", "list", "--stale-ms", "500"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"health", "watch", "--stale-ms", "bogus"}).exit_code, 2);
   EXPECT_EQ(RunCtl({"security", "check", "r", "badres", "pub", "/t"}).exit_code,
             2);
   EXPECT_EQ(

@@ -216,9 +216,23 @@ class ProtobufArenaManager : public message::ArenaManagerBase {
           return;
         }
         if (segment->arena_buffer_address_ == nullptr) {
-          auto ptr = google::protobuf::Arena::Create<base::ArenaQueue<T>>(
-              segment->shared_buffer_arena_.get());
-          ptr->Init(size, segment->shared_buffer_arena_.get());
+          auto* arena = segment->shared_buffer_arena_.get();
+          base::ArenaQueue<T>* ptr = nullptr;
+#if defined(GOOGLE_PROTOBUF_VERSION) && GOOGLE_PROTOBUF_VERSION < 3015000
+          // Protobuf < 3.15 Arena::Create<T> static_asserts alignof(T) <= 8;
+          // allocate aligned storage from the arena and register its destructor.
+          constexpr size_t kAlign = alignof(base::ArenaQueue<T>);
+          auto* raw = google::protobuf::Arena::CreateArray<uint8_t>(
+              arena, sizeof(base::ArenaQueue<T>) + kAlign);
+          void* aligned = raw;
+          size_t space = sizeof(base::ArenaQueue<T>) + kAlign;
+          std::align(kAlign, sizeof(base::ArenaQueue<T>), aligned, space);
+          ptr = new (aligned) base::ArenaQueue<T>();
+          arena->OwnDestructor(ptr);
+#else
+          ptr = google::protobuf::Arena::Create<base::ArenaQueue<T>>(arena);
+#endif
+          ptr->Init(size, arena);
           segment->arena_buffer_address_ = reinterpret_cast<void*>(ptr);
         }
       };

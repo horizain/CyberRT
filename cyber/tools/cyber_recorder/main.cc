@@ -197,19 +197,34 @@ apollo::cyber::transport::TransportBackendPtr InitZeroDdsTransport(
     std::filesystem::path exe_path =
         std::filesystem::read_symlink("/proc/self/exe", ec);
     if (ec || exe_path.empty()) {
-      exe_path = std::filesystem::weakly_canonical(binary_path, ec);
+      ec.clear();
+      if (!binary_path.empty() &&
+          binary_path.find('/') != std::string::npos) {
+        exe_path = std::filesystem::weakly_canonical(binary_path, ec);
+      }
     }
-    const std::filesystem::path bin_dir = exe_path.parent_path();
-    const std::vector<std::filesystem::path> candidates = {
-        bin_dir / "libcyber_transport_zenoh.so",
-        bin_dir.parent_path() / "lib" / "libcyber_transport_zenoh.so",
-        bin_dir.parent_path() / "plugins" / "libcyber_transport_zenoh.so",
-        "/usr/local/lib/libcyber_transport_zenoh.so",
-    };
-    for (const auto& c : candidates) {
-      if (std::filesystem::exists(c, ec)) {
-        resolved_plugin = c.string();
-        break;
+    if (!ec && !exe_path.empty() && exe_path.is_absolute()) {
+      const std::filesystem::path bin_dir = exe_path.parent_path();
+      const std::vector<std::filesystem::path> candidates = {
+          bin_dir / "libcyber_transport_zenoh.so",
+          bin_dir.parent_path() / "lib" / "cyber" / "plugins" /
+              "libcyber_transport_zenoh.so",
+          bin_dir.parent_path() / "lib64" / "cyber" / "plugins" /
+              "libcyber_transport_zenoh.so",
+          bin_dir.parent_path() / "lib" / "libcyber_transport_zenoh.so",
+          bin_dir.parent_path() / "lib64" / "libcyber_transport_zenoh.so",
+          bin_dir.parent_path() / "plugins" / "libcyber_transport_zenoh.so",
+          bin_dir.parent_path() / "plugins" / "transport_zenoh" /
+              "libcyber_transport_zenoh.so",
+          "/usr/local/lib/cyber/plugins/libcyber_transport_zenoh.so",
+          "/usr/local/lib/libcyber_transport_zenoh.so",
+      };
+      for (const auto& c : candidates) {
+        std::error_code fec;
+        if (std::filesystem::is_regular_file(c, fec) && !fec) {
+          resolved_plugin = c.string();
+          break;
+        }
       }
     }
   }
@@ -234,6 +249,11 @@ apollo::cyber::transport::TransportBackendPtr InitZeroDdsTransport(
       return nullptr;
     }
     loaded_now = !already_loaded;
+  } else if (!reg->GetBackend("zenoh")) {
+    if (reg->LoadPlugin("libcyber_transport_zenoh.so", &loaded_name,
+                        /*allow_existing=*/true, &already_loaded)) {
+      loaded_now = !already_loaded;
+    }
   }
 
   auto zenoh = reg->GetBackend("zenoh");
