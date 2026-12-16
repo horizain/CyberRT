@@ -1,23 +1,63 @@
 @PACKAGE_INIT@
+
+# Save prefix before find_dependency() calls, which may run their own
+# @PACKAGE_INIT@ and overwrite PACKAGE_PREFIX_DIR.
+set(_cyber_prefix_dir "${PACKAGE_PREFIX_DIR}")
+
 include(CMakeFindDependencyMacro)
 
 find_dependency(Threads)
 find_dependency(Protobuf)
 find_dependency(glog)
-if(@CYBER_ENABLE_DDS@)
+if("@CYBER_ENABLE_DDS@")
   find_dependency(fastrtps)
   find_dependency(fastcdr)
 endif()
 
-set_and_check(@TARGET_NAME@_INCLUDE_DIRS "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
-set_and_check(@TARGET_NAME@_LIBRARY_DIRS "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+set_and_check(@TARGET_NAME@_INCLUDE_DIRS "${_cyber_prefix_dir}/@CMAKE_INSTALL_INCLUDEDIR@")
+set_and_check(@TARGET_NAME@_LIBRARY_DIRS "${_cyber_prefix_dir}/@CMAKE_INSTALL_LIBDIR@")
+set(@TARGET_NAME@_PLUGIN_DIR "${_cyber_prefix_dir}/@CMAKE_INSTALL_LIBDIR@/cyber/plugins")
 set(@TARGET_NAME@_LIBRARIES cyber::@TARGET_NAME@)
+unset(_cyber_prefix_dir)
 
 include("${CMAKE_CURRENT_LIST_DIR}/@TARGET_NAME@-targets.cmake")
 
-if(TARGET cyber::@TARGET_NAME@ AND NOT TARGET cyber::core)
-  add_library(cyber::core ALIAS cyber::@TARGET_NAME@)
+if(TARGET cyber::@TARGET_NAME@)
+  foreach(_cyber_alias IN ITEMS cyber::core cyber::record CyberRT::cyber CyberRT::core CyberRT::record)
+    if(NOT TARGET ${_cyber_alias})
+      add_library(${_cyber_alias} INTERFACE IMPORTED)
+      set_target_properties(${_cyber_alias} PROPERTIES
+        INTERFACE_LINK_LIBRARIES cyber::@TARGET_NAME@
+      )
+    endif()
+  endforeach()
+  unset(_cyber_alias)
 endif()
-if(TARGET cyber::@TARGET_NAME@ AND NOT TARGET cyber::record)
-  add_library(cyber::record ALIAS cyber::@TARGET_NAME@)
+
+if(TARGET cyber::cyber_proto)
+  foreach(_proto_alias IN ITEMS cyber::proto CyberRT::proto)
+    if(NOT TARGET ${_proto_alias})
+      add_library(${_proto_alias} INTERFACE IMPORTED)
+      set_target_properties(${_proto_alias} PROPERTIES
+        INTERFACE_LINK_LIBRARIES cyber::cyber_proto
+      )
+    endif()
+  endforeach()
+  unset(_proto_alias)
 endif()
+
+set(@TARGET_NAME@_core_FOUND TRUE)
+set(@TARGET_NAME@_record_FOUND TRUE)
+set(@TARGET_NAME@_proto_FOUND TRUE)
+if(EXISTS "${@TARGET_NAME@_PLUGIN_DIR}/libcyber_transport_zenoh.so")
+  set(@TARGET_NAME@_zenoh_FOUND TRUE)
+else()
+  set(@TARGET_NAME@_zenoh_FOUND FALSE)
+endif()
+if(EXISTS "${@TARGET_NAME@_PLUGIN_DIR}/libcyber_transport_iceoryx2.so")
+  set(@TARGET_NAME@_iceoryx2_FOUND TRUE)
+else()
+  set(@TARGET_NAME@_iceoryx2_FOUND FALSE)
+endif()
+
+check_required_components(@TARGET_NAME@)

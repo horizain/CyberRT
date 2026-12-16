@@ -198,8 +198,14 @@ add_library(${TARGET_NAME} SHARED
   ${CYBER_CORE_SRCS}
   ${CYBER_RECORD_SRCS}
 )
+add_library(cyber::cyber ALIAS ${TARGET_NAME})
 add_library(cyber::core ALIAS ${TARGET_NAME})
 add_library(cyber::record ALIAS ${TARGET_NAME})
+add_library(CyberRT::cyber ALIAS ${TARGET_NAME})
+add_library(CyberRT::core ALIAS ${TARGET_NAME})
+add_library(CyberRT::record ALIAS ${TARGET_NAME})
+add_library(CyberRT::proto ALIAS cyber_proto)
+target_compile_features(${TARGET_NAME} PUBLIC cxx_std_20)
 
 target_include_directories(${TARGET_NAME}
   PUBLIC
@@ -249,7 +255,7 @@ endif()
 
 if(CYBER_ENABLE_GPERFTOOLS)
   target_compile_definitions(${TARGET_NAME} PUBLIC CYBER_ENABLE_GPERFTOOLS=1)
-  target_link_libraries(${TARGET_NAME} PUBLIC PkgConfig::GperfTools profiler)
+  target_link_libraries(${TARGET_NAME} PRIVATE PkgConfig::GperfTools profiler)
 endif()
 
 # -----------------------------------------------------------------------------
@@ -261,6 +267,11 @@ add_subdirectory(cyber/mainboard)
 if(CYBER_BUILD_TOOLS OR CYBER_BUILD_TESTS)
   add_executable(cyber_v11_ctl cyber/tools/cyber_v11_ctl/cyber_v11_ctl.cc)
   target_link_libraries(cyber_v11_ctl PRIVATE ${TARGET_NAME})
+  file(RELATIVE_PATH _cyber_ctl_rel_libdir "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
+  set_target_properties(cyber_v11_ctl PROPERTIES
+    INSTALL_RPATH "$ORIGIN/${_cyber_ctl_rel_libdir}"
+    INSTALL_RPATH_USE_LINK_PATH TRUE
+  )
 endif()
 
 if(CYBER_BUILD_ROS_BRIDGE)
@@ -587,6 +598,17 @@ set(CPACK_PACKAGE_FILE_NAME "lib${CPACK_PACKAGE_NAME}_${CPACK_PACKAGE_VERSION}_$
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 include(CPack)
 
+file(RELATIVE_PATH CYBER_PC_PREFIX_REL "/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/")
+string(REGEX REPLACE "/$" "" CYBER_PC_PREFIX_REL "${CYBER_PC_PREFIX_REL}")
+if(CYBER_GLOG_WRITE_USES_SIZE_T)
+  set(CYBER_GLOG_WRITE_LEN_TYPE_VAL "size_t")
+else()
+  set(CYBER_GLOG_WRITE_LEN_TYPE_VAL "int")
+endif()
+set(CYBER_PC_EXTRA_CFLAGS "")
+if(CYBER_ENABLE_DDS)
+  set(CYBER_PC_EXTRA_CFLAGS "-DCYBER_ENABLE_DDS=1")
+endif()
 configure_file("cmake/${TARGET_NAME}.pc.in"
   "${PROJECT_BINARY_DIR}/pkgconfig/${TARGET_NAME}.pc" @ONLY)
 
@@ -594,24 +616,40 @@ configure_package_config_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/${TARGET_NAME}-config.cmake.in"
   "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config.cmake"
   INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${TARGET_NAME}"
-  NO_CHECK_REQUIRED_COMPONENTS_MACRO
-  PATH_VARS CMAKE_INSTALL_INCLUDEDIR CMAKE_INSTALL_LIBDIR TARGET_NAME
+  PATH_VARS CMAKE_INSTALL_INCLUDEDIR CMAKE_INSTALL_LIBDIR
 )
 
 write_basic_package_version_file(
   "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config-version.cmake"
   VERSION ${PROJECT_VERSION}
-  COMPATIBILITY AnyNewerVersion
+  COMPATIBILITY SameMajorVersion
+)
+
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyberRTConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/CyberRTConfig.cmake"
+  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/CyberRT"
+)
+
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/CyberRTConfigVersion.cmake"
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
 )
 
 install(FILES
   "${PROJECT_BINARY_DIR}/pkgconfig/${TARGET_NAME}.pc"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/pkgconfig"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
 )
 install(FILES
   "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/cmake/${TARGET_NAME}-config-version.cmake"
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${TARGET_NAME}"
+)
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/CyberRTConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake/CyberRTConfigVersion.cmake"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/CyberRT"
 )
 install(TARGETS ${TARGET_NAME} cyber_proto
   EXPORT ${TARGET_NAME}-targets
@@ -622,6 +660,16 @@ install(TARGETS ${TARGET_NAME} cyber_proto
 if(TARGET cyber_v11_ctl)
   install(TARGETS cyber_v11_ctl
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  )
+endif()
+if(TARGET cyber_transport_zenoh)
+  install(TARGETS cyber_transport_zenoh
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/cyber/plugins"
+  )
+endif()
+if(TARGET cyber_transport_iceoryx2)
+  install(TARGETS cyber_transport_iceoryx2
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/cyber/plugins"
   )
 endif()
 install(EXPORT ${TARGET_NAME}-targets
