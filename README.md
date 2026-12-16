@@ -223,6 +223,27 @@ CyberRT v11 基于 Apollo CyberRT v10.0.0 演进，在保持核心 API 兼容的
 
 > **关键结论**：在全链路零拷贝（`zc`）模式下，叠加 `120 MiB/s`（≈ `126 MB/s`）的 4 MiB 感知大帧与 Zenoh 云端遥测后，1 kHz 控制流仍保持 **0.00% 丢包、0.00% 超期（>1 ms）**，P99 仅变化 `+1.26 μs`（`63.05 μs → 64.31 μs`），实现近乎零干扰的硬隔离；而若订阅端对 4 MiB 感知帧执行 `std::string` 堆拷贝（`Reader<RawMessage>`），glibc 分配器 `mmap/munmap` 锁竞争会直接拖累控制环 P99 相对 `mixed, zc` 劣化 3.55×（`64.31 μs → 228.50 μs`）。
 
+### S10. ARM64 实体边缘板卡验证（RK3588 / Ubuntu 22.04）
+
+为验证跨平台交叉编译产物与边缘无 DDS 部署链路在真实嵌入式板卡上的可用性与性能表现，使用 `aarch64-linux-gnu-g++ 11.4.0` + Ubuntu 22.04 `arm64` sysroot 交叉编译 `edge-no-dds`（`CYBER_ENABLE_DDS=OFF`，`Release`）并通过 `cmake --install` 整包部署至 RK3588 实体硬件验证：
+
+- **实机环境**：RK3588（`aarch64`，8 核 ARMv8，3.8 GiB RAM，`ulimit -l 64 MiB`，`ulimit -r 0`），Ubuntu 22.04.3 LTS（`jammy`），内核 `Linux 5.10.157 SMP PREEMPT`。
+- **部署与测试覆盖（22 / 22 套全部通过）**：
+  - `setup.bash` 在 `bash -euo pipefail` 严格模式下正常生效并自动配置 `CYBER_PATH` 与 `CYBER_ZENOH_PLUGIN_PATH`；`mainboard`、`cyber_monitor`、`cyber_recorder`、`cyber_v11_ctl` 通过 `$ORIGIN/../lib:$ORIGIN/../lib/cyber/plugins` RPATH 零缺失链接运行。
+  - **22 / 22** 核心测试套件实机全部通过，覆盖 SHM Arena 安全（含 Protobuf 3.12 `< 3.15` 兼容）、Futex `SIGKILL` 僵尸写锁自愈、4 MiB `LoanedMessage`、ABI v2 插件 `dlopen`、DMA-BUF `ExtHandle`、`RtTimer`、ARM64 绑核调度、`swap_aarch64.S` 协程切换、MCAP 录制回放、POD 零反序列化、三路隔离、混沌恢复、时钟同步、ACL 安全策略、Lifecycle + Watchdog、QoS、V11 Monitor、Metrics 导出、多传感器同步器、`cyber_v11_ctl` 与 E2E 系统测试（注：该轮交叉编译未链接外部 Rust/C 原生 `zenoh-c` / `iceoryx2-cxx`，对应 4 条子用例按预期自动 skip，走 ABI v2 插件与回退路径）。
+- **实机基准数据**：
+
+| 基准项 | 负载规格 | P50 (μs) | P99 (μs) | 对比 / 备注 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`LoanedMessage` SHM 零拷贝** | 4 MiB（200 帧） | **1** | **15** | `cyber_transport_loaned_message_test` |
+| **POD 零反序列化（`iceoryx2` 插件）** | 4 KB（500 帧） | **0.88** | **1.17** | vs Protobuf `1.46 / 4.67 μs`（**1.67×** 提速） |
+| **POD 零反序列化（`iceoryx2` 插件）** | 64 KB（500 帧） | **3.50** | **3.79** | vs Protobuf `12.54 / 60.67 μs`（**3.58×**，P99 降 **16.0×**） |
+| **POD 零反序列化（`iceoryx2` 插件）** | 1 MiB（166 帧） | **75.54** | **93.62** | vs Protobuf `337.46 / 928.38 μs`（**4.47×**，P99 降 **9.9×**） |
+| **端到端 `intra`（`cyber_v11_bench`）** | 64 KB（500 帧） | **79** | **207** | min `14 μs`，avg `82.14 μs`，RSS `17.5 MiB` |
+| **端到端 `shm`（`cyber_v11_bench`）** | 64 KB（200 帧） | **111** | **191** | min `28 μs`，avg `100.60 μs`，max `196 μs`，RSS `17.5 MiB` |
+
+> **精简 ARM64 rootfs 部署提示**：若目标板卡未预装 `libglog`、`libgflags`、`libprotobuf`、`libtinyxml2`、`libunwind` 或 `libatomic1`，可将对应 `aarch64-linux-gnu` `.so` 随包置于 `<prefix>/lib/`，借助已配置的相对 RPATH 即可免安装直接运行。
+
 ### 工程选型建议与已知局限
 - **单机硬实时控制 + 大点云零拷贝**：首选 `v11_edge`（`ShmLoanChannel` 零拷贝 + 最低 2.80 ms 启动）或 `v11_iceoryx2` 插件（最低 208 μs 闭环 RTT、0% 干扰 Miss、仅 2 线程）。
 - **跨机 / 无线弱网 / 云边协同 / 低频或 1 MB 级大帧流**：启用 `v11_zenoh` 插件，既可避开 FastDDS 多播发现风暴，也在 ≤ 200 Hz 低频和 1 MB @ 30–60 Hz 大帧场景下提供更低 CPU 与延迟（> 100 MB/s 连续大帧建议将 `shm_pool_mb` 调至 `128–256`）。
