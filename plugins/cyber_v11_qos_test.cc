@@ -586,6 +586,640 @@ TEST(CyberV11QosTest, ReentrantUnsubscribeInsideQosEventCallback) {
                           [&] { return unsubscribed; }));
 }
 
+
+TEST(CyberV11QosTest, MergeChannelQosNeverDowngradesContract) {
+  TransportQos rel_tl;
+  rel_tl.reliability = QosReliability::kReliable;
+  rel_tl.durability = QosDurability::kTransientLocal;
+  rel_tl.depth = 4;
+  rel_tl.deadline_ms = 50;
+  rel_tl.liveliness_lease_ms = 200;
+
+  TransportQos be_vol;
+  be_vol.reliability = QosReliability::kBestEffort;
+  be_vol.durability = QosDurability::kVolatile;
+  be_vol.depth = 1;
+  be_vol.deadline_ms = 0;
+  be_vol.liveliness_lease_ms = 80;
+
+  const TransportQos m1 = MergeChannelQos(rel_tl, be_vol);
+  EXPECT_EQ(m1.reliability, QosReliability::kReliable);
+  EXPECT_EQ(m1.durability, QosDurability::kTransientLocal);
+  EXPECT_EQ(m1.EffectiveDepth(), 4u);
+  EXPECT_EQ(m1.deadline_ms, 50u);
+  EXPECT_EQ(m1.liveliness_lease_ms, 80u);
+
+  const TransportQos m2 = MergeChannelQos(be_vol, rel_tl);
+  EXPECT_EQ(m2.reliability, QosReliability::kReliable);
+  EXPECT_EQ(m2.durability, QosDurability::kTransientLocal);
+  EXPECT_EQ(m2.EffectiveDepth(), 4u);
+  EXPECT_EQ(m2.deadline_ms, 50u);
+  EXPECT_EQ(m2.liveliness_lease_ms, 80u);
+
+  TransportQos be_only = MergeChannelQos(be_vol, be_vol);
+  EXPECT_EQ(be_only.reliability, QosReliability::kBestEffort);
+  EXPECT_EQ(be_only.durability, QosDurability::kVolatile);
+
+  TransportQos sys_def;
+  sys_def.reliability = QosReliability::kSystemDefault;
+  sys_def.durability = QosDurability::kSystemDefault;
+  sys_def.history = QosHistory::kSystemDefault;
+  sys_def.depth = 0;
+  const TransportQos m_sys = MergeChannelQos(sys_def, be_vol);
+  EXPECT_EQ(m_sys.reliability, QosReliability::kReliable);
+  EXPECT_EQ(m_sys.EffectiveDepth(), TransportQos::kMinDepth);
+
+  TransportQos keep_all;
+  keep_all.history = QosHistory::kKeepAll;
+  keep_all.depth = 2;
+  const TransportQos m_ka = MergeChannelQos(be_vol, keep_all);
+  EXPECT_EQ(m_ka.history, QosHistory::kKeepAll);
+  EXPECT_EQ(m_ka.EffectiveDepth(), TransportQos::kMaxDepth);
+}
+
+namespace {
+
+struct ScopedRouterPub {
+  HybridTransportRouter* router = nullptr;
+  std::string channel;
+  TransportBackendPtr backend;
+  bool active = false;
+  ~ScopedRouterPub() {
+    if (active && router) {
+      router->ReleasePublisher(channel, backend);
+    }
+  }
+};
+
+struct ScopedRouterSub {
+  HybridTransportRouter* router = nullptr;
+  uint64_t id = 0;
+  ~ScopedRouterSub() {
+    if (id > 0 && router) {
+      router->UnsubscribeScoped(id);
+    }
+  }
+};
+
+struct StallState {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool entered_cb = false;
+  bool release_cb = false;
+  std::vector<std::string> rx;
+  ~StallState() {
+    std::lock_guard<std::mutex> lk(mu);
+    release_cb = true;
+    cv.notify_all();
+  }
+};
+
+void VerifyOrderIndependentLatchOnBackend(const TransportBackendPtr& backend,
+                                          const std::string& tag) {
+  auto* router = HybridTransportRouter::Global();
+  const std::string pid_s = std::to_string(static_cast<int>(getpid()));
+
+  // Scenario A & B: Publisher publishes 4 messages first, VOLATILE sub joins 1st,
+  // TRANSIENT_LOCAL(depth=4) sub joins 2nd, live msg 5 arrives, then shallow
+  // TRANSIENT_LOCAL(depth=1) joins 3rd and deep TRANSIENT_LOCAL(depth=4) joins
+  // 4th.
+  {
+    const std::string ch = "/v11/qos/p1_8_order_a_" + tag + "_" + pid_s;
+    TransportQos pub_qos;
+    pub_qos.durability = QosDurability::kTransientLocal;
+    pub_qos.reliability = QosReliability::kReliable;
+    pub_qos.depth = 4;
+    ASSERT_TRUE(router->ConfigurePublisher(ch, pub_qos, backend));
+
+    for (int i = 1; i <= 4; ++i) {
+      std::string payload = tag + "_m" + std::to_string(i);
+      MessageInfo info;
+      info.set_seq_num(static_cast<uint64_t>(i));
+      ASSERT_TRUE(router->PublishOnBackend(backend, ch, payload.data(),
+                                           payload.size(), info));
+    }
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> vol_rx;
+    std::vector<std::string> tl_rx;
+
+    // 1st subscriber: VOLATILE -> must NOT receive historical m1..m4.
+    TransportQos vol_qos;
+    vol_qos.durability = QosDurability::kVolatile;
+    vol_qos.depth = 1;
+    uint64_t s_vol = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          vol_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        vol_qos, nullptr, backend);
+    ASSERT_GT(s_vol, 0u);
+
+    // Give async subscriber worker a brief moment to verify no history leaked.
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      EXPECT_TRUE(vol_rx.empty()) << "VOLATILE sub leaked history on " << tag;
+    }
+
+    // 2nd subscriber: TRANSIENT_LOCAL(depth=4) -> must receive m1..m4.
+    TransportQos tl4_qos;
+    tl4_qos.durability = QosDurability::kTransientLocal;
+    tl4_qos.depth = 4;
+    uint64_t s_tl = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          tl_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        tl4_qos, nullptr, backend);
+    ASSERT_GT(s_tl, 0u);
+
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                              [&] { return tl_rx.size() >= 4u; }))
+          << "TRANSIENT_LOCAL sub after VOLATILE missed latch on " << tag;
+      ASSERT_EQ(tl_rx.size(), 4u);
+      EXPECT_EQ(tl_rx[0], tag + "_m1");
+      EXPECT_EQ(tl_rx[1], tag + "_m2");
+      EXPECT_EQ(tl_rx[2], tag + "_m3");
+      EXPECT_EQ(tl_rx[3], tag + "_m4");
+      EXPECT_TRUE(vol_rx.empty()) << "VOLATILE sub received replay on " << tag;
+    }
+
+    // Live message 5 -> both VOLATILE and TRANSIENT_LOCAL receive m5.
+    {
+      std::string p5 = tag + "_m5";
+      MessageInfo info;
+      info.set_seq_num(5);
+      ASSERT_TRUE(
+          router->PublishOnBackend(backend, ch, p5.data(), p5.size(), info));
+    }
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000), [&] {
+        return vol_rx.size() >= 1u && tl_rx.size() >= 5u;
+      }));
+      EXPECT_EQ(vol_rx.size(), 1u);
+      EXPECT_EQ(vol_rx[0], tag + "_m5");
+      EXPECT_EQ(tl_rx.size(), 5u);
+      EXPECT_EQ(tl_rx[4], tag + "_m5");
+    }
+
+    // 3rd subscriber: shallow TRANSIENT_LOCAL(depth=1) -> gets [m5].
+    std::vector<std::string> shallow_rx;
+    TransportQos tl1_qos;
+    tl1_qos.durability = QosDurability::kTransientLocal;
+    tl1_qos.depth = 1;
+    uint64_t s_shallow = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          shallow_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        tl1_qos, nullptr, backend);
+    ASSERT_GT(s_shallow, 0u);
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                              [&] { return shallow_rx.size() >= 1u; }));
+      ASSERT_EQ(shallow_rx.size(), 1u);
+      EXPECT_EQ(shallow_rx[0], tag + "_m5");
+    }
+
+    // 4th subscriber: deep TRANSIENT_LOCAL(depth=4) -> gets [m2, m3, m4, m5].
+    std::vector<std::string> deep_rx;
+    uint64_t s_deep = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          deep_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        tl4_qos, nullptr, backend);
+    ASSERT_GT(s_deep, 0u);
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                              [&] { return deep_rx.size() >= 4u; }));
+      ASSERT_EQ(deep_rx.size(), 4u);
+      EXPECT_EQ(deep_rx[0], tag + "_m2");
+      EXPECT_EQ(deep_rx[1], tag + "_m3");
+      EXPECT_EQ(deep_rx[2], tag + "_m4");
+      EXPECT_EQ(deep_rx[3], tag + "_m5");
+    }
+
+    router->UnsubscribeScoped(s_deep);
+    router->UnsubscribeScoped(s_shallow);
+    router->UnsubscribeScoped(s_tl);
+    router->UnsubscribeScoped(s_vol);
+    router->ReleasePublisher(ch, backend);
+  }
+
+  // Scenario C: VOLATILE subscriber subscribes BEFORE any publisher exists,
+  // then TRANSIENT_LOCAL publisher configures & publishes k1..k3, then late
+  // TRANSIENT_LOCAL subscriber joins and must receive k1..k3.
+  {
+    const std::string ch = "/v11/qos/p1_8_order_c_" + tag + "_" + pid_s;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> vol_rx;
+    std::vector<std::string> late_tl_rx;
+
+    TransportQos vol_qos;
+    vol_qos.durability = QosDurability::kVolatile;
+    uint64_t s_vol = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          vol_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        vol_qos, nullptr, backend);
+    ASSERT_GT(s_vol, 0u);
+
+    TransportQos pub_qos;
+    pub_qos.durability = QosDurability::kTransientLocal;
+    pub_qos.depth = 3;
+    ASSERT_TRUE(router->ConfigurePublisher(ch, pub_qos, backend));
+
+    for (int i = 1; i <= 3; ++i) {
+      std::string p = tag + "_k" + std::to_string(i);
+      MessageInfo info;
+      info.set_seq_num(static_cast<uint64_t>(i));
+      ASSERT_TRUE(
+          router->PublishOnBackend(backend, ch, p.data(), p.size(), info));
+    }
+
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                              [&] { return vol_rx.size() >= 3u; }));
+    }
+
+    TransportQos tl3_qos;
+    tl3_qos.durability = QosDurability::kTransientLocal;
+    tl3_qos.depth = 3;
+    uint64_t s_tl = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          late_tl_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        tl3_qos, nullptr, backend);
+    ASSERT_GT(s_tl, 0u);
+
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                              [&] { return late_tl_rx.size() >= 3u; }));
+      ASSERT_EQ(late_tl_rx.size(), 3u);
+      EXPECT_EQ(late_tl_rx[0], tag + "_k1");
+      EXPECT_EQ(late_tl_rx[1], tag + "_k2");
+      EXPECT_EQ(late_tl_rx[2], tag + "_k3");
+    }
+
+    router->UnsubscribeScoped(s_tl);
+    router->UnsubscribeScoped(s_vol);
+    router->ReleasePublisher(ch, backend);
+  }
+}
+
+}  // namespace
+
+TEST(CyberV11QosTest, P1_8_OrderIndependentLatchLocal) {
+  auto local_backend = TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local_backend, nullptr);
+  VerifyOrderIndependentLatchOnBackend(local_backend, "local");
+}
+
+TEST(CyberV11QosTest, P1_8_OrderIndependentLatchZenoh) {
+#ifdef CYBER_ZENOH_PLUGIN_PATH
+  ScopedPluginUnload unload_guard;
+  auto* reg = TransportRegistry::Instance();
+  std::string name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &name, true));
+  auto zb = reg->GetBackend("zenoh");
+  ASSERT_NE(zb, nullptr);
+  ASSERT_TRUE(zb->Init());
+  VerifyOrderIndependentLatchOnBackend(zb, "zenoh");
+  zb.reset();
+#else
+  GTEST_SKIP() << "CYBER_ZENOH_PLUGIN_PATH not defined";
+#endif
+}
+
+TEST(CyberV11QosTest, P1_8_OrderIndependentLatchIceoryx2) {
+#ifdef CYBER_ICEORYX2_PLUGIN_PATH
+  ScopedPluginUnload unload_guard;
+  auto* reg = TransportRegistry::Instance();
+  std::string name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &name, true));
+  auto iox = reg->GetBackend("iceoryx2");
+  ASSERT_NE(iox, nullptr);
+  ASSERT_TRUE(iox->Init());
+  VerifyOrderIndependentLatchOnBackend(iox, "iox2");
+  iox.reset();
+#else
+  GTEST_SKIP() << "CYBER_ICEORYX2_PLUGIN_PATH not defined";
+#endif
+}
+
+TEST(CyberV11QosTest, P1_9_Iceoryx2ReliableVsBestEffortSemantics) {
+#if defined(CYBER_ICEORYX2_PLUGIN_PATH) && defined(CYBER_TEST_NATIVE_ICEORYX2)
+  ScopedPluginUnload unload_guard;
+  auto* reg = TransportRegistry::Instance();
+  std::string name;
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH, &name, true));
+  auto iox = reg->GetBackend("iceoryx2");
+  ASSERT_NE(iox, nullptr);
+  ASSERT_TRUE(iox->Init("buffer_size=4;reliable_timeout_ms=80"));
+
+  auto* router = HybridTransportRouter::Global();
+  const std::string pid_s = std::to_string(static_cast<int>(getpid()));
+
+  // Subtest A: BEST_EFFORT permits safe overflow -> all 12 publishes succeed
+  // immediately even while the subscriber callback is stalled.
+  {
+    const std::string ch = "/v11/qos/p1_9_be_" + pid_s;
+    TransportQos be_qos;
+    be_qos.reliability = QosReliability::kBestEffort;
+    be_qos.durability = QosDurability::kVolatile;
+    be_qos.depth = 4;
+    ASSERT_TRUE(router->ConfigurePublisher(ch, be_qos, iox));
+    ScopedRouterPub pub_guard{router, ch, iox, true};
+
+    auto st = std::make_shared<StallState>();
+    ScopedRouterSub sub_guard{router, 0};
+    sub_guard.id = router->SubscribeScoped(
+        ch,
+        [st](const void* d, size_t n, const MessageInfo&) {
+          std::unique_lock<std::mutex> lk(st->mu);
+          st->rx.emplace_back(static_cast<const char*>(d), n);
+          if (!st->entered_cb) {
+            st->entered_cb = true;
+            st->cv.notify_all();
+            st->cv.wait_for(lk, std::chrono::milliseconds(3000),
+                            [&] { return st->release_cb; });
+          }
+          st->cv.notify_all();
+        },
+        be_qos, nullptr, iox);
+    ASSERT_GT(sub_guard.id, 0u);
+
+    // Send 1st frame to park the subscriber worker inside the callback.
+    {
+      MessageInfo info;
+      info.set_seq_num(1);
+      ASSERT_TRUE(router->PublishOnBackend(iox, ch, "be_1", 4, info));
+      std::unique_lock<std::mutex> lk(st->mu);
+      ASSERT_TRUE(st->cv.wait_for(lk, std::chrono::milliseconds(2000),
+                                  [&] { return st->entered_cb; }));
+    }
+
+    // Burst 11 more frames exceeding buffer_size=4: BEST_EFFORT must never
+    // fail or block on overflow.
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 2; i <= 12; ++i) {
+      std::string p = "be_" + std::to_string(i);
+      MessageInfo info;
+      info.set_seq_num(static_cast<uint64_t>(i));
+      EXPECT_TRUE(router->PublishOnBackend(iox, ch, p.data(), p.size(), info));
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 500);
+
+    {
+      std::lock_guard<std::mutex> lk(st->mu);
+      st->release_cb = true;
+    }
+    st->cv.notify_all();
+    {
+      std::unique_lock<std::mutex> lk(st->mu);
+      ASSERT_TRUE(st->cv.wait_for(lk, std::chrono::milliseconds(2000), [&] {
+        return !st->rx.empty() && st->rx.back() == "be_12";
+      }));
+      // Safe overflow dropped intermediate unread frames (buffer_size=4).
+      EXPECT_LT(st->rx.size(), 12u);
+    }
+  }
+
+  // Subtest B: RELIABLE + TRANSIENT_LOCAL disables safe overflow -> never
+  // silently overwrites unread samples; returns false boundedly when buffer is
+  // full, rejected sample is NOT latched, and accepted samples match 1:1.
+  {
+    const std::string ch = "/v11/qos/p1_9_rel_" + pid_s;
+    TransportQos rel_qos;
+    rel_qos.reliability = QosReliability::kReliable;
+    rel_qos.durability = QosDurability::kTransientLocal;
+    rel_qos.depth = 4;
+    ASSERT_TRUE(router->ConfigurePublisher(ch, rel_qos, iox));
+    ScopedRouterPub pub_guard{router, ch, iox, true};
+
+    auto st = std::make_shared<StallState>();
+    ScopedRouterSub sub_guard{router, 0};
+    sub_guard.id = router->SubscribeScoped(
+        ch,
+        [st](const void* d, size_t n, const MessageInfo&) {
+          std::unique_lock<std::mutex> lk(st->mu);
+          st->rx.emplace_back(static_cast<const char*>(d), n);
+          if (!st->entered_cb) {
+            st->entered_cb = true;
+            st->cv.notify_all();
+            st->cv.wait_for(lk, std::chrono::milliseconds(3000),
+                            [&] { return st->release_cb; });
+          }
+          st->cv.notify_all();
+        },
+        rel_qos, nullptr, iox);
+    ASSERT_GT(sub_guard.id, 0u);
+
+    // Park subscriber worker on 1st sample.
+    std::vector<std::string> accepted;
+    {
+      MessageInfo info;
+      info.set_seq_num(1);
+      ASSERT_TRUE(router->PublishOnBackend(iox, ch, "rel_1", 5, info));
+      accepted.push_back("rel_1");
+      std::unique_lock<std::mutex> lk(st->mu);
+      ASSERT_TRUE(st->cv.wait_for(lk, std::chrono::milliseconds(2000),
+                                  [&] { return st->entered_cb; }));
+    }
+
+    // Publish until backpressure rejects a sample (bounded by ~80ms timeout).
+    bool saw_backpressure_failure = false;
+    for (int i = 2; i <= 12; ++i) {
+      std::string p = "rel_" + std::to_string(i);
+      MessageInfo info;
+      info.set_seq_num(static_cast<uint64_t>(i));
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok =
+          router->PublishOnBackend(iox, ch, p.data(), p.size(), info);
+      const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+      if (ok) {
+        accepted.push_back(p);
+      } else {
+        saw_backpressure_failure = true;
+        EXPECT_GE(dt_ms, 50);
+        EXPECT_LT(dt_ms, 2000);
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_backpressure_failure)
+        << "RELIABLE publisher must reject rather than silently overwrite";
+
+    {
+      std::lock_guard<std::mutex> lk(st->mu);
+      st->release_cb = true;
+    }
+    st->cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lk(st->mu);
+      ASSERT_TRUE(st->cv.wait_for(lk, std::chrono::milliseconds(2000), [&] {
+        return st->rx.size() >= accepted.size();
+      }));
+      EXPECT_EQ(st->rx, accepted);
+    }
+
+    // Verify rejected sample was NOT recorded into latch cache.
+    std::vector<std::string> late_rx;
+    std::mutex lmu;
+    std::condition_variable lcv;
+    ScopedRouterSub late_guard{router, 0};
+    late_guard.id = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(lmu);
+          late_rx.emplace_back(static_cast<const char*>(d), n);
+          lcv.notify_all();
+        },
+        rel_qos, nullptr, iox);
+    ASSERT_GT(late_guard.id, 0u);
+    {
+      std::unique_lock<std::mutex> lk(lmu);
+      const size_t expected_latch = std::min<size_t>(accepted.size(), 4u);
+      ASSERT_TRUE(lcv.wait_for(lk, std::chrono::milliseconds(2000),
+                               [&] { return late_rx.size() >= expected_latch; }));
+      EXPECT_EQ(late_rx.size(), expected_latch);
+      EXPECT_EQ(late_rx.back(), accepted.back());
+    }
+  }
+
+  iox.reset();
+#else
+  GTEST_SKIP() << "Native iceoryx2 plugin not enabled";
+#endif
+}
+
+
+TEST(CyberV11QosTest, P1_8_PublishLoanedLatchOrderIndependent) {
+  auto* router = HybridTransportRouter::Global();
+  std::vector<std::pair<std::string, TransportBackendPtr>> backends;
+  if (auto local = TransportRegistry::Instance()->GetBackend("local")) {
+    backends.emplace_back("local", std::move(local));
+  }
+#ifdef CYBER_ZENOH_PLUGIN_PATH
+  ScopedPluginUnload unload_guard;
+  {
+    std::string name;
+    if (TransportRegistry::Instance()->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH,
+                                                  &name, true)) {
+      if (auto zb = TransportRegistry::Instance()->GetBackend("zenoh")) {
+        if (zb->Init()) backends.emplace_back("zenoh", std::move(zb));
+      }
+    }
+  }
+#endif
+#ifdef CYBER_ICEORYX2_PLUGIN_PATH
+  {
+    std::string name;
+    if (TransportRegistry::Instance()->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH,
+                                                  &name, true)) {
+      if (auto iox = TransportRegistry::Instance()->GetBackend("iceoryx2")) {
+        if (iox->Init()) backends.emplace_back("iceoryx2", std::move(iox));
+      }
+    }
+  }
+#endif
+
+  const std::string pid_s = std::to_string(static_cast<int>(getpid()));
+  for (const auto& [tag, backend] : backends) {
+    const std::string ch = "/v11/qos/p1_8_loaned_" + tag + "_" + pid_s;
+    TransportQos pub_qos;
+    pub_qos.durability = QosDurability::kTransientLocal;
+    pub_qos.depth = 2;
+    ASSERT_TRUE(router->ConfigurePublisher(ch, pub_qos, backend));
+    ScopedRouterPub pub_guard{router, ch, backend, true};
+
+    for (int i = 1; i <= 3; ++i) {
+      std::string msg = tag + "_loan_" + std::to_string(i);
+      LoanedBuffer buf = backend->Loan(ch, msg.size());
+      ASSERT_TRUE(buf.valid());
+      std::memcpy(buf.data(), msg.data(), msg.size());
+      MessageInfo info;
+      info.set_seq_num(static_cast<uint64_t>(i));
+      ASSERT_TRUE(router->PublishLoanedOnBackend(backend, ch, std::move(buf),
+                                                 info));
+    }
+
+    // VOLATILE first, then TRANSIENT_LOCAL second.
+    std::vector<std::string> vol_rx;
+    std::vector<std::string> tl_rx;
+    std::mutex mu;
+    std::condition_variable cv;
+    TransportQos vol_qos;
+    vol_qos.durability = QosDurability::kVolatile;
+    ScopedRouterSub s_vol{router, 0};
+    s_vol.id = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          vol_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        vol_qos, nullptr, backend);
+    ASSERT_GT(s_vol.id, 0u);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      EXPECT_TRUE(vol_rx.empty()) << tag;
+    }
+
+    ScopedRouterSub s_tl{router, 0};
+    s_tl.id = router->SubscribeScoped(
+        ch,
+        [&](const void* d, size_t n, const MessageInfo&) {
+          std::lock_guard<std::mutex> lk(mu);
+          tl_rx.emplace_back(static_cast<const char*>(d), n);
+          cv.notify_all();
+        },
+        pub_qos, nullptr, backend);
+    ASSERT_GT(s_tl.id, 0u);
+
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000),
+                            [&] { return tl_rx.size() >= 2u; }));
+    ASSERT_EQ(tl_rx.size(), 2u);
+    EXPECT_EQ(tl_rx[0], tag + "_loan_2");
+    EXPECT_EQ(tl_rx[1], tag + "_loan_3");
+  }
+  backends.clear();
+}
+
 #ifdef CYBER_TEST_NATIVE_ZENOH
 std::string g_self_exe;
 

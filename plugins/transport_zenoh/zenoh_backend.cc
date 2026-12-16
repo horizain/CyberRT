@@ -323,8 +323,8 @@ class ZenohTransportBackend final : public ITransportBackend {
     size_t shm_mb = 64;
     bool explicit_shm_mb = false;
     shm_threshold_.store(4096, std::memory_order_release);
-    express_ = true;
-    congestion_ = Z_CONGESTION_CONTROL_DROP;
+    express_ = false;
+    congestion_ = Z_CONGESTION_CONTROL_BLOCK;
     bool tls_enabled = false;
 
     if (!trimmed.empty() && trimmed.front() == '{') {
@@ -1542,17 +1542,27 @@ class ZenohTransportBackend final : public ITransportBackend {
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (state_ != LifecycleState::kRunning) return false;
-      channel_qos_[key] = qos;
+      bool rel_changed = true;
+      auto qit = channel_qos_.find(key);
+      if (qit == channel_qos_.end()) {
+        channel_qos_[key] = qos;
+      } else {
+        const TransportQos merged = MergeChannelQos(qit->second, qos);
+        rel_changed = (merged.reliability != qit->second.reliability);
+        qit->second = merged;
+      }
       ++pub_qos_refs_[key];
-      // Extract cached publisher under mtx_ and drop it outside mtx_.
-      auto pit = publishers_.find(key);
-      if (pit != publishers_.end()) {
-        if (g_zenoh_callback_depth > 0) {
-          retired_publishers_.push_back(std::move(pit->second));
-        } else {
-          dropped_pub = std::move(pit->second);
+      if (rel_changed) {
+        // Extract cached publisher under mtx_ and drop it outside mtx_.
+        auto pit = publishers_.find(key);
+        if (pit != publishers_.end()) {
+          if (g_zenoh_callback_depth > 0) {
+            retired_publishers_.push_back(std::move(pit->second));
+          } else {
+            dropped_pub = std::move(pit->second);
+          }
+          publishers_.erase(pit);
         }
-        publishers_.erase(pit);
       }
     }
     dropped_pub.reset();
@@ -1572,6 +1582,10 @@ class ZenohTransportBackend final : public ITransportBackend {
           need_register_queryable = true;
         }
       }
+      // Unlock lifecycle_mtx_ before RegisterService/UnregisterService since
+      // they acquire lifecycle_mtx_ internally (avoids recursive shared_lock
+      // UB & Shutdown() deadlock).
+      life_lk.unlock();
       if (need_register_queryable) {
         const std::string svc = "__latch/" + key;
         const std::string kcopy = key;
@@ -1650,10 +1664,60 @@ class ZenohTransportBackend final : public ITransportBackend {
           latch_caches_.erase(it);
         }
       }
+      life_lk.unlock();
       if (unregister_queryable) {
         UnregisterService("__latch/" + key);
       }
     }
+  }
+
+  bool ReplayLatch(const std::string& channel, const TransportQos& qos,
+                   RawMessageCallback callback) override {
+    if (!qos.IsTransientLocal() || !callback) return false;
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) return false;
+
+    std::vector<LatchSample> snap;
+    bool handled = false;
+    {
+      std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) return false;
+      std::lock_guard<std::mutex> llk(latch_mtx_);
+      auto it = latch_caches_.find(key);
+      if (it != latch_caches_.end() && it->second &&
+          !it->second->samples.empty()) {
+        handled = true;
+        const auto& samples = it->second->samples;
+        const uint32_t lim = qos.EffectiveDepth();
+        const size_t start =
+            (samples.size() > lim) ? (samples.size() - lim) : 0;
+        snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
+                    samples.end());
+      }
+    }
+    // CallService acquires lifecycle_mtx_ internally; life_lk is already
+    // released so there is no recursive shared_lock or Shutdown() deadlock.
+    if (!handled && g_zenoh_callback_depth == 0) {
+      std::string resp;
+      if (CallService("__latch/" + key, nullptr, 0, /*timeout_ms=*/200,
+                      &resp)) {
+        std::vector<LatchSample> remote;
+        if (DecodeLatchBatch(resp, &remote)) {
+          handled = true;
+          const uint32_t lim = qos.EffectiveDepth();
+          const size_t start =
+              (remote.size() > lim) ? (remote.size() - lim) : 0;
+          snap.assign(
+              std::make_move_iterator(remote.begin() +
+                                      static_cast<std::ptrdiff_t>(start)),
+              std::make_move_iterator(remote.end()));
+        }
+      }
+    }
+    for (const auto& s : snap) {
+      callback(s.payload.data(), s.payload.size(), s.info);
+    }
+    return handled;
   }
 
   bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
@@ -1665,43 +1729,7 @@ class ZenohTransportBackend final : public ITransportBackend {
       return false;
     }
     if (qos.IsTransientLocal() && cb_copy) {
-      const std::string key = NormalizeZenohKeyExpr(channel);
-      if (!key.empty()) {
-        std::vector<LatchSample> snap;
-        bool found_local = false;
-        {
-          std::lock_guard<std::mutex> llk(latch_mtx_);
-          auto it = latch_caches_.find(key);
-          if (it != latch_caches_.end() && it->second) {
-            found_local = true;
-            const auto& samples = it->second->samples;
-            const uint32_t lim = qos.EffectiveDepth();
-            const size_t start =
-                (samples.size() > lim) ? (samples.size() - lim) : 0;
-            snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
-                        samples.end());
-          }
-        }
-        if (!found_local && g_zenoh_callback_depth == 0) {
-          std::string resp;
-          if (CallService("__latch/" + key, nullptr, 0, /*timeout_ms=*/200,
-                          &resp)) {
-            std::vector<LatchSample> remote;
-            if (DecodeLatchBatch(resp, &remote)) {
-              const uint32_t lim = qos.EffectiveDepth();
-              const size_t start =
-                  (remote.size() > lim) ? (remote.size() - lim) : 0;
-              snap.assign(
-                  std::make_move_iterator(remote.begin() +
-                                          static_cast<std::ptrdiff_t>(start)),
-                  std::make_move_iterator(remote.end()));
-            }
-          }
-        }
-        for (const auto& s : snap) {
-          cb_copy(s.payload.data(), s.payload.size(), s.info);
-        }
-      }
+      (void)ReplayLatch(channel, qos, std::move(cb_copy));
     }
     return true;
   }
@@ -1929,6 +1957,33 @@ class ZenohTransportBackend final : public ITransportBackend {
     latch_caches_.erase(key);
   }
 
+  bool ReplayLatch(const std::string& channel, const TransportQos& qos,
+                   RawMessageCallback callback) override {
+    if (!qos.IsTransientLocal() || !callback) return false;
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) return false;
+    std::vector<LatchSample> snap;
+    bool handled = false;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) return false;
+      auto it = latch_caches_.find(key);
+      if (it != latch_caches_.end() && it->second) {
+        handled = true;
+        const auto& samples = it->second->samples;
+        const uint32_t lim = qos.EffectiveDepth();
+        const size_t start =
+            (samples.size() > lim) ? (samples.size() - lim) : 0;
+        snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
+                    samples.end());
+      }
+    }
+    for (const auto& s : snap) {
+      callback(s.payload.data(), s.payload.size(), s.info);
+    }
+    return handled;
+  }
+
   bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
                         RawMessageCallback callback,
                         QosEventCallback /*event_cb*/ = nullptr) override {
@@ -1936,23 +1991,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     auto cb_copy = qos.IsTransientLocal() ? callback : nullptr;
     if (!Subscribe(channel, std::move(callback))) return false;
     if (qos.IsTransientLocal() && cb_copy) {
-      const std::string key = NormalizeZenohKeyExpr(channel);
-      std::vector<LatchSample> snap;
-      {
-        std::lock_guard<std::mutex> lk(mtx_);
-        auto it = latch_caches_.find(key);
-        if (it != latch_caches_.end() && it->second) {
-          const auto& samples = it->second->samples;
-          const uint32_t lim = qos.EffectiveDepth();
-          const size_t start =
-              (samples.size() > lim) ? (samples.size() - lim) : 0;
-          snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
-                      samples.end());
-        }
-      }
-      for (const auto& s : snap) {
-        cb_copy(s.payload.data(), s.payload.size(), s.info);
-      }
+      (void)ReplayLatch(channel, qos, std::move(cb_copy));
     }
     return true;
   }

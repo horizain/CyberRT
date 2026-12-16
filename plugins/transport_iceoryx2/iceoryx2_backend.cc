@@ -157,6 +157,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     max_subs_ = 4;
     wait_ms_ = 5;
     spin_us_ = 0;
+    reliable_timeout_ms_ = 200;
 
     std::string normalized = Trim(config);
     std::stringstream ss(normalized);
@@ -185,6 +186,9 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
         wait_ms_ = std::max<uint64_t>(1, std::min<uint64_t>(1000, parsed));
       } else if (k == "spin_us") {
         spin_us_ = std::min<uint64_t>(5000, parsed);
+      } else if (k == "reliable_timeout_ms") {
+        reliable_timeout_ms_ =
+            std::max<uint64_t>(1, std::min<uint64_t>(30000, parsed));
       }
     }
 
@@ -217,6 +221,10 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       pubs.swap(publishers_);
       channel_qos_.clear();
       pub_qos_refs_.clear();
+      {
+        std::lock_guard<std::mutex> llk(latch_mtx_);
+        latch_caches_.clear();
+      }
       subs.swap(subscribers_);
     }
 
@@ -263,33 +271,10 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       if (it != publishers_.end()) {
         entry = it->second;
       } else {
-        auto pubsub_svc = OpenOrCreatePubSubService(key);
-        if (!pubsub_svc.has_value()) {
+        entry = CreatePublisherEntryLocked(key, static_cast<uint64_t>(size));
+        if (!entry) {
           return false;
         }
-        const uint64_t hint =
-            std::max<uint64_t>(initial_slice_hint_, static_cast<uint64_t>(size));
-        auto pub =
-            pubsub_svc->publisher_builder()
-                .initial_max_slice_len(hint)
-                .max_loaned_samples(kMaxLoanedSamples)
-                .allocation_strategy(iox2::AllocationStrategy::BestFit)
-                .create();
-        if (!pub.has_value()) {
-          return false;
-        }
-
-        auto evt_svc = OpenOrCreateEventService(key);
-        if (!evt_svc.has_value()) {
-          return false;
-        }
-        auto notifier = evt_svc->notifier_builder().create();
-        if (!notifier.has_value()) {
-          return false;
-        }
-
-        entry = std::make_shared<PubEntry>(std::move(pub.value()),
-                                           std::move(notifier.value()));
         publishers_.emplace(key, entry);
       }
     }
@@ -329,9 +314,11 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
 
     auto send_res = iox2::send(iox2::assume_init(std::move(sample)));
     if (!send_res.has_value()) {
+      (void)entry->notifier->notify();
       return false;
     }
-    (void)entry->notifier.notify();
+    RecordNativeLatch(key, data, size, info);
+    (void)entry->notifier->notify();
     return true;
   }
 
@@ -365,31 +352,10 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       if (it != publishers_.end()) {
         entry = it->second;
       } else {
-        auto pubsub_svc = OpenOrCreatePubSubService(key);
-        if (!pubsub_svc.has_value()) {
+        entry = CreatePublisherEntryLocked(key, static_cast<uint64_t>(size));
+        if (!entry) {
           return LoanedBuffer{};
         }
-        const uint64_t hint =
-            std::max<uint64_t>(initial_slice_hint_, static_cast<uint64_t>(size));
-        auto pub =
-            pubsub_svc->publisher_builder()
-                .initial_max_slice_len(hint)
-                .max_loaned_samples(kMaxLoanedSamples)
-                .allocation_strategy(iox2::AllocationStrategy::BestFit)
-                .create();
-        if (!pub.has_value()) {
-          return LoanedBuffer{};
-        }
-        auto evt_svc = OpenOrCreateEventService(key);
-        if (!evt_svc.has_value()) {
-          return LoanedBuffer{};
-        }
-        auto notifier = evt_svc->notifier_builder().create();
-        if (!notifier.has_value()) {
-          return LoanedBuffer{};
-        }
-        entry = std::make_shared<PubEntry>(std::move(pub.value()),
-                                           std::move(notifier.value()));
         publishers_.emplace(key, entry);
       }
     }
@@ -488,6 +454,14 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
                   sizeof(hdr.meta_bytes) - hdr.meta_len);
     }
 
+    std::string latch_copy;
+    const bool need_latch =
+        HasNativeLatch(key) &&
+        logical_size <= TransportQos::kMaxLatchBytesPerChannel;
+    if (need_latch && logical_size > 0 && raw_data != nullptr) {
+      latch_copy.assign(reinterpret_cast<const char*>(raw_data), logical_size);
+    }
+
     std::lock_guard<std::mutex> pub_lk(state->pub_entry->mtx);
     auto sample = std::move(*state->sample);
     state->sample.reset();
@@ -497,9 +471,13 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       --state->pub_entry->active_loans;
     }
     if (!send_res.has_value()) {
+      (void)state->pub_entry->notifier->notify();
       return false;
     }
-    (void)state->pub_entry->notifier.notify();
+    if (need_latch) {
+      RecordNativeLatch(key, latch_copy.data(), latch_copy.size(), info);
+    }
+    (void)state->pub_entry->notifier->notify();
     return true;
   }
 
@@ -514,11 +492,72 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     }
 
     std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    std::shared_ptr<SubEntry> entry;
+    std::shared_ptr<PubEntry> local_pub;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire) || !node_) {
+        return false;
+      }
+
+      auto it = subscribers_.find(key);
+      if (it != subscribers_.end()) {
+        std::lock_guard<std::mutex> cb_lk(it->second->cb_mtx);
+        auto next = std::make_shared<CallbackList>(*it->second->callbacks);
+        next->push_back(std::move(callback));
+        it->second->callbacks = std::move(next);
+        return true;
+      }
+
+      auto pubsub_svc = OpenOrCreatePubSubService(key);
+      if (!pubsub_svc.has_value()) {
+        return false;
+      }
+      auto sub = pubsub_svc->subscriber_builder().create();
+      if (!sub.has_value()) {
+        return false;
+      }
+
+      auto evt_svc = OpenOrCreateEventService(key);
+      if (!evt_svc.has_value()) {
+        return false;
+      }
+      auto listener = evt_svc->listener_builder().create();
+      auto wake_notifier = evt_svc->notifier_builder().create();
+      if (!listener.has_value() || !wake_notifier.has_value()) {
+        return false;
+      }
+
+      auto pit = publishers_.find(key);
+      if (pit != publishers_.end()) {
+        local_pub = pit->second;
+      }
+      entry = std::make_shared<SubEntry>(
+          node_, std::move(sub.value()), std::move(listener.value()),
+          std::move(wake_notifier.value()), wait_ms_, spin_us_);
+    }
+
+    // If an in-process publisher already exists on this channel, flush its
+    // service-level history buffer into this fresh subscriber and discard those
+    // pre-subscription samples before starting the worker thread. In-process
+    // TRANSIENT_LOCAL replay is served deterministically from latch_caches_ via
+    // ReplayLatch(), so VOLATILE subscribers never receive pre-existing history
+    // and TRANSIENT_LOCAL subscribers never receive duplicates.
+    if (local_pub) {
+      std::lock_guard<std::mutex> plk(local_pub->mtx);
+      (void)local_pub->publisher.update_connections();
+      for (;;) {
+        auto rx = entry->subscriber.receive();
+        if (!rx.has_value() || !rx->has_value()) {
+          break;
+        }
+      }
+    }
+
     std::lock_guard<std::mutex> lk(mtx_);
     if (!initialized_.load(std::memory_order_acquire) || !node_) {
       return false;
     }
-
     auto it = subscribers_.find(key);
     if (it != subscribers_.end()) {
       std::lock_guard<std::mutex> cb_lk(it->second->cb_mtx);
@@ -528,28 +567,6 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       return true;
     }
 
-    auto pubsub_svc = OpenOrCreatePubSubService(key);
-    if (!pubsub_svc.has_value()) {
-      return false;
-    }
-    auto sub = pubsub_svc->subscriber_builder().create();
-    if (!sub.has_value()) {
-      return false;
-    }
-
-    auto evt_svc = OpenOrCreateEventService(key);
-    if (!evt_svc.has_value()) {
-      return false;
-    }
-    auto listener = evt_svc->listener_builder().create();
-    auto wake_notifier = evt_svc->notifier_builder().create();
-    if (!listener.has_value() || !wake_notifier.has_value()) {
-      return false;
-    }
-
-    auto entry = std::make_shared<SubEntry>(
-        node_, std::move(sub.value()), std::move(listener.value()),
-        std::move(wake_notifier.value()), wait_ms_, spin_us_);
     auto init_cbs = std::make_shared<CallbackList>();
     init_cbs->push_back(std::move(callback));
     entry->callbacks = std::move(init_cbs);
@@ -677,15 +694,30 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
 
   static constexpr size_t kMaxLoanedSamples = 16;
 
+  struct Iox2LatchSample {
+    std::string payload;
+    MessageInfo info;
+  };
+
+  struct Iox2LatchCache {
+    uint32_t max_depth = 1;
+    size_t total_bytes = 0;
+    std::deque<Iox2LatchSample> samples;
+  };
+
   struct PubEntry {
-    PubEntry(Iox2Publisher&& p, iox2::Notifier<iox2::ServiceType::Ipc>&& n)
-        : publisher(std::move(p)),
-          notifier(std::move(n)),
+    PubEntry(std::shared_ptr<iox2::Notifier<iox2::ServiceType::Ipc>> n,
+             std::unique_ptr<iox2::BackpressureHandler> bp, Iox2Publisher&& p)
+        : notifier(std::move(n)),
+          backpressure_handler(std::move(bp)),
+          publisher(std::move(p)),
           max_loaned_samples(std::max<size_t>(
               1, static_cast<size_t>(publisher.max_loaned_samples()))) {}
     std::mutex mtx;
+    // Declared BEFORE publisher so publisher is destroyed before handler/notifier.
+    std::shared_ptr<iox2::Notifier<iox2::ServiceType::Ipc>> notifier;
+    std::unique_ptr<iox2::BackpressureHandler> backpressure_handler;
     Iox2Publisher publisher;
-    iox2::Notifier<iox2::ServiceType::Ipc> notifier;
     size_t active_loans = 0;
     size_t max_loaned_samples = kMaxLoanedSamples;
   };
@@ -757,8 +789,15 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
 
     size_t eff_buf = buffer_size_;
     size_t eff_hist = 0;
+    bool safe_overflow = false;  // Default RELIABLE: never silently overwrite.
     auto qit = channel_qos_.find(key);
     if (qit != channel_qos_.end()) {
+      // Only enable service-level safe overflow when a publisher explicitly
+      // configured BEST_EFFORT, so a BEST_EFFORT subscriber joining first
+      // cannot silently downgrade a subsequent RELIABLE publisher.
+      if (pub_qos_refs_.find(key) != pub_qos_refs_.end()) {
+        safe_overflow = qit->second.IsBestEffort();
+      }
       const size_t d = std::min<size_t>(qit->second.EffectiveDepth(), 64);
       eff_buf = std::max(eff_buf, d);
       if (qit->second.IsTransientLocal()) {
@@ -772,12 +811,74 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
                        .history_size(eff_hist)
                        .max_publishers(max_pubs_)
                        .max_subscribers(max_subs_)
-                       .enable_safe_overflow(true)
+                       .enable_safe_overflow(safe_overflow)
                        .open_or_create();
     if (created.has_value()) {
       return std::move(created.value());
     }
     return std::nullopt;
+  }
+
+  std::shared_ptr<PubEntry> CreatePublisherEntryLocked(const std::string& key,
+                                                       uint64_t size_hint) {
+    auto pubsub_svc = OpenOrCreatePubSubService(key);
+    if (!pubsub_svc.has_value()) {
+      return nullptr;
+    }
+    auto evt_svc = OpenOrCreateEventService(key);
+    if (!evt_svc.has_value()) {
+      return nullptr;
+    }
+    auto notifier_res = evt_svc->notifier_builder().create();
+    if (!notifier_res.has_value()) {
+      return nullptr;
+    }
+    auto notifier = std::make_shared<iox2::Notifier<iox2::ServiceType::Ipc>>(
+        std::move(notifier_res.value()));
+
+    const uint64_t hint = std::max<uint64_t>(initial_slice_hint_, size_hint);
+    bool is_best_effort = false;
+    auto qit = channel_qos_.find(key);
+    if (qit != channel_qos_.end()) {
+      is_best_effort = qit->second.IsBestEffort();
+    }
+
+    std::unique_ptr<iox2::BackpressureHandler> bp_handler;
+    auto builder = pubsub_svc->publisher_builder()
+                       .initial_max_slice_len(hint)
+                       .max_loaned_samples(kMaxLoanedSamples)
+                       .allocation_strategy(iox2::AllocationStrategy::BestFit);
+    if (!is_best_effort) {
+      const uint64_t timeout_ms = reliable_timeout_ms_;
+      bp_handler = std::make_unique<iox2::BackpressureHandler>(
+          [this, timeout_ms, notifier](const iox2::BackpressureInfo& info)
+              -> iox2::BackpressureAction {
+            if (info.retries() == 0 || (info.retries() % 16) == 0) {
+              (void)notifier->notify();
+            }
+            if (!initialized_.load(std::memory_order_acquire) ||
+                info.elapsed_time() >=
+                    iox2::bb::Duration::from_millis(timeout_ms)) {
+              return iox2::BackpressureAction::DiscardDataAndFail;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            return iox2::BackpressureAction::Retry;
+          });
+      builder = std::move(builder).set_backpressure_handler(bp_handler.get());
+    } else {
+      // Explicit DiscardData prevents BEST_EFFORT publishers from blocking
+      // forever if attached to an existing enable_safe_overflow(false) service.
+      builder = std::move(builder).backpressure_strategy(
+          iox2::BackpressureStrategy::DiscardData);
+    }
+    auto pub = std::move(builder).create();
+    if (!pub.has_value()) {
+      return nullptr;
+    }
+
+    return std::make_shared<PubEntry>(std::move(notifier),
+                                      std::move(bp_handler),
+                                      std::move(pub.value()));
   }
 
   std::optional<Iox2EventService> OpenOrCreateEventService(
@@ -846,6 +947,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   size_t max_subs_ = 4;
   uint64_t wait_ms_ = 5;
   uint64_t spin_us_ = 0;
+  uint64_t reliable_timeout_ms_ = 200;
   std::atomic<uint64_t> lifecycle_epoch_{0};
   std::shared_ptr<iox2::Node<iox2::ServiceType::Ipc>> node_;
   std::unordered_map<std::string, std::shared_ptr<PubEntry>> publishers_;
@@ -861,12 +963,36 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (!initialized_.load(std::memory_order_acquire)) return false;
-      channel_qos_[key] = qos;
+      bool qos_changed = true;
+      auto qit = channel_qos_.find(key);
+      if (qit == channel_qos_.end() ||
+          pub_qos_refs_.find(key) == pub_qos_refs_.end()) {
+        channel_qos_[key] = qos;
+      } else {
+        const TransportQos merged = MergeChannelQos(qit->second, qos);
+        qos_changed =
+            (merged.IsBestEffort() != qit->second.IsBestEffort()) ||
+            (merged.IsTransientLocal() != qit->second.IsTransientLocal()) ||
+            (merged.EffectiveDepth() != qit->second.EffectiveDepth());
+        qit->second = merged;
+      }
       ++pub_qos_refs_[key];
-      auto pit = publishers_.find(key);
-      if (pit != publishers_.end()) {
-        dropped_pub = std::move(pit->second);
-        publishers_.erase(pit);
+      if (qos_changed) {
+        auto pit = publishers_.find(key);
+        if (pit != publishers_.end()) {
+          dropped_pub = std::move(pit->second);
+          publishers_.erase(pit);
+        }
+      }
+      if (qos.IsTransientLocal()) {
+        std::lock_guard<std::mutex> llk(latch_mtx_);
+        auto& c = latch_caches_[key];
+        if (!c) {
+          c = std::make_shared<Iox2LatchCache>();
+          c->max_depth = qos.EffectiveDepth();
+        } else {
+          c->max_depth = std::max(c->max_depth, qos.EffectiveDepth());
+        }
       }
     }
     dropped_pub.reset();
@@ -892,10 +1018,42 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
             dropped_pub = std::move(pit->second);
             publishers_.erase(pit);
           }
+          std::lock_guard<std::mutex> llk(latch_mtx_);
+          latch_caches_.erase(key);
         }
       }
     }
     dropped_pub.reset();
+  }
+
+  bool ReplayLatch(const std::string& channel, const TransportQos& qos,
+                   RawMessageCallback callback) override {
+    if (!qos.IsTransientLocal() || !callback) return false;
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return false;
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) return false;
+
+    std::vector<Iox2LatchSample> snap;
+    bool handled = false;
+    {
+      std::lock_guard<std::mutex> llk(latch_mtx_);
+      auto it = latch_caches_.find(key);
+      if (it != latch_caches_.end() && it->second) {
+        handled = true;
+        const auto& samples = it->second->samples;
+        const uint32_t lim = qos.EffectiveDepth();
+        const size_t start =
+            (samples.size() > lim) ? (samples.size() - lim) : 0;
+        snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
+                    samples.end());
+      }
+    }
+    life_lk.unlock();
+    for (const auto& s : snap) {
+      callback(s.payload.data(), s.payload.size(), s.info);
+    }
+    return handled;
   }
 
   bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
@@ -903,38 +1061,73 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
                         QosEventCallback /*event_cb*/ = nullptr) override {
     const std::string key = NormalizeIox2Key(channel);
     if (key.empty() || !callback) return false;
+    auto cb_copy = qos.IsTransientLocal() ? callback : nullptr;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (!initialized_.load(std::memory_order_acquire)) return false;
       if (channel_qos_.find(key) == channel_qos_.end()) {
         channel_qos_[key] = qos;
+      } else if (pub_qos_refs_.find(key) == pub_qos_refs_.end()) {
+        channel_qos_[key] = MergeChannelQos(channel_qos_[key], qos);
       }
     }
     if (!Subscribe(channel, std::move(callback))) {
       return false;
     }
-    if (qos.IsTransientLocal()) {
-      std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
-      std::shared_ptr<PubEntry> local_pub;
-      {
-        std::lock_guard<std::mutex> lk(mtx_);
-        auto pit = publishers_.find(key);
-        if (pit != publishers_.end()) {
-          local_pub = pit->second;
+    if (qos.IsTransientLocal() && cb_copy) {
+      if (!ReplayLatch(channel, qos, std::move(cb_copy))) {
+        std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+        std::shared_ptr<PubEntry> local_pub;
+        {
+          std::lock_guard<std::mutex> lk(mtx_);
+          auto pit = publishers_.find(key);
+          if (pit != publishers_.end()) {
+            local_pub = pit->second;
+          }
         }
-      }
-      if (local_pub) {
-        std::lock_guard<std::mutex> plk(local_pub->mtx);
-        (void)local_pub->publisher.update_connections();
-        (void)local_pub->notifier.notify();
+        if (local_pub) {
+          std::lock_guard<std::mutex> plk(local_pub->mtx);
+          (void)local_pub->publisher.update_connections();
+          (void)local_pub->notifier->notify();
+        }
       }
     }
     return true;
   }
 
  private:
+  bool HasNativeLatch(const std::string& key) const {
+    std::lock_guard<std::mutex> llk(latch_mtx_);
+    return latch_caches_.count(key) > 0;
+  }
+
+  void RecordNativeLatch(const std::string& key, const void* data, size_t size,
+                         const MessageInfo& info) {
+    if (size > TransportQos::kMaxLatchBytesPerChannel) return;
+    std::lock_guard<std::mutex> llk(latch_mtx_);
+    auto it = latch_caches_.find(key);
+    if (it == latch_caches_.end() || !it->second) return;
+    auto& c = *it->second;
+    Iox2LatchSample s;
+    if (data != nullptr && size > 0) {
+      s.payload.assign(static_cast<const char*>(data), size);
+    }
+    s.info = info;
+    c.total_bytes += s.payload.size();
+    c.samples.push_back(std::move(s));
+    while (c.samples.size() > c.max_depth ||
+           (c.samples.size() > 1 &&
+            c.total_bytes > TransportQos::kMaxLatchBytesPerChannel)) {
+      c.total_bytes -= c.samples.front().payload.size();
+      c.samples.pop_front();
+    }
+  }
+
   std::unordered_map<std::string, TransportQos> channel_qos_;
   std::unordered_map<std::string, uint32_t> pub_qos_refs_;
+  mutable std::mutex latch_mtx_;
+  std::unordered_map<std::string, std::shared_ptr<Iox2LatchCache>>
+      latch_caches_;
   std::unordered_map<std::string, std::shared_ptr<SubEntry>> subscribers_;
   std::vector<std::shared_ptr<SubEntry>> retired_subs_;
 #else
@@ -950,6 +1143,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     initialized_.store(false, std::memory_order_release);
     subscribers_.clear();
     latch_caches_.clear();
+    shim_pub_refs_.clear();
   }
 
   bool Publish(const std::string& channel, const void* data, size_t size,
@@ -1062,17 +1256,46 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     latch_caches_.erase(key);
   }
 
+  bool ReplayLatch(const std::string& channel, const TransportQos& qos,
+                   RawMessageCallback callback) override {
+    if (!qos.IsTransientLocal() || !callback) return false;
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return false;
+    std::vector<ShimLatchSample> snap;
+    bool handled = false;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) return false;
+      auto it = latch_caches_.find(key);
+      if (it != latch_caches_.end() && it->second) {
+        handled = true;
+        const auto& samples = it->second->samples;
+        const uint32_t lim = qos.EffectiveDepth();
+        const size_t start =
+            (samples.size() > lim) ? (samples.size() - lim) : 0;
+        snap.assign(samples.begin() + static_cast<std::ptrdiff_t>(start),
+                    samples.end());
+      }
+    }
+    for (const auto& s : snap) {
+      callback(s.payload.data(), s.payload.size(), s.info);
+    }
+    return handled;
+  }
+
   bool SubscribeWithQos(const std::string& channel, const TransportQos& qos,
                         RawMessageCallback callback,
                         QosEventCallback /*event_cb*/ = nullptr) override {
-    if (!callback) return false;
+    if (channel.empty() || !callback) return false;
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return false;
     auto cb_copy = qos.IsTransientLocal() ? callback : nullptr;
-    if (!Subscribe(channel, std::move(callback))) return false;
-    if (qos.IsTransientLocal() && cb_copy) {
-      const std::string key = NormalizeIox2Key(channel);
-      std::vector<ShimLatchSample> snap;
-      {
-        std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<ShimLatchSample> snap;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) return false;
+      subscribers_[key].push_back(std::move(callback));
+      if (qos.IsTransientLocal()) {
         auto it = latch_caches_.find(key);
         if (it != latch_caches_.end() && it->second) {
           const auto& samples = it->second->samples;
@@ -1083,6 +1306,8 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
                       samples.end());
         }
       }
+    }
+    if (cb_copy) {
       for (const auto& s : snap) {
         cb_copy(s.payload.data(), s.payload.size(), s.info);
       }
@@ -1097,7 +1322,6 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   };
   struct ShimLatchCache {
     uint32_t max_depth = 1;
-    uint32_t ref_count = 0;
     size_t total_bytes = 0;
     std::deque<ShimLatchSample> samples;
   };

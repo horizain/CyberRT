@@ -99,7 +99,6 @@ struct HybridTransportRouter::LatchCache {
     MessageInfo info;
   };
   uint32_t max_depth = 1;
-  uint32_t ref_count = 0;
   size_t total_bytes = 0;
   std::deque<Sample> samples;
 };
@@ -126,6 +125,8 @@ struct HybridTransportRouter::ScopedChannelEntry {
     SubscriptionId id = 0;
     RawMessageCallback cb;
     std::shared_ptr<MonitoredSub> monitor;
+    std::shared_ptr<std::atomic<bool>> alive;
+    uint32_t tl_depth = 0;
   };
 
   TransportBackendPtr backend;
@@ -295,6 +296,18 @@ bool TransportRegistry::IsV4Capable(const ITransportBackend* backend) const {
     return true;  // In-process C++ subclass compiled against current header.
   }
   return it->second >= 4;
+}
+
+bool TransportRegistry::IsV5Capable(const ITransportBackend* backend) const {
+  if (!backend) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = backend_abi_by_id_.find(backend->backend_id());
+  if (it == backend_abi_by_id_.end()) {
+    return true;  // In-process C++ subclass compiled against current header.
+  }
+  return it->second >= 5;
 }
 
 std::vector<std::string> TransportRegistry::ListBackends() const {
@@ -723,6 +736,13 @@ bool HybridTransportRouter::BackendSupportsNativeQos(
   return backend->SupportsQos();
 }
 
+bool HybridTransportRouter::BackendSupportsReplayLatch(
+    const ITransportBackend* backend) const {
+  if (!BackendSupportsNativeQos(backend)) return false;
+  if (registry_ && !registry_->IsV5Capable(backend)) return false;
+  return true;
+}
+
 void HybridTransportRouter::RecordLatchSample(const ITransportBackend* backend,
                                               const std::string& channel,
                                               const void* data, size_t size,
@@ -821,13 +841,14 @@ void HybridTransportRouter::ReleasePublisher(
   const std::string key = MakeChannelKey(b.get(), channel);
   std::lock_guard<std::mutex> lk(latch_mtx_);
   auto pit = pub_refs_.find(key);
-  if (pit != pub_refs_.end()) {
-    if (pit->second > 1) {
-      --pit->second;
-      return;
-    }
-    pub_refs_.erase(pit);
+  if (pit == pub_refs_.end()) {
+    return;
   }
+  if (pit->second > 1) {
+    --pit->second;
+    return;
+  }
+  pub_refs_.erase(pit);
   latch_caches_.erase(key);
 }
 
@@ -1073,7 +1094,29 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
     monitor->last_deadline_anchor_ns.store(now_mono, std::memory_order_release);
   }
 
-  RawMessageCallback replay_cb_copy = qos.IsTransientLocal() ? callback : nullptr;
+  auto slot_alive = std::make_shared<std::atomic<bool>>(true);
+  const uint32_t tl_depth = qos.IsTransientLocal() ? qos.EffectiveDepth() : 0;
+  RawMessageCallback replay_cb_copy;
+  if (qos.IsTransientLocal()) {
+    RawMessageCallback inner_cb = callback;
+    replay_cb_copy = [slot_alive, monitor, inner_cb = std::move(inner_cb)](
+                         const void* data, size_t size,
+                         const MessageInfo& info) {
+      if (!slot_alive->load(std::memory_order_acquire)) {
+        return;
+      }
+      if (monitor && monitor->alive.load(std::memory_order_acquire)) {
+        const uint64_t now_mono = NowMonoNs();
+        monitor->last_msg_mono_ns.store(now_mono, std::memory_order_release);
+        monitor->last_deadline_anchor_ns.store(now_mono,
+                                               std::memory_order_release);
+      }
+      if (inner_cb) {
+        inner_cb(data, size, info);
+      }
+    };
+  }
+  const bool native_replay = BackendSupportsReplayLatch(backend.get());
   std::shared_ptr<ScopedChannelEntry> entry;
   bool need_backend_subscribe = false;
   {
@@ -1087,12 +1130,12 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
         entry->state = ScopedChannelEntry::State::kSubscribing;
         {
           std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
-          if (qos.IsTransientLocal()) {
+          if (tl_depth > 0) {
             entry->recent_max_depth =
-                std::max(entry->recent_max_depth, qos.EffectiveDepth());
+                std::max(entry->recent_max_depth, tl_depth);
           }
-          entry->callbacks.push_back(
-              ScopedChannelEntry::SubSlot{sub_id, std::move(callback), monitor});
+          entry->callbacks.push_back(ScopedChannelEntry::SubSlot{
+              sub_id, std::move(callback), monitor, slot_alive, tl_depth});
         }
         scoped_channels_[key] = entry;
         scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
@@ -1101,39 +1144,56 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
       }
       auto existing = it->second;
       if (existing->state == ScopedChannelEntry::State::kActive) {
-        std::vector<ScopedChannelEntry::RecentSample> entry_replay;
         {
           std::lock_guard<std::mutex> cb_lk(existing->cb_mtx);
-          if (qos.IsTransientLocal()) {
+          if (tl_depth > 0) {
             existing->recent_max_depth =
-                std::max(existing->recent_max_depth, qos.EffectiveDepth());
-            if (native_qos && !existing->recent_samples.empty()) {
-              const uint32_t lim = qos.EffectiveDepth();
-              const size_t start = existing->recent_samples.size() > lim
-                                       ? existing->recent_samples.size() - lim
-                                       : 0;
-              entry_replay.assign(existing->recent_samples.begin() + start,
-                                  existing->recent_samples.end());
-            }
+                std::max(existing->recent_max_depth, tl_depth);
           }
-          existing->callbacks.push_back(
-              ScopedChannelEntry::SubSlot{sub_id, std::move(callback), monitor});
+          existing->callbacks.push_back(ScopedChannelEntry::SubSlot{
+              sub_id, std::move(callback), monitor, slot_alive, tl_depth});
         }
         scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
         lk.unlock();
-        if (monitor) {
-          RegisterMonitoredSub(monitor);
-        }
         if (qos.IsTransientLocal()) {
           if (!native_qos) {
             ReplayLatchSamples(backend.get(), channel, qos.EffectiveDepth(),
                                replay_cb_copy);
           } else if (replay_cb_copy) {
-            for (const auto& sample : entry_replay) {
-              replay_cb_copy(sample.payload.data(), sample.payload.size(),
-                             sample.info);
+            const bool handled =
+                native_replay &&
+                backend->ReplayLatch(channel, qos, replay_cb_copy);
+            if (!handled && slot_alive->load(std::memory_order_acquire)) {
+              std::vector<ScopedChannelEntry::RecentSample> entry_replay;
+              {
+                std::lock_guard<std::mutex> cb_lk(existing->cb_mtx);
+                if (!existing->recent_samples.empty()) {
+                  const uint32_t lim = qos.EffectiveDepth();
+                  const size_t start = existing->recent_samples.size() > lim
+                                           ? existing->recent_samples.size() - lim
+                                           : 0;
+                  entry_replay.assign(
+                      existing->recent_samples.begin() +
+                          static_cast<std::ptrdiff_t>(start),
+                      existing->recent_samples.end());
+                }
+              }
+              for (const auto& sample : entry_replay) {
+                if (!slot_alive->load(std::memory_order_acquire)) {
+                  break;
+                }
+                replay_cb_copy(sample.payload.data(), sample.payload.size(),
+                               sample.info);
+              }
             }
           }
+        }
+        if (monitor && slot_alive->load(std::memory_order_acquire)) {
+          const uint64_t now_mono = NowMonoNs();
+          monitor->last_msg_mono_ns.store(now_mono, std::memory_order_release);
+          monitor->last_deadline_anchor_ns.store(now_mono,
+                                                 std::memory_order_release);
+          RegisterMonitoredSub(monitor);
         }
         return sub_id;
       }
@@ -1220,12 +1280,16 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
     if (!ok) {
       return 0;
     }
-    if (monitor) {
-      RegisterMonitoredSub(monitor);
-    }
     if (qos.IsTransientLocal() && !native_qos) {
       ReplayLatchSamples(backend.get(), channel, qos.EffectiveDepth(),
                          replay_cb_copy);
+    }
+    if (monitor && slot_alive->load(std::memory_order_acquire)) {
+      const uint64_t now_mono = NowMonoNs();
+      monitor->last_msg_mono_ns.store(now_mono, std::memory_order_release);
+      monitor->last_deadline_anchor_ns.store(now_mono,
+                                             std::memory_order_release);
+      RegisterMonitoredSub(monitor);
     }
   }
 
@@ -1267,9 +1331,29 @@ void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
             std::remove_if(
                 entry->callbacks.begin(), entry->callbacks.end(),
                 [id](const ScopedChannelEntry::SubSlot& p) {
-                  return p.id == id;
+                  if (p.id == id) {
+                    if (p.alive) {
+                      p.alive->store(false, std::memory_order_release);
+                    }
+                    return true;
+                  }
+                  return false;
                 }),
             entry->callbacks.end());
+        uint32_t new_max_depth = 0;
+        for (const auto& slot : entry->callbacks) {
+          new_max_depth = std::max(new_max_depth, slot.tl_depth);
+        }
+        entry->recent_max_depth = new_max_depth;
+        if (new_max_depth == 0) {
+          entry->recent_samples.clear();
+          entry->recent_bytes = 0;
+        } else {
+          while (entry->recent_samples.size() > new_max_depth) {
+            entry->recent_bytes -= entry->recent_samples.front().payload.size();
+            entry->recent_samples.pop_front();
+          }
+        }
         empty_now = entry->callbacks.empty();
       }
       scoped_handles_.erase(hit);

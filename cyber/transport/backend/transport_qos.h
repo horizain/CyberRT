@@ -80,6 +80,34 @@ struct TransportQos {
   }
 };
 
+// Monotonically merges two QoS profiles for a shared channel so adding a
+// VOLATILE / BEST_EFFORT endpoint never downgrades an existing TRANSIENT_LOCAL
+// or RELIABLE contract. kSystemDefault values normalize to TransportQos
+// defaults (kReliable / kVolatile / kKeepLast).
+inline TransportQos MergeChannelQos(const TransportQos& a,
+                                    const TransportQos& b) noexcept {
+  TransportQos out;
+  out.reliability = (!a.IsBestEffort() || !b.IsBestEffort())
+                        ? QosReliability::kReliable
+                        : QosReliability::kBestEffort;
+  out.durability = (a.IsTransientLocal() || b.IsTransientLocal())
+                       ? QosDurability::kTransientLocal
+                       : QosDurability::kVolatile;
+  out.history =
+      (a.history == QosHistory::kKeepAll || b.history == QosHistory::kKeepAll)
+          ? QosHistory::kKeepAll
+          : QosHistory::kKeepLast;
+  out.depth = std::max(a.EffectiveDepth(), b.EffectiveDepth());
+  out.deadline_ms = (a.deadline_ms > 0 && b.deadline_ms > 0)
+                        ? std::min(a.deadline_ms, b.deadline_ms)
+                        : std::max(a.deadline_ms, b.deadline_ms);
+  out.liveliness_lease_ms =
+      (a.liveliness_lease_ms > 0 && b.liveliness_lease_ms > 0)
+          ? std::min(a.liveliness_lease_ms, b.liveliness_lease_ms)
+          : std::max(a.liveliness_lease_ms, b.liveliness_lease_ms);
+  return out;
+}
+
 enum class QosEventType : uint8_t {
   kDeadlineMissed = 1,
   kLivelinessLost = 2,
