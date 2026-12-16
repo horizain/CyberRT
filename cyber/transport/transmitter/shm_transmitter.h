@@ -217,7 +217,11 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
   if (arena_transmit_) {
     // std::size_t msg_size = sizeof(message::ArenaMessageWrapper);
     std::size_t msg_size = 1024;
-    if (!segment_->AcquireArenaBlockToWrite(msg_size, &arena_wb)) {
+    const bool mixed = serialized_receiver_count_.load() > 0;
+    const std::size_t payload = mixed ? message::ByteSize(msg) : 0;
+    if (mixed ? !segment_->AcquireMixedBlocksToWrite(payload, msg_size, &wb,
+                                                     &arena_wb)
+              : !segment_->AcquireArenaBlockToWrite(msg_size, &arena_wb)) {
       AERROR << "acquire block failed.";
       return false;
     }
@@ -231,6 +235,7 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
     if (!message::SerializeToArenaMessageWrapper(msg, msg_wrapper.get(),
                                                  &msg_p)) {
       AERROR << "serialize to arena message wrapper failed.";
+      if (mixed) segment_->ReleaseWrittenBlock(wb);
       segment_->ReleaseArenaWrittenBlock(arena_wb);
       return false;
     }
@@ -255,20 +260,15 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
     char* msg_info_addr = reinterpret_cast<char*>(arena_wb.buf) + msg_size;
     if (!msg_info.SerializeTo(msg_info_addr, MessageInfo::kSize)) {
       AERROR << "serialize message info failed.";
+      if (mixed) segment_->ReleaseWrittenBlock(wb);
       segment_->ReleaseArenaWrittenBlock(arena_wb);
       return false;
     }
     arena_wb.block->set_msg_info_size(MessageInfo::kSize);
     readable_info.set_arena_block_index(arena_wb.index);
     readable_info.set_arena_block_generation(arena_wb.generation);
-    if (serialized_receiver_count_.load() > 0) {
-      std::size_t msg_size = message::ByteSize(msg);
-      if (!segment_->AcquireBlockToWrite(msg_size, &wb)) {
-        AERROR << "acquire block failed.";
-        segment_->ReleaseArenaWrittenBlock(arena_wb);
-        return false;
-      }
-
+    if (mixed) {
+      const std::size_t msg_size = payload;
       ADEBUG << "block index: " << wb.index;
       if (msg_size > wb.capacity ||
           msg_size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {

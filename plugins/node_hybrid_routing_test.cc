@@ -594,6 +594,65 @@ TEST_F(NodeHybridRoutingTest, ComponentDagDrivenByPluginTransportAndDeduplicated
   EXPECT_EQ(comp_a->Received().back(), "pri_extra");
 }
 
+TEST_F(NodeHybridRoutingTest, ComponentReplayIsPrivateAcrossRouteChanges) {
+  if (!apollo::cyber::OK()) {
+    ASSERT_TRUE(apollo::cyber::Init("node_hybrid_routing_replay_test"));
+  }
+  auto* reg = transport::TransportRegistry::Instance();
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH));
+  ASSERT_TRUE(reg->LoadPlugin(CYBER_ICEORYX2_PLUGIN_PATH));
+  auto z = reg->GetBackend("zenoh");
+  auto iox = reg->GetBackend("iceoryx2");
+  ASSERT_TRUE(z && iox);
+  ASSERT_TRUE(z->Init("mode=peer;multicast=0;shm=0"));
+  ASSERT_TRUE(iox->Init("shm_hint=65536;buffer_size=8;wait_ms=2;spin_us=50"));
+  auto* router = transport::HybridTransportRouter::Global();
+  const std::string ch = "/p0_dag/replay_" + std::to_string(getpid());
+  transport::TransportQos qos;
+  qos.durability = transport::QosDurability::kTransientLocal;
+  auto send = [&](const transport::TransportBackendPtr& backend,
+                  const std::string& value) {
+    proto::UnitTest msg;
+    msg.set_case_name(value);
+    const std::string bytes = msg.SerializeAsString();
+    return router->PublishOnBackend(backend, ch, bytes.data(), bytes.size(),
+                                    transport::MessageInfo{});
+  };
+
+  struct Inputs {
+    std::vector<std::shared_ptr<SingleInputPluginComponent>> components;
+    ~Inputs() {
+      for (auto& c : components) c->Shutdown();
+    }
+  } inputs;
+  for (const auto& backend : {z, iox}) {
+    router->AddRoute(ch, backend->Name());
+    ASSERT_TRUE(router->ConfigurePublisher(ch, qos, backend));
+    ASSERT_TRUE(send(backend, backend->Name()));
+    auto c = std::make_shared<SingleInputPluginComponent>();
+    proto::ComponentConfig cfg;
+    cfg.set_name("replay_" + backend->Name());
+    auto* reader = cfg.add_readers();
+    reader->set_channel(ch);
+    reader->set_pending_queue_size(8);
+    reader->mutable_qos_profile()->set_durability(
+        proto::DURABILITY_TRANSIENT_LOCAL);
+    inputs.components.push_back(c);
+    ASSERT_TRUE(c->Initialize(cfg));
+    ASSERT_TRUE(c->WaitForCount(1, 2000));
+  }
+  ASSERT_TRUE(send(iox, "B"));
+  ASSERT_TRUE(inputs.components[1]->WaitForCount(2, 2000));
+  ASSERT_TRUE(send(z, "C"));
+  ASSERT_TRUE(inputs.components[0]->WaitForCount(2, 2000));
+  EXPECT_EQ(inputs.components[0]->Received(),
+            (std::vector<std::string>{"zenoh", "C"}));
+  EXPECT_EQ(inputs.components[1]->Received(),
+            (std::vector<std::string>{"iceoryx2", "B"}));
+  router->ReleasePublisher(ch, iox);
+  router->ReleasePublisher(ch, z);
+}
+
 #endif
 
 }  // namespace

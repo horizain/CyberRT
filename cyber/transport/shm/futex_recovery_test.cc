@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -319,6 +320,82 @@ TEST(PosixSegmentTest, BoundedAcquireDoesNotSpinForeverWhenPoolExhausted) {
   for (uint64_t i = 1; i < nblocks; ++i) {
     ASSERT_TRUE(writer.ReleaseBlockForReadByIndex(i));
   }
+}
+
+TEST(BlockTest, ReaderRollbackCannotStealAnotherThreadsLease) {
+  Block block;
+  std::barrier start(6);
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 6; ++i) {
+    workers.emplace_back([&, i] {
+      start.arrive_and_wait();
+      for (int n = 0; n < 20000; ++n) {
+        if (i < 4) {
+          if (block.TryLockForRead()) block.ReleaseReadLock();
+        } else if (block.TryLockForWriteFast()) {
+          block.ReleaseWriteLock();
+        }
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  ASSERT_TRUE(block.TryLockForWriteFast());
+  block.ReleaseWriteLock();
+  for (uint32_t i = 0; i < Block::kMaxTrackedReaders; ++i) {
+    ASSERT_TRUE(block.TryLockForRead());
+  }
+  for (uint32_t i = 0; i < Block::kMaxTrackedReaders; ++i) {
+    block.ReleaseReadLock();
+  }
+}
+
+TEST(PosixSegmentTest, ConcurrentGrowthSharesOneMapping) {
+  const uint64_t id = 940000ULL + getpid();
+  ScopedShmUnlink cleanup(id);
+  PosixSegment a(id), b(id);
+  ASSERT_TRUE(a.InitOnly(256));
+  ASSERT_TRUE(b.InitOnly(256));
+  std::barrier start(2);
+  WritableBlock x, y;
+  auto grow = [&](PosixSegment& segment, WritableBlock& block) {
+    start.arrive_and_wait();
+    if (!segment.AcquireBlockToWrite(65536, &block)) return;
+    segment.ReleaseWrittenBlock(block);
+  };
+  std::thread worker(grow, std::ref(a), std::ref(x));
+  grow(b, y);
+  worker.join();
+  ASSERT_TRUE(x.mapping);
+  ASSERT_TRUE(y.mapping);
+  // Both writers must share the same sequence counter and see each other.
+  EXPECT_NE(x.index, y.index);
+  ReadableBlock read;
+  read.index = y.index;
+  read.expected_generation = y.generation;
+  ASSERT_TRUE(a.AcquireBlockToRead(&read));
+  a.ReleaseReadBlock(read);
+}
+
+TEST(PosixSegmentTest, MixedPayloadGrowsBeforeClaimingArena) {
+  const uint64_t id = 950000ULL + getpid();
+  ScopedShmUnlink cleanup(id);
+  PosixSegment writer(id), reader(id);
+  ASSERT_TRUE(writer.InitOnly(256));
+  ASSERT_TRUE(reader.InitOnly(256));
+  WritableBlock normal, arena;
+  ASSERT_TRUE(writer.AcquireMixedBlocksToWrite(65536, 1024, &normal, &arena));
+  EXPECT_EQ(normal.mapping, arena.mapping);
+  writer.ReleaseWrittenBlock(normal);
+  writer.ReleaseArenaWrittenBlock(arena);
+  ReadableBlock read;
+  read.index = arena.index;
+  read.expected_generation = arena.generation;
+  ASSERT_TRUE(reader.AcquireArenaBlockToRead(&read));
+  reader.ReleaseArenaReadBlock(read);
+  read.index = normal.index;
+  read.expected_generation = normal.generation;
+  ASSERT_TRUE(reader.AcquireBlockToRead(&read));
+  reader.ReleaseReadBlock(read);
 }
 
 TEST(PosixSegmentTest, RemapKeepsInFlightLoanValidAndRevalidatesBlockIndex) {

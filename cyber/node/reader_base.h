@@ -133,6 +133,12 @@ class ReaderBase {
    */
   uint64_t ChannelId() const { return role_attr_.channel_id(); }
 
+  // A plugin Component has its own inbox. The public channel ID and the
+  // channel advertised to discovery remain unchanged.
+  uint64_t DispatchId() const {
+    return component_dispatch_id_ ? component_dispatch_id_ : ChannelId();
+  }
+
   /**
    * @brief Get qos profile. You can see qos description
    *
@@ -153,6 +159,7 @@ class ReaderBase {
  protected:
   proto::RoleAttributes role_attr_;
   std::atomic<bool> init_;
+  uint64_t component_dispatch_id_ = 0;
 };
 
 /**

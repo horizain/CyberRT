@@ -843,12 +843,24 @@ TEST(CyberV11CtlTest, CrossProcessNodeAndParameterCli) {
   const uint8_t stop = 1;
   (void)WriteAll(stop_w.get(), &stop, 1);
   stop_w.Reset();
+  // Bound delivery independently of Zenoh session teardown. After the peer
+  // disappears the reconnect task can still be unwinding when the CLI exits.
+  const auto dead_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  const std::string dead_event = "\"health\":\"DEAD\"";
+  while (stale_watcher.result.out.find(dead_event) == std::string::npos &&
+         std::chrono::steady_clock::now() < dead_deadline) {
+    if (stale_watcher.Pump(20)) break;
+  }
+  EXPECT_NE(stale_watcher.result.out.find(dead_event), std::string::npos)
+      << stale_watcher.result.out;
   int status = 0;
   ASSERT_TRUE(server_child.ReapWithTimeout(&status, 5000));
   EXPECT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
 
-  const auto stale_res = stale_watcher.Finish(3000);
+  const auto stale_res = stale_watcher.Finish(5000);
+  EXPECT_FALSE(stale_res.timed_out) << "health watch teardown timed out";
   EXPECT_EQ(stale_res.exit_code, 0) << stale_res.err;
   const auto pos_h = stale_res.out.find("\"health\":\"HEALTHY\"");
   const auto pos_s = stale_res.out.find("\"health\":\"STALE\"");

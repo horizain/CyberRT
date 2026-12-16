@@ -20,12 +20,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "cyber/init.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "gtest/gtest.h"
 
@@ -39,6 +41,31 @@ class TransportPluginDlopenTest : public ::testing::Test {
 };
 
 #ifdef CYBER_ZENOH_PLUGIN_PATH
+TEST_F(TransportPluginDlopenTest, ZenohExplicitAndAutomaticExit) {
+  // Re-exec instead of forking a process with an already running SDK.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  for (bool explicit_clear : {false, true}) {
+    ASSERT_EXIT(
+        {
+          if (!apollo::cyber::Init("zenoh_exit_test")) _exit(1);
+          auto* reg = TransportRegistry::Instance();
+          if (!reg->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH)) _exit(2);
+          auto backend = reg->GetBackend("zenoh");
+          if (!backend || !backend->Init("mode=peer;multicast=0;shm=0")) {
+            _exit(3);
+          }
+          backend.reset();
+          if (explicit_clear) {
+            apollo::cyber::Clear();
+            if (reg->GetBackend("zenoh")) _exit(4);
+          }
+          // Run TLS destructors and atexit handlers, unlike _exit().
+          std::exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+  }
+}
+
 TEST_F(TransportPluginDlopenTest, LoadAndRouteZenohPlugin) {
   auto* reg = TransportRegistry::Instance();
   std::string name;

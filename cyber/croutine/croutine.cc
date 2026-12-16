@@ -68,6 +68,17 @@ CRoutine::CRoutine(const std::function<void()> &func) : func_(func) {
 
 CRoutine::~CRoutine() { context_ = nullptr; }
 
+// Resume may move the same suspended stack between scheduler workers.
+// Resolve TLS in a fresh call: otherwise the compiler can hoist the thread
+// pointer out of the coroutine loop and reuse it after a context switch.
+__attribute__((noinline)) CRoutine *CRoutine::GetCurrentRoutine() {
+  return current_routine_;
+}
+
+__attribute__((noinline)) char **CRoutine::GetMainStack() {
+  return &main_stack_;
+}
+
 RoutineState CRoutine::Resume() {
   if (cyber_unlikely(force_stop_)) {
     state_ = RoutineState::FINISHED;

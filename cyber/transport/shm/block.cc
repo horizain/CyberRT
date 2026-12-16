@@ -187,12 +187,13 @@ uint32_t Block::TryRecoverDeadReaders() {
 
   for (uint32_t i = 0; i < kMaxTrackedReaders; ++i) {
     int32_t pid = reader_pids_[i].load(std::memory_order_acquire);
-    if (pid <= 0 || pid == self_pid) {
+    const int32_t owner = std::abs(pid);
+    if (owner == 0 || owner == self_pid) {
       continue;
     }
     bool already_live = false;
     for (uint32_t j = 0; j < live_count; ++j) {
-      if (live_pids[j] == pid) {
+      if (live_pids[j] == owner) {
         already_live = true;
         break;
       }
@@ -200,9 +201,9 @@ uint32_t Block::TryRecoverDeadReaders() {
     if (already_live) {
       continue;
     }
-    if (!IsProcessDeadOrZombie(pid)) {
+    if (!IsProcessDeadOrZombie(owner)) {
       if (live_count < kMaxTrackedReaders) {
-        live_pids[live_count++] = pid;
+        live_pids[live_count++] = owner;
       }
       continue;
     }
@@ -248,7 +249,8 @@ bool Block::TryLockForWrite(bool allow_recovery) {
     if (pid == 0) {
       continue;
     }
-    if (!allow_recovery || pid == self_pid || !IsProcessDeadOrZombie(pid)) {
+    const int32_t owner = std::abs(pid);
+    if (!allow_recovery || owner == self_pid || !IsProcessDeadOrZombie(owner)) {
       lock_state_.store(PackLockState(kRWLockFree, 0),
                         std::memory_order_release);
       return false;
@@ -288,13 +290,15 @@ bool Block::TryLockForRead() {
   thread_local uint32_t slot_hint = 0;
   const uint32_t start = slot_hint++ % kMaxTrackedReaders;
 
-  // Dekker step 1 (reader): atomically claim a PID lease slot with seq_cst.
+  // A negative PID reserves a slot while checking the writer. A concurrent
+  // release from the same process may only take a committed (positive) slot.
+  // Both states exclude writers and can be recovered if the owner dies.
   for (int pass = 0; pass < 2; ++pass) {
     for (uint32_t offset = 0; offset < kMaxTrackedReaders; ++offset) {
       const uint32_t idx = (start + offset) % kMaxTrackedReaders;
       int32_t empty = 0;
       if (reader_pids_[idx].compare_exchange_strong(
-              empty, self_pid, std::memory_order_seq_cst,
+              empty, -self_pid, std::memory_order_seq_cst,
               std::memory_order_relaxed)) {
         // Dekker step 2 (reader): check lock_state_ with seq_cst. If a writer
         // concurrently set kWriteExclusive, relinquish our slot and fail.
@@ -303,6 +307,7 @@ bool Block::TryLockForRead() {
           reader_pids_[idx].store(0, std::memory_order_release);
           return false;
         }
+        reader_pids_[idx].store(self_pid, std::memory_order_seq_cst);
         return true;
       }
     }

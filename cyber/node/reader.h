@@ -271,6 +271,7 @@ class Reader : public ReaderBase {
   virtual ~Reader();
 
   bool Init() override;
+  bool PrepareComponentInput();
   void Shutdown() override;
   void Observe() override;
   void ClearData() override;
@@ -332,6 +333,7 @@ class Reader : public ReaderBase {
   BlockerPtr blocker_ = nullptr;
 
   mutable std::mutex plugin_mtx_;
+  transport::TransportBackendPtr prepared_backend_;
   transport::TransportBackendPtr plugin_backend_ = nullptr;
   transport::HybridTransportRouter::SubscriptionId plugin_sub_id_ = 0;
   std::string plugin_dispatch_key_;
@@ -403,15 +405,39 @@ void Reader<MessageT>::DrainPluginState(
 }
 
 template <typename MessageT>
+bool Reader<MessageT>::PrepareComponentInput() {
+  if constexpr (message::HasSerializer<MessageT>::value ||
+                message::IsPodMessageV<MessageT>) {
+    auto* router = transport::HybridTransportRouter::Global();
+    router->EnsureEnvLoaded();
+    prepared_backend_ = router->ResolveBackend(role_attr_.channel_name());
+    if (prepared_backend_) {
+      // Pin the route even if another component changes it before Init().
+      // One scoped callback feeds only this visitor, including latch replay.
+      component_dispatch_id_ = common::Hash(
+          "plugin/" + std::to_string(prepared_backend_->backend_id()) + "/" +
+          role_attr_.node_name() + "/" + std::to_string(ChannelId()));
+      reader_func_ = [id = DispatchId()](const std::shared_ptr<MessageT>& msg) {
+        data::DataDispatcher<MessageT>::Instance()->Dispatch(id, msg);
+      };
+      return true;
+    }
+  }
+  return Init();
+}
+
+template <typename MessageT>
 bool Reader<MessageT>::Init() {
   if (init_.exchange(true)) {
     return true;
   }
 
   transport::HybridTransportRouter::Global()->EnsureEnvLoaded();
-  auto routed_backend =
-      transport::HybridTransportRouter::Global()->ResolveBackend(
-          role_attr_.channel_name());
+  auto routed_backend = std::move(prepared_backend_);
+  if (!routed_backend) {
+    routed_backend = transport::HybridTransportRouter::Global()->ResolveBackend(
+        role_attr_.channel_name());
+  }
   if (routed_backend != nullptr) {
     if constexpr (!message::HasSerializer<MessageT>::value &&
                   !message::IsPodMessageV<MessageT>) {
@@ -557,7 +583,7 @@ bool Reader<MessageT>::Init() {
       }
 
       std::string dispatch_key;
-      if (pod_view_func_ == nullptr) {
+      if (pod_view_func_ == nullptr && !component_dispatch_id_) {
         dispatch_key =
             detail::PluginDataDispatchRegistry<MessageT>::Instance()->Acquire(
                 role_attr_.channel_id(), role_attr_.channel_name(),

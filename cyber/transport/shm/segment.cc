@@ -16,7 +16,12 @@
 
 #include "cyber/transport/shm/segment.h"
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <thread>
 
@@ -27,6 +32,51 @@
 namespace apollo {
 namespace cyber {
 namespace transport {
+
+namespace {
+// The segment inode changes during growth. Lock a stable namespace inode
+// across unlink/create, attach and last detach, including across processes.
+// No lock file is left behind. Steady-state reads and writes skip this lock.
+class MappingLock {
+ public:
+  explicit MappingLock(bool nonblocking = false) {
+    fd_ = open("/dev/shm", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd_ < 0) return;
+    while (flock(fd_, LOCK_EX | (nonblocking ? LOCK_NB : 0)) != 0) {
+      if (errno == EINTR && !nonblocking) continue;
+      close(fd_);
+      fd_ = -1;
+      break;
+    }
+  }
+  MappingLock(const MappingLock&) = delete;
+  MappingLock& operator=(const MappingLock&) = delete;
+  ~MappingLock() {
+    if (fd_ >= 0) close(fd_);
+  }
+  bool locked() const { return fd_ >= 0; }
+
+ private:
+  int fd_ = -1;
+};
+}  // namespace
+
+SegmentMapping::~SegmentMapping() {
+  if (owns_refcount && state != nullptr) {
+    if (state->need_remap()) {
+      // Recreate can drop its last local reference while holding MappingLock.
+      // A superseded object no longer owns its name.
+      state->DecreaseReferenceCounts();
+    } else {
+      MappingLock lock;
+      if (state->DecreaseReferenceCounts() == 0 && lock.locked() &&
+          !state->need_remap() && remove_fn) {
+        remove_fn();
+      }
+    }
+  }
+  if (base && unmap_fn) unmap_fn(base, size);
+}
 
 Segment::Segment(uint64_t channel_id)
     : init_(false),
@@ -81,25 +131,14 @@ bool Segment::TryAcquireBlockToWrite(std::size_t msg_size,
   for (int remap_retry = 0; remap_retry < 2; ++remap_retry) {
     std::shared_ptr<SegmentMapping> snap;
     {
-      std::lock_guard<std::mutex> lk(mapping_mtx_);
-      if (!init_ && !OpenOrCreate()) {
-        AERROR << "create shm failed, can't write now.";
-        return false;
+      std::unique_lock<std::mutex> lk(mapping_mtx_, std::defer_lock);
+      if (timeout_us == 0) {
+        if (!lk.try_lock()) return false;
+      } else {
+        lk.lock();
       }
-
-      bool result = true;
-      if (state_ != nullptr && state_->need_remap()) {
-        result = Remap();
-      }
-
-      if (result && msg_size > conf_.ceiling_msg_size()) {
-        AINFO << "msg_size: " << msg_size
-              << " larger than current shm_buffer_size: "
-              << conf_.ceiling_msg_size() << " , need recreate.";
-        result = Recreate(msg_size);
-      }
-
-      if (!result || !mapping_ || mapping_->blocks == nullptr) {
+      if (!EnsureMapping(true, msg_size, timeout_us == 0) ||
+          !mapping_ || mapping_->blocks == nullptr) {
         AERROR << "segment update failed.";
         return false;
       }
@@ -122,6 +161,9 @@ bool Segment::TryAcquireBlockToWrite(std::size_t msg_size,
       continue;
     }
     if (status != AcquireIndexStatus::kAcquired) {
+      if (timeout_us == 0) {
+        return false;
+      }
       AWARN << "SHM block pool exhausted for channel_id=" << channel_id_
             << " (block_num=" << snap->block_num
             << ", timeout_us=" << timeout_us << ")";
@@ -156,18 +198,8 @@ bool Segment::AcquireArenaBlockToWrite(std::size_t msg_size,
     std::shared_ptr<SegmentMapping> snap;
     {
       std::lock_guard<std::mutex> lk(mapping_mtx_);
-      if (!init_ && !OpenOrCreate()) {
-        AERROR << "create shm failed, can't write now.";
-        return false;
-      }
-
-      if (state_ != nullptr && state_->need_remap()) {
-        if (!Remap()) {
-          AERROR << "segment remap failed.";
-          return false;
-        }
-      }
-      if (!mapping_ || mapping_->arena_blocks == nullptr) {
+      if (!EnsureMapping(true, 0) ||
+          !mapping_ || mapping_->arena_blocks == nullptr) {
         return false;
       }
       if (msg_size + ShmConf::MessageInfoSize() >
@@ -201,6 +233,26 @@ bool Segment::AcquireArenaBlockToWrite(std::size_t msg_size,
     return true;
   }
   return false;
+}
+
+bool Segment::AcquireMixedBlocksToWrite(std::size_t payload,
+                                        std::size_t arena_size,
+                                        WritableBlock* normal,
+                                        WritableBlock* arena) {
+  if (!normal || !arena || normal == arena) return false;
+  // The normal payload determines the mapping size. Acquiring the arena
+  // first would leave its index pointing into the pre-growth mapping.
+  if (!AcquireBlockToWrite(payload, normal)) return false;
+  if (!AcquireArenaBlockToWrite(arena_size, arena)) {
+    ReleaseWrittenBlock(*normal);
+    return false;
+  }
+  if (normal->mapping != arena->mapping || normal->mapping->state->need_remap()) {
+    ReleaseArenaWrittenBlock(*arena);
+    ReleaseWrittenBlock(*normal);
+    return false;
+  }
+  return true;
 }
 
 void Segment::ReleaseWrittenBlock(const WritableBlock& writable_block) {
@@ -241,17 +293,7 @@ bool Segment::AcquireBlockToRead(ReadableBlock* readable_block) {
   std::shared_ptr<SegmentMapping> snap;
   {
     std::lock_guard<std::mutex> lk(mapping_mtx_);
-    if (!init_ && !OpenOnly()) {
-      AERROR << "failed to open shared memory, can't read now.";
-      return false;
-    }
-
-    bool result = true;
-    if (state_ != nullptr && state_->need_remap()) {
-      result = Remap();
-    }
-
-    if (!result || !mapping_ || mapping_->blocks == nullptr) {
+    if (!EnsureMapping(false, 0) || !mapping_ || mapping_->blocks == nullptr) {
       AERROR << "segment update failed.";
       return false;
     }
@@ -301,17 +343,7 @@ bool Segment::AcquireArenaBlockToRead(ReadableBlock* readable_block) {
   std::shared_ptr<SegmentMapping> snap;
   {
     std::lock_guard<std::mutex> lk(mapping_mtx_);
-    if (!init_ && !OpenOnly()) {
-      AERROR << "failed to open shared memory, can't read now.";
-      return false;
-    }
-
-    bool result = true;
-    if (state_ != nullptr && state_->need_remap()) {
-      result = Remap();
-    }
-
-    if (!result || !mapping_ || mapping_->arena_blocks == nullptr) {
+    if (!EnsureMapping(false, 0) || !mapping_ || mapping_->arena_blocks == nullptr) {
       AERROR << "segment update failed.";
       return false;
     }
@@ -388,11 +420,7 @@ bool Segment::InitOnly(uint64_t message_size) {
   if (init_) {
     return true;
   }
-  conf_.Update(message_size);
-  if (!OpenOrCreate()) {
-    return false;
-  }
-  return true;
+  return EnsureMapping(true, message_size);
 }
 
 void* Segment::GetManagedShm() {
@@ -524,6 +552,27 @@ bool Segment::Destroy() {
   return true;
 }
 
+bool Segment::EnsureMapping(bool create, uint64_t payload, bool nonblocking) {
+  if (init_ && state_ && !state_->need_remap() &&
+      payload <= conf_.ceiling_msg_size()) {
+    return true;
+  }
+  MappingLock lock(nonblocking);
+  if (!lock.locked()) return false;
+
+  // Another writer may have replaced the segment while we waited. Join its
+  // mapping and recheck capacity before deciding whether to grow it again.
+  if (!init_) {
+    if (create) conf_.Update(payload);
+    if (!(create ? OpenOrCreate() : OpenOnly())) return false;
+  } else if (state_ && state_->need_remap()) {
+    if (!Remap()) return false;
+  }
+  if (!state_ || state_->need_remap()) return false;
+  if (payload <= conf_.ceiling_msg_size()) return true;
+  return create && Recreate(payload);
+}
+
 bool Segment::Remap() {
   init_ = false;
   ADEBUG << "before reset.";
@@ -582,21 +631,22 @@ Segment::AcquireIndexStatus Segment::TryGetNextWritableBlockIndex(
     }
 
     // Pass 2 (recovery path): attempt dead-writer / dead-reader reclamation.
+    // A zero budget permits a single non-blocking scan, never /proc I/O.
+    if (timeout_us == 0 || std::chrono::steady_clock::now() >= deadline) {
+      return AcquireIndexStatus::kTimedOut;
+    }
+
     for (uint32_t attempt = 0; attempt < block_num; ++attempt) {
       const uint32_t try_idx = (start + attempt) % block_num;
       if (snap->blocks[try_idx].TryLockForWrite(true)) {
         *out_index = try_idx;
         return AcquireIndexStatus::kAcquired;
       }
-      if (timeout_us > 0 && ((attempt & 15U) == 15U) &&
-          std::chrono::steady_clock::now() >= deadline) {
+      if (std::chrono::steady_clock::now() >= deadline) {
         return AcquireIndexStatus::kTimedOut;
       }
     }
 
-    if (timeout_us == 0) {
-      return AcquireIndexStatus::kTimedOut;
-    }
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       return AcquireIndexStatus::kTimedOut;
@@ -648,21 +698,22 @@ Segment::AcquireIndexStatus Segment::TryGetNextArenaWritableBlockIndex(
       }
     }
 
+    // A zero budget permits a single non-blocking scan, never /proc I/O.
+    if (timeout_us == 0 || std::chrono::steady_clock::now() >= deadline) {
+      return AcquireIndexStatus::kTimedOut;
+    }
+
     for (uint32_t attempt = 0; attempt < block_num; ++attempt) {
       const uint32_t try_idx = (start + attempt) % block_num;
       if (snap->arena_blocks[try_idx].TryLockForWrite(true)) {
         *out_index = try_idx;
         return AcquireIndexStatus::kAcquired;
       }
-      if (timeout_us > 0 && ((attempt & 15U) == 15U) &&
-          std::chrono::steady_clock::now() >= deadline) {
+      if (std::chrono::steady_clock::now() >= deadline) {
         return AcquireIndexStatus::kTimedOut;
       }
     }
 
-    if (timeout_us == 0) {
-      return AcquireIndexStatus::kTimedOut;
-    }
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       return AcquireIndexStatus::kTimedOut;

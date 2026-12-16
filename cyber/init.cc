@@ -45,6 +45,7 @@
 #include "cyber/task/task.h"
 #include "cyber/time/clock.h"
 #include "cyber/timer/timing_wheel.h"
+#include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/transport.h"
 
 namespace apollo {
@@ -93,7 +94,9 @@ void OnShutdown(int sig) {
   }
 }
 
-void ExitHandle() { Clear(); }
+static void ClearImpl(bool process_exit);
+
+void ExitHandle() { ClearImpl(true); }
 
 bool Init(const char* binary_name, const std::string& dag_info) {
   const char* apollo_runtime_path = std::getenv("APOLLO_RUNTIME_PATH");
@@ -114,6 +117,9 @@ bool Init(const char* binary_name, const std::string& dag_info) {
   scheduler::Instance()->SetInnerThreadAttr("async_log", thread);
   SysMo::Instance();
   std::signal(SIGINT, OnShutdown);
+  // Keep the registry alive through ExitHandle, even if a plugin is loaded
+  // later, after registration of the exit hook.
+  transport::HybridTransportRouter::Global();
   // Register exit handlers
   if (!g_atexit_registered) {
     if (std::atexit(ExitHandle) != 0) {
@@ -162,7 +168,9 @@ bool Init(const char* binary_name, const std::string& dag_info) {
   return true;
 }
 
-void Clear() {
+void Clear() { ClearImpl(false); }
+
+static void ClearImpl(bool process_exit) {
   std::lock_guard<std::mutex> lg(g_mutex);
   if (GetState() == STATE_SHUTDOWN || GetState() == STATE_UNINITIALIZED) {
     return;
@@ -173,6 +181,14 @@ void Clear() {
   scheduler::CleanUp();
   service_discovery::TopologyManager::CleanUp();
   transport::Transport::CleanUp();
+  // Native backends (notably Zenoh/Tokio) need a live calling thread's TLS.
+  // Explicit Clear must finish plugin shutdown before static destruction.
+  auto* registry = transport::TransportRegistry::Instance();
+  if (process_exit) {
+    registry->UnloadPluginsAtExit();
+  } else {
+    registry->UnloadAllPlugins();
+  }
   StopLogger();
   SetState(STATE_SHUTDOWN);
 }

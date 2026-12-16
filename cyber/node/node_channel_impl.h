@@ -48,7 +48,8 @@ struct ReaderConfig {  ///< configurations for a Reader
   ReaderConfig(const ReaderConfig& other)
       : channel_name(other.channel_name),
         qos_profile(other.qos_profile),
-        pending_queue_size(other.pending_queue_size) {}
+        pending_queue_size(other.pending_queue_size),
+        component_input(other.component_input) {}
 
   std::string channel_name;       //< channel reads
   proto::QosProfile qos_profile;  //< the qos configuration
@@ -57,6 +58,7 @@ struct ReaderConfig {  ///< configurations for a Reader
    * Older messages will dropped if you have no time to handle
    */
   uint32_t pending_queue_size;
+  bool component_input = false;  // Defer plugin replay until the DAG is ready.
 };
 
 /**
@@ -132,7 +134,8 @@ class NodeChannelImpl {
   template <typename MessageT>
   auto CreateReader(const proto::RoleAttributes& role_attr,
                     const CallbackFunc<MessageT>& reader_func,
-                    uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE)
+                    uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE,
+                    bool component_input = false)
       -> std::shared_ptr<Reader<MessageT>>;
 
   template <typename MessageT>
@@ -195,13 +198,15 @@ auto NodeChannelImpl::CreateReader(const ReaderConfig& config,
   role_attr.set_channel_name(config.channel_name);
   role_attr.mutable_qos_profile()->CopyFrom(config.qos_profile);
   return this->template CreateReader<MessageT>(role_attr, reader_func,
-                                               config.pending_queue_size);
+                                               config.pending_queue_size,
+                                               config.component_input);
 }
 
 template <typename MessageT>
 auto NodeChannelImpl::CreateReader(const proto::RoleAttributes& role_attr,
                                    const CallbackFunc<MessageT>& reader_func,
-                                   uint32_t pending_queue_size)
+                                   uint32_t pending_queue_size,
+                                   bool component_input)
     -> std::shared_ptr<Reader<MessageT>> {
   if (!role_attr.has_channel_name() || role_attr.channel_name().empty()) {
     AERROR << "Can't create a reader with empty channel name!";
@@ -221,7 +226,11 @@ auto NodeChannelImpl::CreateReader(const proto::RoleAttributes& role_attr,
   }
 
   RETURN_VAL_IF_NULL(reader_ptr, nullptr);
-  RETURN_VAL_IF(!reader_ptr->Init(), nullptr);
+  if (component_input && is_reality_mode_) {
+    RETURN_VAL_IF(!reader_ptr->PrepareComponentInput(), nullptr);
+  } else {
+    RETURN_VAL_IF(!reader_ptr->Init(), nullptr);
+  }
   return reader_ptr;
 }
 

@@ -359,6 +359,7 @@ class TransportRegistry {
   bool LoadPlugin(const std::string& so_path, std::string* loaded_name = nullptr,
                   bool allow_existing = false, bool* already_loaded = nullptr);
   void UnloadAllPlugins();
+  void UnloadPluginsAtExit();
 
  private:
   struct Entry {
@@ -366,6 +367,16 @@ class TransportRegistry {
     bool is_plugin = false;
     uint32_t abi_version = kTransportPluginAbiVersion;
   };
+
+  // Scoped subscriptions and publishers can outlive registry membership.
+  // Retain the ABI of older objects without keeping their plugin alive.
+  struct RetiredAbi {
+    std::weak_ptr<ITransportBackend> owner;
+    uint32_t version;
+  };
+  void RetireBackendLocked(const Entry& entry);
+  uint32_t BackendAbi(const ITransportBackend* backend) const;
+  std::unordered_map<uint64_t, RetiredAbi> retired_abi_;
 
   TransportRegistry();
   ~TransportRegistry();

@@ -132,6 +132,18 @@ TEST(CyberV11QosTest, ProtoToTransportQosConversion) {
   EXPECT_EQ(clamp_high.EffectiveDepth(), TransportQos::kMaxDepth);
 }
 
+TEST(CyberV11QosTest, RetiredV4BackendDoesNotAcquireV5Replay) {
+  auto* reg = TransportRegistry::Instance();
+  auto mock = std::make_shared<MockV3Backend>();
+  ASSERT_TRUE(reg->RegisterBackendWithAbi(mock, 4));
+  ASSERT_TRUE(reg->UnregisterBackend(mock->Name()));
+  EXPECT_TRUE(reg->IsV4Capable(mock.get()));
+  EXPECT_FALSE(reg->IsV5Capable(mock.get()));
+  EXPECT_FALSE(reg->RegisterBackendWithAbi(mock, 5));
+  ASSERT_TRUE(reg->RegisterBackendWithAbi(mock, 4));
+  EXPECT_TRUE(reg->UnregisterBackend(mock->Name()));
+}
+
 TEST(CyberV11QosTest, AbiV3BackwardCompatAndRouterLatchCache) {
   auto* reg = TransportRegistry::Instance();
   auto mock = std::make_shared<MockV3Backend>();
@@ -199,8 +211,11 @@ TEST(CyberV11QosTest, AbiV3BackwardCompatAndRouterLatchCache) {
 
   router->UnsubscribeScoped(sid);
   router->UnsubscribeScoped(vid);
+  ASSERT_TRUE(reg->UnregisterBackend("mock_v3"));
+  EXPECT_FALSE(reg->IsV4Capable(mock.get()));
+  EXPECT_FALSE(reg->IsV5Capable(mock.get()));
   router->ReleasePublisher(ch, mock);
-  reg->UnregisterBackend("mock_v3");
+  EXPECT_FALSE(mock->WasV4MethodCalled());
 }
 
 TEST(CyberV11QosTest, DeadlineAndLivelinessCallbacks) {

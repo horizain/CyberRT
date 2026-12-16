@@ -66,6 +66,20 @@ class ComponentBase : public std::enable_shared_from_this<ComponentBase> {
 
  protected:
   virtual bool Init() = 0;
+
+  bool StartComponentInputs() {
+    // Subscribe secondary inputs before the trigger so historical primary
+    // messages can be fused with the already available secondary samples.
+    for (auto it = readers_.rbegin(); it != readers_.rend(); ++it) {
+      if (!(*it)->IsInit() && !(*it)->Init()) {
+        for (auto& reader : readers_) reader->Shutdown();
+        scheduler::Instance()->RemoveTask(node_->Name());
+        return false;
+      }
+    }
+    return true;
+  }
+
   virtual void Clear() { return; }
   const std::string& ConfigFilePath() const { return config_file_path_; }
 

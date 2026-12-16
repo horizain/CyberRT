@@ -179,6 +179,7 @@ bool Component<M0, NullType, NullType, NullType>::Initialize(
   bool is_reality_mode = GlobalData::Instance()->IsRealityMode();
 
   ReaderConfig reader_cfg;
+  reader_cfg.component_input = is_reality_mode;
   reader_cfg.channel_name = config.readers(0).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(0).qos_profile());
   reader_cfg.pending_queue_size = config.readers(0).pending_queue_size();
@@ -228,13 +229,13 @@ bool Component<M0, NullType, NullType, NullType>::Initialize(
     return true;
   }
 
-  data::VisitorConfig conf = {readers_[0]->ChannelId(),
+  data::VisitorConfig conf = {readers_[0]->DispatchId(),
                               readers_[0]->PendingQueueSize()};
   auto dv = std::make_shared<data::DataVisitor<M0>>(conf);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0>(func, dv);
   auto sched = scheduler::Instance();
-  return sched->CreateTask(factory, node_->Name());
+  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
 }
 
 template <typename M0, typename M1>
@@ -265,6 +266,7 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
   bool is_reality_mode = GlobalData::Instance()->IsRealityMode();
 
   ReaderConfig reader_cfg;
+  reader_cfg.component_input = is_reality_mode;
   reader_cfg.channel_name = config.readers(1).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(1).qos_profile());
   reader_cfg.pending_queue_size = config.readers(1).pending_queue_size();
@@ -353,12 +355,12 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
 
   std::vector<data::VisitorConfig> config_list;
   for (auto& reader : readers_) {
-    config_list.emplace_back(reader->ChannelId(), reader->PendingQueueSize());
+    config_list.emplace_back(reader->DispatchId(), reader->PendingQueueSize());
   }
   auto dv = std::make_shared<data::DataVisitor<M0, M1>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1>(func, dv);
-  return sched->CreateTask(factory, node_->Name());
+  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
 }
 
 template <typename M0, typename M1, typename M2>
@@ -390,6 +392,7 @@ bool Component<M0, M1, M2, NullType>::Initialize(
   bool is_reality_mode = GlobalData::Instance()->IsRealityMode();
 
   ReaderConfig reader_cfg;
+  reader_cfg.component_input = is_reality_mode;
   reader_cfg.channel_name = config.readers(1).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(1).qos_profile());
   reader_cfg.pending_queue_size = config.readers(1).pending_queue_size();
@@ -493,12 +496,12 @@ bool Component<M0, M1, M2, NullType>::Initialize(
 
   std::vector<data::VisitorConfig> config_list;
   for (auto& reader : readers_) {
-    config_list.emplace_back(reader->ChannelId(), reader->PendingQueueSize());
+    config_list.emplace_back(reader->DispatchId(), reader->PendingQueueSize());
   }
   auto dv = std::make_shared<data::DataVisitor<M0, M1, M2>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1, M2>(func, dv);
-  return sched->CreateTask(factory, node_->Name());
+  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
 }
 
 template <typename M0, typename M1, typename M2, typename M3>
@@ -530,6 +533,7 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
   bool is_reality_mode = GlobalData::Instance()->IsRealityMode();
 
   ReaderConfig reader_cfg;
+  reader_cfg.component_input = is_reality_mode;
   reader_cfg.channel_name = config.readers(1).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(1).qos_profile());
   reader_cfg.pending_queue_size = config.readers(1).pending_queue_size();
@@ -645,12 +649,12 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
 
   std::vector<data::VisitorConfig> config_list;
   for (auto& reader : readers_) {
-    config_list.emplace_back(reader->ChannelId(), reader->PendingQueueSize());
+    config_list.emplace_back(reader->DispatchId(), reader->PendingQueueSize());
   }
   auto dv = std::make_shared<data::DataVisitor<M0, M1, M2, M3>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1, M2, M3>(func, dv);
-  return sched->CreateTask(factory, node_->Name());
+  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
 }
 
 #define CYBER_REGISTER_COMPONENT(name) \

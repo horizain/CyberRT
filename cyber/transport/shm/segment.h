@@ -60,24 +60,7 @@ struct SegmentMapping {
   std::function<void(void*, size_t)> unmap_fn;
   std::function<void()> remove_fn;
 
-  ~SegmentMapping() {
-    bool need_remove = false;
-    bool was_superseded = false;
-    if (owns_refcount && state != nullptr) {
-      was_superseded = state->need_remap();
-      need_remove = (state->DecreaseReferenceCounts() == 0);
-    }
-    if (base != nullptr && unmap_fn) {
-      unmap_fn(base, size);
-      base = nullptr;
-    }
-    // Only remove the underlying SHM name/key if this mapping was not already
-    // superseded by Recreate() (which unlinked the old name before creating a
-    // new segment under the same name).
-    if (need_remove && !was_superseded && remove_fn) {
-      remove_fn();
-    }
-  }
+  ~SegmentMapping();
 
   SegmentMapping() = default;
   SegmentMapping(const SegmentMapping&) = delete;
@@ -112,6 +95,9 @@ class Segment {
   bool AcquireArenaBlockToWrite(std::size_t msg_size,
                                 WritableBlock* writable_block);
   void ReleaseArenaWrittenBlock(const WritableBlock& writable_block);
+  // A single notification must never combine blocks from different mappings.
+  bool AcquireMixedBlocksToWrite(std::size_t payload, std::size_t arena_size,
+                                 WritableBlock* normal, WritableBlock* arena);
 
   bool AcquireBlockToRead(ReadableBlock* readable_block);
   void ReleaseReadBlock(const ReadableBlock& readable_block);
@@ -168,6 +154,8 @@ class Segment {
  private:
   enum class AcquireIndexStatus { kAcquired, kNeedRemap, kTimedOut };
 
+  // Caller holds mapping_mtx_. Only mapping transitions need an IPC lock.
+  bool EnsureMapping(bool create, uint64_t payload, bool nonblocking = false);
   bool Remap();
   bool Recreate(const uint64_t& msg_size);
   AcquireIndexStatus TryGetNextWritableBlockIndex(

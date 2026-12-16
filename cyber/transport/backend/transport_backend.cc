@@ -210,7 +210,21 @@ TransportRegistry::TransportRegistry() {
   backend_abi_by_id_[bid] = kTransportPluginAbiVersion;
 }
 
-TransportRegistry::~TransportRegistry() { UnloadAllPlugins(); }
+TransportRegistry::~TransportRegistry() { UnloadPluginsAtExit(); }
+
+void TransportRegistry::UnloadPluginsAtExit() {
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (std::none_of(backends_.begin(), backends_.end(),
+                     [](const auto& item) { return item.second.is_plugin; })) {
+      return;
+    }
+  }
+  // glibc destroys the main thread's TLS before atexit/static destructors.
+  // A fresh thread still has working TLS for Zenoh cancellation and close.
+  std::thread cleanup([this] { UnloadAllPlugins(); });
+  cleanup.join();
+}
 
 bool TransportRegistry::RegisterBackend(TransportBackendPtr backend) {
   return RegisterBackendWithAbi(std::move(backend), kTransportPluginAbiVersion);
@@ -236,14 +250,32 @@ bool TransportRegistry::RegisterBackendWithAbi(TransportBackendPtr backend,
   if (backends_.count(name) > 0) {
     return false;
   }
+  auto retired = retired_abi_.find(bid);
+  if (retired != retired_abi_.end() && !retired->second.owner.expired() &&
+      (retired->second.version != abi_version ||
+       retired->second.owner.lock().get() != backend.get())) {
+    return false;
+  }
   if (backend_abi_by_id_.count(bid) > 0) {
     AERROR << "Transport backend '" << name << "' collided on backend_id="
            << bid << "; refusing registration";
     return false;
   }
+  retired_abi_.erase(bid);
   backends_[name] = Entry{std::move(backend), false, abi_version};
   backend_abi_by_id_[bid] = abi_version;
   return true;
+}
+
+void TransportRegistry::RetireBackendLocked(const Entry& entry) {
+  const auto id = entry.backend->backend_id();
+  backend_abi_by_id_.erase(id);
+  if (entry.abi_version < kTransportPluginAbiVersion) {
+    std::erase_if(retired_abi_, [](const auto& item) {
+      return item.second.owner.expired();
+    });
+    retired_abi_[id] = {entry.backend, entry.abi_version};
+  }
 }
 
 bool TransportRegistry::UnregisterBackend(const std::string& name) {
@@ -255,7 +287,7 @@ bool TransportRegistry::UnregisterBackend(const std::string& name) {
       return false;
     }
     if (it->second.backend) {
-      backend_abi_by_id_.erase(it->second.backend->backend_id());
+      RetireBackendLocked(it->second);
     }
     removed = std::move(it->second.backend);
     backends_.erase(it);
@@ -286,28 +318,24 @@ uint32_t TransportRegistry::GetBackendAbiVersion(
   return it->second.abi_version;
 }
 
-bool TransportRegistry::IsV4Capable(const ITransportBackend* backend) const {
-  if (!backend) {
-    return false;
-  }
+uint32_t TransportRegistry::BackendAbi(const ITransportBackend* backend) const {
+  if (!backend) return 0;
   std::lock_guard<std::mutex> lk(mtx_);
-  auto it = backend_abi_by_id_.find(backend->backend_id());
-  if (it == backend_abi_by_id_.end()) {
-    return true;  // In-process C++ subclass compiled against current header.
-  }
-  return it->second >= 4;
+  const auto id = backend->backend_id();
+  auto it = backend_abi_by_id_.find(id);
+  if (it != backend_abi_by_id_.end()) return it->second;
+  auto retired = retired_abi_.find(id);
+  if (retired != retired_abi_.end()) return retired->second.version;
+  // Never-registered C++ backends are built against the current header.
+  return kTransportPluginAbiVersion;
+}
+
+bool TransportRegistry::IsV4Capable(const ITransportBackend* backend) const {
+  return BackendAbi(backend) >= 4;
 }
 
 bool TransportRegistry::IsV5Capable(const ITransportBackend* backend) const {
-  if (!backend) {
-    return false;
-  }
-  std::lock_guard<std::mutex> lk(mtx_);
-  auto it = backend_abi_by_id_.find(backend->backend_id());
-  if (it == backend_abi_by_id_.end()) {
-    return true;  // In-process C++ subclass compiled against current header.
-  }
-  return it->second >= 5;
+  return BackendAbi(backend) >= 5;
 }
 
 std::vector<std::string> TransportRegistry::ListBackends() const {
@@ -412,7 +440,8 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
       return false;
     }
     const uint64_t bid = backend->backend_id();
-    if (bid == 0 || backend_abi_by_id_.count(bid) > 0) {
+    if (bid == 0 || backend_abi_by_id_.count(bid) > 0 ||
+        (retired_abi_.contains(bid) && !retired_abi_.at(bid).owner.expired())) {
       AERROR << "Transport plugin '" << name << "' from " << so_path
              << " has invalid or colliding backend_id=" << bid
              << " (rebuild plugin against current transport_backend.h)";
@@ -436,7 +465,7 @@ void TransportRegistry::UnloadAllPlugins() {
     for (auto it = backends_.begin(); it != backends_.end();) {
       if (it->second.is_plugin) {
         if (it->second.backend) {
-          backend_abi_by_id_.erase(it->second.backend->backend_id());
+          RetireBackendLocked(it->second);
         }
         to_shutdown.push_back(std::move(it->second.backend));
         it = backends_.erase(it);
