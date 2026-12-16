@@ -34,7 +34,9 @@
 #include <vector>
 
 #include "cyber/cyber.h"
+#include "cyber/node/lifecycle_node.h"
 #include "cyber/node/node.h"
+#include "cyber/sysmo/v11_watchdog.h"
 #include "cyber/parameter/parameter.h"
 #include "cyber/parameter/parameter_server.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
@@ -492,6 +494,14 @@ TEST(CyberV11CtlTest, CrossProcessNodeAndParameterCli) {
       snap_b.pid = static_cast<int32_t>(getpid());
       snap_b.readers = {"/control/cmd"};
 
+      LifecycleNode lc_node(node, backend, false);
+      lc_node.StartControlPlane();
+
+      sysmo::HeartbeatEmitter hb_emitter(
+          srv_node_a, /*interval_ms=*/40, backend,
+          [&lc_node]() { return static_cast<uint8_t>(lc_node.CurrentState()); });
+      if (!hb_emitter.Start()) _exit(18);
+
       service_discovery::ZenohTopologyBeacon beacon_a;
       service_discovery::ZenohTopologyBeacon beacon_b;
       if (!beacon_a.Start(backend, snap_a)) _exit(14);
@@ -504,6 +514,8 @@ TEST(CyberV11CtlTest, CrossProcessNodeAndParameterCli) {
       uint8_t stop_byte = 0;
       (void)ReadExact(stop_r.get(), &stop_byte, 1);
 
+      hb_emitter.Stop();
+      lc_node.StopControlPlane();
       beacon_b.Stop();
       beacon_a.Stop();
       param_srv.reset();
@@ -750,6 +762,64 @@ TEST(CyberV11CtlTest, CrossProcessNodeAndParameterCli) {
         << watch_res.out;
   }
 
+  // 6. lifecycle get / set (configure -> activate) & invalid transition
+  {
+    const auto get_res = RunCtl(with_base(
+        {"lifecycle", "get", srv_node_a, "--timeout-ms", "2000", "--json"}));
+    EXPECT_EQ(get_res.exit_code, 0) << get_res.err;
+    EXPECT_NE(get_res.out.find("\"state\":\"UNCONFIGURED\""), std::string::npos)
+        << get_res.out;
+
+    const auto cfg_res = RunCtl(with_base(
+        {"lifecycle", "set", srv_node_a, "configure", "--timeout-ms", "2000",
+         "--json"}));
+    EXPECT_EQ(cfg_res.exit_code, 0) << cfg_res.err;
+    EXPECT_NE(cfg_res.out.find("\"state\":\"INACTIVE\""), std::string::npos)
+        << cfg_res.out;
+
+    const auto act_res = RunCtl(with_base(
+        {"lifecycle", "set", srv_node_a, "activate", "--timeout-ms", "2000"}));
+    ASSERT_EQ(act_res.exit_code, 0) << act_res.err;
+    EXPECT_NE(act_res.out.find("-> ACTIVE"), std::string::npos) << act_res.out;
+
+    const auto bad_res = RunCtl(with_base(
+        {"lifecycle", "set", srv_node_a, "configure", "--timeout-ms", "2000"}));
+    EXPECT_EQ(bad_res.exit_code, 1);
+  }
+
+  // 7. health watch: live heartbeat stream (filtered by node, --count 2)
+  {
+    const auto hw_res = RunCtl(with_base(
+        {"health", "watch", srv_node_a, "--count", "2", "--timeout-ms", "5000",
+         "--json"}));
+    EXPECT_EQ(hw_res.exit_code, 0) << hw_res.err;
+    EXPECT_NE(hw_res.out.find("\"node\":\"" + srv_node_a + "\""),
+              std::string::npos)
+        << hw_res.out;
+    EXPECT_NE(hw_res.out.find("\"health\":\"HEALTHY\""), std::string::npos)
+        << hw_res.out;
+    EXPECT_NE(hw_res.out.find("\"lifecycle_state\":\"ACTIVE\""),
+              std::string::npos)
+        << hw_res.out;
+  }
+  {
+    // Unreachable lifecycle node -> exit 1.
+    EXPECT_EQ(RunCtl(with_base({"lifecycle", "get", "nonexistent_lc_node",
+                                "--timeout-ms", "200"}))
+                  .exit_code,
+              1);
+    // health watch timeout failure when --count not met -> exit 1.
+    EXPECT_EQ(RunCtl(with_base({"health", "watch", "nonexistent_hw_node",
+                                "--count", "1", "--timeout-ms", "200"}))
+                  .exit_code,
+              1);
+    // health watch --count 0 quiet timeout -> exit 0.
+    EXPECT_EQ(RunCtl(with_base({"health", "watch", "nonexistent_hw_node",
+                                "--count", "0", "--timeout-ms", "150"}))
+                  .exit_code,
+              0);
+  }
+
   // Cleanly stop server child.
   const uint8_t stop = 1;
   (void)WriteAll(stop_w.get(), &stop, 1);
@@ -759,6 +829,84 @@ TEST(CyberV11CtlTest, CrossProcessNodeAndParameterCli) {
   EXPECT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
 #endif
+}
+
+TEST(CyberV11CtlTest, SecurityCheckOfflineAndNewCommandUsageErrors) {
+  const std::string policy =
+      "inline:enforce = true\n"
+      "allow perception topic pub /sensor/**\n"
+      "deny perception topic pub /sensor/secret\n"
+      "allow planner rpc call /plan/*\n";
+
+  // Allowed rule -> exit 0.
+  {
+    const auto res = RunCtl({"security", "check", "perception", "topic", "pub",
+                             "/sensor/lidar", "--security-policy", policy,
+                             "--json"});
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.out.find("\"allowed\":true"), std::string::npos) << res.out;
+    EXPECT_NE(res.out.find("\"enforced\":true"), std::string::npos) << res.out;
+  }
+
+  // Explicit deny / default deny -> exit 1.
+  {
+    const auto res = RunCtl({"security", "check", "perception", "topic", "pub",
+                             "//sensor/secret/", "--security-policy", policy});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_NE(res.out.find("DENY"), std::string::npos) << res.out;
+  }
+
+  // RPC & param rules.
+  {
+    const auto res = RunCtl({"security", "check", "planner", "rpc", "call",
+                             "/plan/path", "--security-policy", policy});
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.out.find("ALLOW"), std::string::npos) << res.out;
+  }
+
+  // Empty positional role + --role fallback.
+  {
+    const auto res = RunCtl({"security", "check", "", "topic", "pub",
+                             "/sensor/cam", "--role", "perception",
+                             "--security-policy", policy, "--json"});
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.out.find("\"role\":\"perception\""), std::string::npos)
+        << res.out;
+  }
+
+  // Conflicting positional role & --role -> exit 2.
+  EXPECT_EQ(RunCtl({"security", "check", "perception", "topic", "pub",
+                    "/sensor/cam", "--role", "other",
+                    "--security-policy", policy})
+                .exit_code,
+            2);
+
+  // Missing policy -> fail-closed usage error (exit 2) rather than silent ALLOW.
+  EXPECT_EQ(RunCtl({"security", "check", "perception", "topic", "pub",
+                    "/sensor/cam"})
+                .exit_code,
+            2);
+
+  // Explicit enforce = false -> exit 0 with enforced:false.
+  {
+    const auto res = RunCtl({"security", "check", "perception", "topic", "pub",
+                             "/sensor/secret", "--security-policy",
+                             "inline:enforce = false\ndeny * * * **\n",
+                             "--json"});
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.out.find("\"allowed\":true"), std::string::npos) << res.out;
+    EXPECT_NE(res.out.find("\"enforced\":false"), std::string::npos)
+        << res.out;
+  }
+
+  // Usage errors for new subcommands -> exit 2.
+  EXPECT_EQ(RunCtl({"lifecycle", "get"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"lifecycle", "set", "n1", "bogus"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"health", "watch", "n1", "extra"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"security", "check", "r", "badres", "pub", "/t"}).exit_code,
+            2);
+  EXPECT_EQ(
+      RunCtl({"security", "check", "r", "topic", "badact", "/t"}).exit_code, 2);
 }
 
 }  // namespace

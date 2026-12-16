@@ -45,7 +45,10 @@
 #include "glog/logging.h"
 
 #include "cyber/cyber.h"
+#include "cyber/node/lifecycle_node.h"
 #include "cyber/node/node.h"
+#include "cyber/sysmo/v11_watchdog.h"
+#include "cyber/transport/security/security_policy.h"
 #include "cyber/parameter/parameter.h"
 #include "cyber/parameter/parameter_client.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
@@ -128,7 +131,13 @@ void PrintUsage(std::ostream& os) {
      << "  cyber_v11_ctl [options] param get <node_name> <param_name>\n"
      << "  cyber_v11_ctl [options] param set <node_name> <param_name> <value>"
         " [--type auto|int|double|bool|string]\n"
-     << "  cyber_v11_ctl [options] param watch <node_name> [--count N]\n\n"
+     << "  cyber_v11_ctl [options] param watch <node_name> [--count N]\n"
+     << "  cyber_v11_ctl [options] lifecycle get <node_name>\n"
+     << "  cyber_v11_ctl [options] lifecycle set <node_name> "
+        "<configure|activate|deactivate|cleanup|shutdown>\n"
+     << "  cyber_v11_ctl [options] health watch [node_name] [--count N]\n"
+     << "  cyber_v11_ctl [options] security check <role> <resource> <action> "
+        "<target>\n\n"
      << "Options:\n"
      << "  --plugin <path>         Path to libcyber_transport_zenoh.so "
         "(env: CYBER_ZENOH_PLUGIN_PATH)\n"
@@ -139,11 +148,11 @@ void PrintUsage(std::ostream& os) {
      << "  --role <role>           ACL caller role "
         "(env: CYBER_SECURITY_ROLE)\n"
      << "  --timeout-ms <ms>       Operation timeout in ms "
-        "(1..600000; 0..600000 for param watch where 0 = unlimited; default "
+        "(1..600000; 0..600000 for param/health watch where 0 = unlimited; default "
         "2000)\n"
      << "  --type <type>           Value type for 'param set': "
         "auto|int|double|bool|string (default: auto)\n"
-     << "  --count <N>             Stop 'param watch' after N updates "
+     << "  --count <N>             Stop 'param watch' / 'health watch' after N updates "
         "(0 = unlimited)\n"
      << "  --json                  Emit machine-readable JSON (NDJSON for "
         "param watch)\n"
@@ -333,6 +342,19 @@ bool ParseArgs(int argc, char** argv, CliOptions* opts, std::string* err) {
     opts->positional.push_back(arg);
   }
   return true;
+}
+
+std::string SanitizeTextField(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (c < 0x20 || c == 0x7f) {
+      out.push_back('?');
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out;
 }
 
 // RFC 8259 compliant JSON string encoder with strict UTF-8 validation.
@@ -1154,6 +1176,10 @@ int CmdParamWatch(const RuntimeSession& session, const CliOptions& opts,
     }
   }
 
+  if (watch_guard.c) {
+    watch_guard.c->StopWatching();
+    watch_guard.c = nullptr;
+  }
   const uint64_t dropped_count = state->dropped.load(std::memory_order_relaxed);
   if (dropped_count > 0) {
     std::cerr << "Warning: dropped " << dropped_count
@@ -1170,9 +1196,384 @@ int CmdParamWatch(const RuntimeSession& session, const CliOptions& opts,
   return kExitOk;
 }
 
+
+bool ParseLifecycleTransitionCli(const std::string& raw,
+                               apollo::cyber::LifecycleTransition* out) {
+  const std::string low = ToLowerAscii(raw);
+  if (low == "configure") {
+    *out = apollo::cyber::LifecycleTransition::kConfigure;
+    return true;
+  }
+  if (low == "activate") {
+    *out = apollo::cyber::LifecycleTransition::kActivate;
+    return true;
+  }
+  if (low == "deactivate") {
+    *out = apollo::cyber::LifecycleTransition::kDeactivate;
+    return true;
+  }
+  if (low == "cleanup") {
+    *out = apollo::cyber::LifecycleTransition::kCleanup;
+    return true;
+  }
+  if (low == "shutdown") {
+    *out = apollo::cyber::LifecycleTransition::kShutdown;
+    return true;
+  }
+  return false;
+}
+
+bool ParseSecurityResourceCli(
+    const std::string& raw,
+    apollo::cyber::transport::security::ResourceType* out) {
+  using apollo::cyber::transport::security::ResourceType;
+  const std::string low = ToLowerAscii(raw);
+  if (low == "topic") {
+    *out = ResourceType::kTopic;
+    return true;
+  }
+  if (low == "rpc" || low == "service") {
+    *out = ResourceType::kRpc;
+    return true;
+  }
+  if (low == "param" || low == "parameter") {
+    *out = ResourceType::kParam;
+    return true;
+  }
+  if (low == "*" || low == "any") {
+    *out = ResourceType::kAny;
+    return true;
+  }
+  return false;
+}
+
+bool ParseSecurityActionCli(
+    const std::string& raw,
+    apollo::cyber::transport::security::AccessAction* out) {
+  using apollo::cyber::transport::security::AccessAction;
+  const std::string low = ToLowerAscii(raw);
+  if (low == "pub" || low == "publish") {
+    *out = AccessAction::kPublish;
+    return true;
+  }
+  if (low == "sub" || low == "subscribe") {
+    *out = AccessAction::kSubscribe;
+    return true;
+  }
+  if (low == "call") {
+    *out = AccessAction::kCall;
+    return true;
+  }
+  if (low == "serve") {
+    *out = AccessAction::kServe;
+    return true;
+  }
+  if (low == "read" || low == "get") {
+    *out = AccessAction::kRead;
+    return true;
+  }
+  if (low == "write" || low == "set") {
+    *out = AccessAction::kWrite;
+    return true;
+  }
+  if (low == "*" || low == "any") {
+    *out = AccessAction::kAny;
+    return true;
+  }
+  return false;
+}
+
+int CmdSecurityCheck(
+    const CliOptions& opts, const std::string& role,
+    const std::string& resource_str,
+    apollo::cyber::transport::security::ResourceType resource,
+    const std::string& action_str,
+    apollo::cyber::transport::security::AccessAction action,
+    const std::string& target) {
+  auto pol = HybridTransportRouter::Global()->GetSecurityPolicy();
+  if (!pol) {
+    std::cerr << "Error: 'security check' requires --security-policy or "
+                 "CYBER_SECURITY_POLICY\n";
+    return kExitUsageError;
+  }
+  if (!role.empty() && !opts.security_role.empty() &&
+      role != opts.security_role) {
+    std::cerr << "Error: conflicting positional role '" << role
+              << "' and --role '" << opts.security_role << "'\n";
+    return kExitUsageError;
+  }
+  std::string query_role = role;
+  if (query_role.empty() && !opts.security_role.empty()) {
+    query_role = opts.security_role;
+  }
+  if (query_role.empty()) {
+    if (const char* env_role = std::getenv("CYBER_SECURITY_ROLE");
+        env_role && env_role[0] != '\0') {
+      query_role = env_role;
+    }
+  }
+  const std::string eff_role =
+      query_role.empty() ? pol->DefaultRole() : query_role;
+  const bool enforced = pol->IsEnforced();
+  const bool allowed = pol->Authorize(query_role, resource, action, target);
+
+  if (opts.json_output) {
+    std::cout << "{\"allowed\":" << (allowed ? "true" : "false")
+              << ",\"enforced\":" << (enforced ? "true" : "false")
+              << ",\"role\":" << JsonEscape(eff_role)
+              << ",\"resource\":" << JsonEscape(resource_str)
+              << ",\"action\":" << JsonEscape(action_str)
+              << ",\"target\":" << JsonEscape(target) << "}\n";
+  } else {
+    std::cout << (allowed ? "ALLOW" : "DENY")
+              << " role=" << SanitizeTextField(eff_role)
+              << " resource=" << SanitizeTextField(resource_str)
+              << " action=" << SanitizeTextField(action_str)
+              << " target=" << SanitizeTextField(target)
+              << " enforced=" << (enforced ? "true" : "false") << "\n";
+  }
+  if (!std::cout.good()) return kExitRuntimeError;
+  return allowed ? kExitOk : kExitRuntimeError;
+}
+
+int CmdLifecycleGet(const RuntimeSession& session, const CliOptions& opts,
+                    const std::string& target_node) {
+  apollo::cyber::LifecycleClient client(session.backend());
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(opts.timeout_ms);
+  apollo::cyber::LifecycleState state =
+      apollo::cyber::LifecycleState::kUnconfigured;
+  const bool ok = RetryIdempotentUntilDeadline(deadline, [&](uint64_t ms) {
+    return client.GetState(target_node, &state,
+                           static_cast<uint32_t>(std::max<uint64_t>(1, ms)));
+  });
+  if (!ok) {
+    std::cerr << "Error: lifecycle state unreachable for node '" << target_node
+              << "' within " << opts.timeout_ms << " ms\n";
+    return kExitRuntimeError;
+  }
+
+  const char* state_name = apollo::cyber::LifecycleStateName(state);
+  if (opts.json_output) {
+    std::cout << "{\"node\":" << JsonEscape(target_node)
+              << ",\"state\":" << JsonEscape(state_name)
+              << ",\"state_id\":" << static_cast<int>(state) << "}\n";
+  } else {
+    std::cout << target_node << ": " << state_name << " ("
+              << static_cast<int>(state) << ")\n";
+  }
+  return kExitOk;
+}
+
+int CmdLifecycleSet(const RuntimeSession& session, const CliOptions& opts,
+                    const std::string& target_node,
+                    apollo::cyber::LifecycleTransition transition) {
+  apollo::cyber::LifecycleClient client(session.backend());
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(opts.timeout_ms);
+
+  // Establish Zenoh peer/queryable route using read-only GetState before
+  // issuing a single non-retried mutating ChangeState RPC.
+  apollo::cyber::LifecycleState probe_state =
+      apollo::cyber::LifecycleState::kUnconfigured;
+  const bool reachable = RetryIdempotentUntilDeadline(deadline, [&](uint64_t ms) {
+    return client.GetState(target_node, &probe_state,
+                           static_cast<uint32_t>(std::max<uint64_t>(1, ms)));
+  });
+  if (!reachable) {
+    std::cerr << "Error: lifecycle node '" << target_node
+              << "' unreachable within " << opts.timeout_ms << " ms\n";
+    return kExitRuntimeError;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const int64_t rem_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+          .count();
+  if (rem_ms <= 0) {
+    std::cerr << "Error: lifecycle timeout exhausted before transition for node '"
+              << target_node << "'\n";
+    return kExitRuntimeError;
+  }
+  const uint32_t rpc_ms = static_cast<uint32_t>(
+      std::min<int64_t>(std::max<int64_t>(50, rem_ms),
+                        static_cast<int64_t>(kMaxTimeoutMs)));
+  apollo::cyber::LifecycleState new_state = probe_state;
+  const bool ok =
+      client.ChangeState(target_node, transition, &new_state, rpc_ms);
+  const char* trans_name = apollo::cyber::LifecycleTransitionName(transition);
+  const char* new_name = apollo::cyber::LifecycleStateName(new_state);
+  if (!ok) {
+    std::cerr << "Error: lifecycle transition " << trans_name
+              << " failed or rejected for node '" << target_node
+              << "' (state: " << new_name << ")\n";
+    return kExitRuntimeError;
+  }
+
+  if (opts.json_output) {
+    std::cout << "{\"ok\":true,\"node\":" << JsonEscape(target_node)
+              << ",\"transition\":" << JsonEscape(trans_name)
+              << ",\"state\":" << JsonEscape(new_name)
+              << ",\"state_id\":" << static_cast<int>(new_state) << "}\n";
+  } else {
+    std::cout << "OK " << target_node << " [" << trans_name << "] -> "
+              << new_name << "\n";
+  }
+  return kExitOk;
+}
+
+int CmdHealthWatch(const RuntimeSession& session, const CliOptions& opts,
+                   const std::string& filter_node) {
+  struct HealthItem {
+    std::string node_name;
+    std::string health_state;
+    uint8_t lifecycle_state = 0;
+    uint64_t seq = 0;
+    uint64_t uptime_ms = 0;
+  };
+  struct WatchState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<HealthItem> queue;
+    std::atomic<uint64_t> dropped{0};
+  };
+  auto state = std::make_shared<WatchState>();
+
+  auto* router = HybridTransportRouter::Global();
+  const auto sid = router->SubscribeScoped(
+      apollo::cyber::sysmo::watchdog_detail::kHeartbeatChannel,
+      [state, filter_node](const void* data, size_t size,
+                           const apollo::cyber::transport::MessageInfo&) {
+        apollo::cyber::sysmo::HeartbeatFrame frame;
+        if (!apollo::cyber::sysmo::HeartbeatFrame::Decode(data, size, &frame)) {
+          return;
+        }
+        if (!filter_node.empty() && frame.node_name != filter_node) {
+          return;
+        }
+        HealthItem item;
+        item.node_name = std::move(frame.node_name);
+        item.health_state = "HEALTHY";
+        item.lifecycle_state = frame.lifecycle_state;
+        item.seq = frame.seq;
+        item.uptime_ms = frame.uptime_ms;
+        {
+          std::lock_guard<std::mutex> lk(state->mtx);
+          if (state->queue.size() >= kMaxWatchQueueDepth) {
+            state->queue.pop_front();
+            state->dropped.fetch_add(1, std::memory_order_relaxed);
+          }
+          state->queue.push_back(std::move(item));
+        }
+        state->cv.notify_one();
+      },
+      session.backend());
+  if (sid == 0) {
+    std::cerr << "Error: failed to subscribe to health heartbeat channel\n";
+    return kExitRuntimeError;
+  }
+
+  struct SubGuard {
+    HybridTransportRouter* r;
+    HybridTransportRouter::SubscriptionId id;
+    ~SubGuard() {
+      if (r && id != 0) r->UnsubscribeScoped(id);
+    }
+  } sub_guard{router, sid};
+
+  const bool has_timeout = opts.timeout_explicit && opts.timeout_ms > 0;
+  const auto deadline =
+      has_timeout
+          ? (std::chrono::steady_clock::now() +
+             std::chrono::milliseconds(opts.timeout_ms))
+          : std::chrono::steady_clock::time_point::max();
+
+  uint64_t received = 0;
+  bool stdout_broken = false;
+  while (!StopRequested()) {
+    if (opts.watch_count > 0 && received >= opts.watch_count) {
+      break;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (has_timeout && now >= deadline) {
+      break;
+    }
+
+    HealthItem item;
+    bool got = false;
+    {
+      std::unique_lock<std::mutex> lk(state->mtx);
+      if (state->queue.empty()) {
+        const auto next_wake =
+            has_timeout ? std::min(deadline, now + std::chrono::milliseconds(50))
+                        : (now + std::chrono::milliseconds(50));
+        state->cv.wait_until(lk, next_wake,
+                             [&]() { return !state->queue.empty(); });
+      }
+      if (!state->queue.empty()) {
+        item = std::move(state->queue.front());
+        state->queue.pop_front();
+        got = true;
+      }
+    }
+
+    if (got) {
+      ++received;
+      const char* lc_name =
+          apollo::cyber::IsValidLifecycleState(item.lifecycle_state)
+              ? apollo::cyber::LifecycleStateName(
+                    static_cast<apollo::cyber::LifecycleState>(
+                        item.lifecycle_state))
+              : "NONE";
+      if (opts.json_output) {
+        std::cout << "{\"node\":" << JsonEscape(item.node_name)
+                  << ",\"health\":" << JsonEscape(item.health_state)
+                  << ",\"lifecycle_state\":" << JsonEscape(lc_name)
+                  << ",\"seq\":" << item.seq
+                  << ",\"uptime_ms\":" << item.uptime_ms << "}\n"
+                  << std::flush;
+      } else {
+        std::cout << SanitizeTextField(item.node_name) << " health=" << item.health_state
+                  << " lifecycle=" << lc_name << " seq=" << item.seq
+                  << " uptime_ms=" << item.uptime_ms << "\n"
+                  << std::flush;
+      }
+      if (!std::cout.good()) {
+        stdout_broken = true;
+        break;
+      }
+    }
+  }
+
+  if (sub_guard.id != 0) {
+    router->UnsubscribeScoped(sub_guard.id);
+    sub_guard.id = 0;
+  }
+  const uint64_t dropped_count = state->dropped.load(std::memory_order_relaxed);
+  if (dropped_count > 0) {
+    std::cerr << "Warning: dropped " << dropped_count
+              << " health heartbeat(s) due to queue overflow\n";
+  }
+  if (stdout_broken) {
+    return kExitRuntimeError;
+  }
+  if (opts.watch_count > 0 && received < opts.watch_count) {
+    std::cerr << "Error: received " << received << " of " << opts.watch_count
+              << " expected health event(s)\n";
+    return kExitRuntimeError;
+  }
+  return kExitOk;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  {
+    struct sigaction ign {};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    sigaction(SIGPIPE, &ign, nullptr);
+  }
   CliOptions opts;
   std::string parse_err;
   if (!ParseArgs(argc, argv, &opts, &parse_err)) {
@@ -1194,16 +1595,22 @@ int main(int argc, char** argv) {
   const std::string& sub = opts.positional[1];
   const bool is_param_set = (cmd == "param" && sub == "set");
   const bool is_param_watch = (cmd == "param" && sub == "watch");
+  const bool is_lifecycle_get = (cmd == "lifecycle" && sub == "get");
+  const bool is_lifecycle_set = (cmd == "lifecycle" && sub == "set");
+  const bool is_health_watch = (cmd == "health" && sub == "watch");
+  const bool is_security_check = (cmd == "security" && sub == "check");
+  const bool is_watch_cmd = is_param_watch || is_health_watch;
 
   if (opts.type_explicit && !is_param_set) {
     std::cerr << "Error: --type is only valid for 'param set'\n";
     return kExitUsageError;
   }
-  if (opts.count_explicit && !is_param_watch) {
-    std::cerr << "Error: --count is only valid for 'param watch'\n";
+  if (opts.count_explicit && !is_watch_cmd) {
+    std::cerr
+        << "Error: --count is only valid for 'param watch' and 'health watch'\n";
     return kExitUsageError;
   }
-  if (opts.timeout_explicit && opts.timeout_ms == 0 && !is_param_watch) {
+  if (opts.timeout_explicit && opts.timeout_ms == 0 && !is_watch_cmd) {
     std::cerr << "Error: --timeout-ms must be >= 1 for '" << cmd << " " << sub
               << "'\n";
     return kExitUsageError;
@@ -1211,6 +1618,13 @@ int main(int argc, char** argv) {
 
   // Validate command structure & typed arguments BEFORE spinning up runtime.
   Parameter parsed_param;
+  apollo::cyber::LifecycleTransition parsed_transition =
+      apollo::cyber::LifecycleTransition::kConfigure;
+  apollo::cyber::transport::security::ResourceType parsed_sec_res =
+      apollo::cyber::transport::security::ResourceType::kTopic;
+  apollo::cyber::transport::security::AccessAction parsed_sec_act =
+      apollo::cyber::transport::security::AccessAction::kPublish;
+
   if (cmd == "node" && sub == "list") {
     if (opts.positional.size() != 2) {
       std::cerr << "Error: 'node list' does not accept positional arguments\n";
@@ -1249,6 +1663,46 @@ int main(int argc, char** argv) {
   } else if (is_param_watch) {
     if (opts.positional.size() != 3 || opts.positional[2].empty()) {
       std::cerr << "Error: usage: cyber_v11_ctl param watch <node_name>\n";
+      return kExitUsageError;
+    }
+  } else if (is_lifecycle_get) {
+    if (opts.positional.size() != 3 || opts.positional[2].empty()) {
+      std::cerr << "Error: usage: cyber_v11_ctl lifecycle get <node_name>\n";
+      return kExitUsageError;
+    }
+  } else if (is_lifecycle_set) {
+    if (opts.positional.size() != 4 || opts.positional[2].empty() ||
+        opts.positional[3].empty()) {
+      std::cerr << "Error: usage: cyber_v11_ctl lifecycle set <node_name> "
+                   "<configure|activate|deactivate|cleanup|shutdown>\n";
+      return kExitUsageError;
+    }
+    if (!ParseLifecycleTransitionCli(opts.positional[3], &parsed_transition)) {
+      std::cerr << "Error: invalid lifecycle transition '" << opts.positional[3]
+                << "' (expected configure|activate|deactivate|cleanup|shutdown)\n";
+      return kExitUsageError;
+    }
+  } else if (is_health_watch) {
+    if (opts.positional.size() > 3 ||
+        (opts.positional.size() == 3 && opts.positional[2].empty())) {
+      std::cerr << "Error: usage: cyber_v11_ctl health watch [node_name]\n";
+      return kExitUsageError;
+    }
+  } else if (is_security_check) {
+    if (opts.positional.size() != 6 || opts.positional[3].empty() ||
+        opts.positional[4].empty() || opts.positional[5].empty()) {
+      std::cerr << "Error: usage: cyber_v11_ctl security check <role> "
+                   "<resource> <action> <target>\n";
+      return kExitUsageError;
+    }
+    if (!ParseSecurityResourceCli(opts.positional[3], &parsed_sec_res)) {
+      std::cerr << "Error: invalid resource '" << opts.positional[3]
+                << "' (expected topic|rpc|param|*)\n";
+      return kExitUsageError;
+    }
+    if (!ParseSecurityActionCli(opts.positional[4], &parsed_sec_act)) {
+      std::cerr << "Error: invalid action '" << opts.positional[4]
+                << "' (expected pub|sub|call|serve|read|write|*)\n";
       return kExitUsageError;
     }
   } else {
@@ -1298,6 +1752,12 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (is_security_check) {
+    return CmdSecurityCheck(opts, opts.positional[2], opts.positional[3],
+                            parsed_sec_res, opts.positional[4], parsed_sec_act,
+                            opts.positional[5]);
+  }
+
   RuntimeSession session;
   std::string init_err;
   if (!session.Init(opts, &init_err)) {
@@ -1323,6 +1783,18 @@ int main(int argc, char** argv) {
   }
   if (is_param_watch) {
     return CmdParamWatch(session, opts, opts.positional[2]);
+  }
+  if (is_lifecycle_get) {
+    return CmdLifecycleGet(session, opts, opts.positional[2]);
+  }
+  if (is_lifecycle_set) {
+    return CmdLifecycleSet(session, opts, opts.positional[2],
+                           parsed_transition);
+  }
+  if (is_health_watch) {
+    const std::string filter =
+        opts.positional.size() == 3 ? opts.positional[2] : "";
+    return CmdHealthWatch(session, opts, filter);
   }
   return kExitUsageError;
 }
