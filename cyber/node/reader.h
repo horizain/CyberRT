@@ -36,6 +36,7 @@
 #include "cyber/croutine/routine_factory.h"
 #include "cyber/data/data_visitor.h"
 #include "cyber/message/message_traits.h"
+#include "cyber/message/pod_traits.h"
 #include "cyber/node/reader_base.h"
 #include "cyber/scheduler/scheduler_factory.h"
 #include "cyber/service_discovery/topology_manager.h"
@@ -50,6 +51,12 @@ namespace cyber {
 
 template <typename M0>
 using CallbackFunc = std::function<void(const std::shared_ptr<M0>&)>;
+
+template <typename M0>
+using PodViewCallback = std::function<void(const M0&)>;
+
+struct PodViewTag {};
+inline constexpr PodViewTag kPodView{};
 
 using proto::RoleType;
 
@@ -68,6 +75,15 @@ class Reader : public ReaderBase {
   explicit Reader(const proto::RoleAttributes& role_attr,
                   const CallbackFunc<MessageT>& reader_func = nullptr,
                   uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE);
+
+  // Zero-deserialize direct-view constructor for POD messages: invokes
+  // pod_view_func directly on the incoming SHM payload without heap allocation
+  // or Protobuf parsing. Note: Observe()/GetLatestObserved()/Empty() are not
+  // populated in direct-view plugin mode; HasReceived() and GetDelaySec() are.
+  Reader(const proto::RoleAttributes& role_attr, PodViewTag,
+         PodViewCallback<MessageT> pod_view_func,
+         uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE)
+    requires message::IsPodMessageV<MessageT>;
   virtual ~Reader();
 
   bool Init() override;
@@ -112,6 +128,8 @@ class Reader : public ReaderBase {
   void OnChannelChange(const proto::ChangeMsg& change_msg);
 
   CallbackFunc<MessageT> reader_func_;
+  PodViewCallback<MessageT> pod_view_func_;
+  std::atomic<bool> pod_view_received_{false};
   ReceiverPtr receiver_ = nullptr;
   std::string croutine_name_;
 
@@ -133,6 +151,19 @@ Reader<MessageT>::Reader(const proto::RoleAttributes& role_attr,
     : ReaderBase(role_attr),
       pending_queue_size_(pending_queue_size),
       reader_func_(reader_func) {
+  blocker_.reset(new blocker::Blocker<MessageT>(blocker::BlockerAttr(
+      role_attr.qos_profile().depth(), role_attr.channel_name())));
+}
+
+template <typename MessageT>
+Reader<MessageT>::Reader(const proto::RoleAttributes& role_attr, PodViewTag,
+                         PodViewCallback<MessageT> pod_view_func,
+                         uint32_t pending_queue_size)
+  requires message::IsPodMessageV<MessageT>
+    : ReaderBase(role_attr),
+      pending_queue_size_(pending_queue_size),
+      reader_func_(nullptr),
+      pod_view_func_(std::move(pod_view_func)) {
   blocker_.reset(new blocker::Blocker<MessageT>(blocker::BlockerAttr(
       role_attr.qos_profile().depth(), role_attr.channel_name())));
 }
@@ -184,7 +215,8 @@ bool Reader<MessageT>::Init() {
       transport::HybridTransportRouter::Global()->ResolveBackend(
           role_attr_.channel_name());
   if (routed_backend != nullptr) {
-    if constexpr (!message::HasSerializer<MessageT>::value) {
+    if constexpr (!message::HasSerializer<MessageT>::value &&
+                  !message::IsPodMessageV<MessageT>) {
       AWARN << "Channel '" << role_attr_.channel_name()
             << "' routed to plugin backend '" << routed_backend->Name()
             << "' but MessageT has no serializer; falling back to CyberRT "
@@ -230,17 +262,46 @@ bool Reader<MessageT>::Init() {
               }
             } guard{state, tid};
 
-            if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
-              return;
-            }
-            auto msg = std::make_shared<MessageT>();
-            if (!message::ParseFromArray(data, static_cast<int>(size),
-                                         msg.get())) {
-              return;
-            }
-            this->Enqueue(msg);
-            if (this->reader_func_ != nullptr) {
-              this->reader_func_(msg);
+            if constexpr (message::IsPodMessageV<MessageT>) {
+              const bool dispatched = message::DispatchPodView<MessageT>(
+                  data, size, [this](const MessageT& view, bool) {
+                    if (this->pod_view_func_ != nullptr) {
+                      {
+                        std::lock_guard<std::mutex> lk(this->recv_time_mtx_);
+                        this->second_to_lastest_recv_time_sec_ =
+                            this->latest_recv_time_sec_;
+                        this->latest_recv_time_sec_ = Time::Now().ToSecond();
+                      }
+                      this->pod_view_received_.store(true,
+                                                     std::memory_order_release);
+                      this->pod_view_func_(view);
+                    } else {
+                      auto msg = std::make_shared<MessageT>(view);
+                      this->Enqueue(msg);
+                      if (this->reader_func_ != nullptr) {
+                        this->reader_func_(msg);
+                      }
+                    }
+                  });
+              if (!dispatched) {
+                AWARN_EVERY(100)
+                    << "Dropped invalid/mismatched POD frame on channel '"
+                    << this->role_attr_.channel_name() << "' (size=" << size
+                    << ")";
+              }
+            } else {
+              if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                return;
+              }
+              auto msg = std::make_shared<MessageT>();
+              if (!message::ParseFromArray(data, static_cast<int>(size),
+                                           msg.get())) {
+                return;
+              }
+              this->Enqueue(msg);
+              if (this->reader_func_ != nullptr) {
+                this->reader_func_(msg);
+              }
             }
           },
           routed_backend);
@@ -310,6 +371,15 @@ bool Reader<MessageT>::Init() {
               this->role_attr_, cyber_latency);
         }
       }
+    };
+  } else if (pod_view_func_ != nullptr) {
+    func = [this](const std::shared_ptr<MessageT>& msg) {
+      if (msg == nullptr) {
+        return;
+      }
+      this->pod_view_received_.store(true, std::memory_order_release);
+      this->Enqueue(msg);
+      this->pod_view_func_(*msg);
     };
   } else {
     func = [this](const std::shared_ptr<MessageT>& msg) { this->Enqueue(msg); };
@@ -417,7 +487,8 @@ void Reader<MessageT>::OnChannelChange(const proto::ChangeMsg& change_msg) {
 
 template <typename MessageT>
 bool Reader<MessageT>::HasReceived() const {
-  return !blocker_->IsPublishedEmpty();
+  return pod_view_received_.load(std::memory_order_acquire) ||
+         !blocker_->IsPublishedEmpty();
 }
 
 template <typename MessageT>
@@ -460,6 +531,7 @@ std::shared_ptr<MessageT> Reader<MessageT>::GetOldestObserved() const {
 
 template <typename MessageT>
 void Reader<MessageT>::ClearData() {
+  pod_view_received_.store(false, std::memory_order_release);
   blocker_->ClearPublished();
   blocker_->ClearObserved();
 }

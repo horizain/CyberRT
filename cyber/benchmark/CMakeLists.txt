@@ -30,3 +30,14 @@ target_link_libraries(cyber_ros2_zenoh_bridge_bench PRIVATE
 set_target_properties(cyber_ros2_zenoh_bridge_bench PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/cyber/benchmark"
 )
+
+add_executable(cyber_pod_vs_protobuf_bench
+  pod_vs_protobuf_bench.cc
+)
+target_link_libraries(cyber_pod_vs_protobuf_bench PRIVATE
+  cyber::core
+  Threads::Threads
+)
+set_target_properties(cyber_pod_vs_protobuf_bench PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/cyber/benchmark"
+)
