@@ -108,6 +108,8 @@ struct CliOptions {
   bool json_output = false;
   std::string plugin_path;
   std::string zenoh_config;
+  std::string security_policy;
+  std::string security_role;
   uint64_t timeout_ms = kDefaultTimeoutMs;
   bool timeout_explicit = false;
   ParamValueType param_type = ParamValueType::kAuto;
@@ -132,6 +134,10 @@ void PrintUsage(std::ostream& os) {
         "(env: CYBER_ZENOH_PLUGIN_PATH)\n"
      << "  --zenoh-config <cfg>    Zenoh backend config "
         "(env: CYBER_ZENOH_CONFIG, default: mode=peer;multicast=1;shm=0)\n"
+     << "  --security-policy <p>   ACL policy file path or 'inline:<spec>' "
+        "(env: CYBER_SECURITY_POLICY)\n"
+     << "  --role <role>           ACL caller role "
+        "(env: CYBER_SECURITY_ROLE)\n"
      << "  --timeout-ms <ms>       Operation timeout in ms "
         "(1..600000; 0..600000 for param watch where 0 = unlimited; default "
         "2000)\n"
@@ -255,6 +261,14 @@ bool ParseArgs(int argc, char** argv, CliOptions* opts, std::string* err) {
     }
     if (!end_of_flags && arg == "--zenoh-config") {
       if (!require_value(arg, &opts->zenoh_config)) return false;
+      continue;
+    }
+    if (!end_of_flags && arg == "--security-policy") {
+      if (!require_value(arg, &opts->security_policy)) return false;
+      continue;
+    }
+    if (!end_of_flags && arg == "--role") {
+      if (!require_value(arg, &opts->security_role)) return false;
       continue;
     }
     if (!end_of_flags && arg == "--timeout-ms") {
@@ -1241,6 +1255,47 @@ int main(int argc, char** argv) {
     std::cerr << "Error: unknown command '" << cmd << " " << sub << "'\n";
     PrintUsage(std::cerr);
     return kExitUsageError;
+  }
+
+  {
+    auto* router = HybridTransportRouter::Global();
+    if (!opts.security_policy.empty()) {
+      auto pol = std::make_shared<
+          apollo::cyber::transport::security::SecurityPolicy>();
+      std::string sec_err;
+      bool enforce_explicit = false;
+      constexpr const char* kInline = "inline:";
+      const bool ok =
+          (opts.security_policy.rfind(kInline, 0) == 0)
+              ? pol->LoadFromString(opts.security_policy.substr(7), &sec_err,
+                                    &enforce_explicit)
+              : pol->LoadFromFile(opts.security_policy, &sec_err,
+                                  &enforce_explicit);
+      if (!ok) {
+        std::cerr << "Error: failed to load --security-policy: " << sec_err
+                  << "\n";
+        return kExitRuntimeError;
+      }
+      if (!enforce_explicit) {
+        pol->SetEnforce(true);
+      }
+      router->SetSecurityPolicy(pol);
+    } else if (const char* env_pol = std::getenv("CYBER_SECURITY_POLICY");
+               (env_pol && env_pol[0] != '\0') ||
+               (std::getenv("CYBER_SECURITY_ENFORCE") &&
+                std::getenv("CYBER_SECURITY_ENFORCE")[0] != '\0')) {
+      auto pol = apollo::cyber::transport::security::SecurityPolicy::Global();
+      std::string sec_err;
+      if (!pol->LoadFromEnv(&sec_err)) {
+        std::cerr << "Error: failed to load CYBER_SECURITY_POLICY: " << sec_err
+                  << "\n";
+        return kExitRuntimeError;
+      }
+      router->SetSecurityPolicy(pol);
+    }
+    if (!opts.security_role.empty()) {
+      router->SetSecurityRole(opts.security_role);
+    }
   }
 
   RuntimeSession session;

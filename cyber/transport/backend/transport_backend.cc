@@ -489,6 +489,45 @@ void HybridTransportRouter::ClearRoutes() {
   routes_.clear();
 }
 
+void HybridTransportRouter::SetSecurityPolicy(
+    std::shared_ptr<security::SecurityPolicy> policy) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  security_policy_ = std::move(policy);
+}
+
+std::shared_ptr<security::SecurityPolicy>
+HybridTransportRouter::GetSecurityPolicy() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return security_policy_;
+}
+
+void HybridTransportRouter::SetSecurityRole(const std::string& role) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  security_role_ = role;
+}
+
+std::string HybridTransportRouter::GetSecurityRole() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return security_role_;
+}
+
+bool HybridTransportRouter::Authorize(security::ResourceType resource,
+                                      security::AccessAction action,
+                                      const std::string& target,
+                                      const std::string& role_override) const {
+  std::shared_ptr<security::SecurityPolicy> policy;
+  std::string role;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    policy = security_policy_;
+    role = role_override.empty() ? security_role_ : role_override;
+  }
+  if (!policy) {
+    return true;
+  }
+  return policy->Authorize(role, resource, action, target);
+}
+
 size_t HybridTransportRouter::LoadRoutesFromString(
     const std::string& routes_spec) {
   size_t applied = 0;
@@ -572,6 +611,32 @@ bool HybridTransportRouter::LoadFromEnvLocked() {
     }
   }
 
+  const char* sec_pol_env = std::getenv("CYBER_SECURITY_POLICY");
+  const char* sec_enf_env = std::getenv("CYBER_SECURITY_ENFORCE");
+  const char* sec_role_env = std::getenv("CYBER_SECURITY_ROLE");
+  if ((sec_pol_env && sec_pol_env[0] != '\0') ||
+      (sec_enf_env && sec_enf_env[0] != '\0') ||
+      (sec_role_env && sec_role_env[0] != '\0')) {
+    auto pol = (this == Global())
+                   ? security::SecurityPolicy::Global()
+                   : std::make_shared<security::SecurityPolicy>();
+    std::string sec_err;
+    const bool sec_ok = pol->LoadFromEnv(&sec_err);
+    if (!sec_ok) {
+      AERROR << "Failed to load CYBER_SECURITY_POLICY (entering fail-closed): "
+             << sec_err;
+      pol->EnterFailClosedState();
+      all_ok = false;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!security_policy_ || !sec_ok) {
+      security_policy_ = pol;
+    }
+    if (sec_role_env && sec_role_env[0] != '\0' && security_role_.empty()) {
+      security_role_ = TrimCopy(sec_role_env);
+    }
+  }
+
   env_loaded_.store(true, std::memory_order_release);
   return all_ok;
 }
@@ -620,6 +685,10 @@ TransportBackendPtr HybridTransportRouter::ResolveBackend(
 
 LoanedBuffer HybridTransportRouter::Loan(const std::string& channel,
                                          size_t size) const {
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, channel)) {
+    return LoanedBuffer{};
+  }
   auto b = ResolveBackend(channel);
   return b ? b->Loan(channel, size) : LoanedBuffer{};
 }
@@ -689,6 +758,10 @@ bool HybridTransportRouter::ConfigurePublisher(
     const std::string& channel, const TransportQos& qos,
     TransportBackendPtr pinned_backend) {
   if (channel.empty()) return false;
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, channel)) {
+    return false;
+  }
   auto b = pinned_backend ? std::move(pinned_backend) : ResolveBackend(channel);
   if (!b) return false;
 
@@ -738,7 +811,8 @@ void HybridTransportRouter::ReleasePublisher(
 bool HybridTransportRouter::PublishLoanedOnBackend(
     const TransportBackendPtr& b, const std::string& channel,
     LoanedBuffer&& buffer, const MessageInfo& info) const {
-  if (!b) {
+  if (!b || !Authorize(security::ResourceType::kTopic,
+                       security::AccessAction::kPublish, channel)) {
     buffer.reset();
     return false;
   }
@@ -776,6 +850,10 @@ bool HybridTransportRouter::PublishOnBackend(const TransportBackendPtr& b,
                                              const void* data, size_t size,
                                              const MessageInfo& info) const {
   if (!b) return false;
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, channel)) {
+    return false;
+  }
   const bool ok = b->Publish(channel, data, size, info);
   if (ok && !BackendSupportsNativeQos(b.get())) {
     RecordLatchSample(b.get(), channel, data, size, info);
@@ -791,6 +869,10 @@ bool HybridTransportRouter::Publish(const std::string& channel,
 
 bool HybridTransportRouter::Subscribe(const std::string& channel,
                                       RawMessageCallback callback) const {
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kSubscribe, channel)) {
+    return false;
+  }
   auto b = ResolveBackend(channel);
   return b ? b->Subscribe(channel, std::move(callback)) : false;
 }
@@ -937,6 +1019,10 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
     const TransportQos& qos, QosEventCallback event_cb,
     TransportBackendPtr pinned_backend) {
   if (channel.empty() || !callback) {
+    return 0;
+  }
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kSubscribe, channel)) {
     return 0;
   }
   auto backend = pinned_backend ? std::move(pinned_backend)

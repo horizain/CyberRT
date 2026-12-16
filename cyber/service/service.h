@@ -260,9 +260,15 @@ bool Service<Request, Response>::Init() {
 
   // Zero-DDS V11 plugin RPC path (e.g., Zenoh Queryable) when routed via
   // HybridTransportRouter::Global().
-  transport::HybridTransportRouter::Global()->EnsureEnvLoaded();
-  auto routed_backend =
-      transport::HybridTransportRouter::Global()->ResolveBackend(service_name_);
+  auto* router = transport::HybridTransportRouter::Global();
+  router->EnsureEnvLoaded();
+  if (!router->Authorize(transport::security::ResourceType::kRpc,
+                         transport::security::AccessAction::kServe,
+                         service_name_)) {
+    AWARN << "ACL denied RPC serve for service '" << service_name_ << "'";
+    return false;
+  }
+  auto routed_backend = router->ResolveBackend(service_name_);
   if (routed_backend != nullptr && routed_backend->SupportsRpc()) {
     constexpr bool kCanCodec =
         (message::HasSerializer<Request>::value ||
