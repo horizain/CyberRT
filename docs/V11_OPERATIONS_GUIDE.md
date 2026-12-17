@@ -67,6 +67,26 @@ g++ main.cc $(pkg-config --cflags --libs cyber) -o my_node
 - **QoS 契约（ABI v4）**：支持 `QosReliability`（`kReliable` / `kBestEffort`）、`QosDurability`（`kVolatile` / `kTransientLocal` 锁存缓存）、`depth`（历史深度）与 `deadline_ms` / `liveliness_lease_ms` 契约透传。
 - **Zenoh `RLIMIT_MEMLOCK` 注意事项**：容器或受限环境下若 `ulimit -l < 32 MiB`，建议在 Zenoh 配置中使用 `shm=0` 回退至零丢包 TCP；实体工控机配置 `ulimit -l unlimited` 后可开启 `shm=1`。
 
+### 2.1 POSIX 共享内存的冷启动与接收长尾
+
+默认按需映射数据页。新建共享段时仅批量准备 State 和 Block 元数据，扩容仍按通道互斥。零超时写入会尝试获取可用块，首次映射和扩容仍有系统调用开销。
+
+对固定尺寸的 `ShmLoanChannel<T>`，可在收发两端用 `InitPrefaulted(max_bytes, notifier_name)` 代替 `Init(notifier_name)`。例如 64 KiB 的帧可给初始映射设置 24 MiB 上限。预算覆盖全部槽位、元数据和 Arena，同一段由多个进程共享。预算不足、已有段过大或底层预分配失败时返回 `false`，调用方应检查返回值。初始化提前分配共享内存并请求内核建立页表，页面没有锁定。其他进程后续扩容时，新映射仍按需触页。
+
+线程调度需要单独设置。先观察接收线程的 `/proc/<pid>/task/<tid>/schedstat` 第二列增量，确认慢帧期间是否有明显的可运行排队时间。
+
+- `ShmDispatcher` 使用调度配置中的 `shm_disp`。两个示例配置使用 `SCHED_RR`、优先级 1，未指定绑核。
+- 直接调用 `ShmLoanChannel<T>::Take` 的线程由应用创建。可在专用接收线程进入循环前调用 `apollo::cyber::scheduler::SetSchedPolicy(&receiver, "SCHED_RR", 1)`，其中 `receiver` 是已启动、等待放行的 `std::thread`。检查返回值及线程实际策略。权限不足时保留普通调度，并记录降级。不要在实时接收线程中执行推理、磁盘写入或无界忙等。
+
+两类负载的接收配置应分别验证。
+
+- 周期流可使用前述低优先级 `SCHED_RR` 配合阻塞式 `Take(timeout_ms)`。持续满载的实时轮询会耗尽内核的实时调度配额，产生长时间停顿。
+- 不限速突发流可在专用 `SCHED_OTHER` 接收线程使用 `TakeWithSpin(timeout_ms, 15)`，先轮询最多 15 µs，再进入原有 futex 等待。单次轮询上限为 50 µs，计入总超时。零超时不会增加轮询。建议先保持默认 nice 值。RK3588S 的等工作量压测中，单独把接收线程提高到 nice -20 会延长后台扩容的完成时间。
+
+两种接收接口都不会自行提权、改变绑核或调度策略。轮询会增加 CPU 占用，保留默认 `Take` 即可关闭。
+
+验收时分别记录每轮 P99.9、最大值、实际收发帧数、序号及内容校验、过期通知和后台扩容次数。核对发布速率和不限速吞吐，避免因后台工作量变少而低估长尾。
+
 ---
 
 ## 3. 安全访问控制 (ACL `SecurityPolicy`) 与 Zenoh TLS/mTLS

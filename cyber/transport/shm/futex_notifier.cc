@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -166,6 +167,11 @@ bool FutexNotifier::Notify(const ReadableInfo& info) {
 }
 
 bool FutexNotifier::Listen(int timeout_ms, ReadableInfo* info) {
+  return ListenWithSpin(timeout_ms, 0, info);
+}
+
+bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
+                                   ReadableInfo* info) {
   if (info == nullptr) {
     AERROR << "info nullptr.";
     return false;
@@ -183,10 +189,15 @@ bool FutexNotifier::Listen(int timeout_ms, ReadableInfo* info) {
     return false;
   }
 
+  const uint64_t start_ns = timeout_ms > 0 ? NowMonotonicNs() : 0;
   const uint64_t deadline_ns =
-      timeout_ms > 0
-          ? NowMonotonicNs() + static_cast<uint64_t>(timeout_ms) * 1000000ULL
-          : 0;
+      timeout_ms > 0 ? start_ns + static_cast<uint64_t>(timeout_ms) * 1000000ULL
+                     : 0;
+  // Bound the poll even if the caller supplies an excessive budget. Never
+  // restart it after a spurious wake or a partially published slot.
+  constexpr uint32_t kMaxSpinUs = 50;
+  const uint64_t spin_until =
+      timeout_ms > 0 ? start_ns + std::min(spin_us, kMaxSpinUs) * 1000ULL : 0;
 
   uint32_t incomplete_spins = 0;
 
@@ -249,7 +260,9 @@ bool FutexNotifier::Listen(int timeout_ms, ReadableInfo* info) {
       if (timeout_ms <= 0 && incomplete_spins > 64) {
         return false;
       }
-      if (timeout_ms > 0 && NowMonotonicNs() >= deadline_ns) {
+      const uint64_t now_ns = timeout_ms > 0 ? NowMonotonicNs() : 0;
+      if (now_ns < spin_until) continue;
+      if (timeout_ms > 0 && now_ns >= deadline_ns) {
         // Skip wedged slot from a crashed writer if deadline expired.
         next_seq_.store(local_next + 1, std::memory_order_release);
         return false;
@@ -272,6 +285,7 @@ bool FutexNotifier::Listen(int timeout_ms, ReadableInfo* info) {
     if (now_ns >= deadline_ns) {
       return false;
     }
+    if (now_ns < spin_until) continue;
     const uint64_t remain_ns = deadline_ns - now_ns;
     struct timespec ts {};
     ts.tv_sec = static_cast<time_t>(remain_ns / 1000000000ULL);

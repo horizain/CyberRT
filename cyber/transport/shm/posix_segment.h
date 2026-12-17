@@ -17,6 +17,7 @@
 #ifndef CYBER_TRANSPORT_SHM_POSIX_SEGMENT_H_
 #define CYBER_TRANSPORT_SHM_POSIX_SEGMENT_H_
 
+#include <memory>
 #include <string>
 
 #include "cyber/transport/shm/segment.h"
@@ -30,6 +31,10 @@ class PosixSegment : public Segment {
   explicit PosixSegment(uint64_t channel_id);
   virtual ~PosixSegment();
 
+  // Opt in before the first loan. The budget includes the whole mapping.
+  static std::shared_ptr<PosixSegment> CreatePrefaulted(
+      uint64_t channel_id, size_t payload, size_t max_bytes);
+
   static const char* Type() { return "posix"; }
 
  private:
@@ -39,7 +44,7 @@ class PosixSegment : public Segment {
   bool OpenOrCreate() override;
 
   std::string shm_name_;
-  size_t mapped_size_ = 0;
+  size_t prefault_limit_ = 0;
 };
 
 }  // namespace transport

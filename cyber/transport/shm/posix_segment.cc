@@ -19,9 +19,11 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -39,6 +41,53 @@ namespace cyber {
 namespace transport {
 
 namespace {
+
+// Only for a new, exclusively created object. Populate just the control
+// pages before mmap: simultaneous first-write faults otherwise contend with
+// other channels' mmap/munmap in the same process. Payloads stay sparse.
+bool PopulateMetadata(int fd, size_t bytes) {
+  static char zeros[16 * 1024] = {};
+  constexpr int kMaxBuffers = 32;
+  off_t offset = 0;
+  while (bytes != 0) {
+    iovec buffers[kMaxBuffers];
+    int count = 0;
+    size_t remaining = bytes;
+    while (remaining != 0 && count < kMaxBuffers) {
+      const size_t n = std::min(remaining, sizeof(zeros));
+      buffers[count++] = {zeros, n};
+      remaining -= n;
+    }
+    const ssize_t written = pwritev(fd, buffers, count, offset);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) {
+      if (written == 0) errno = EIO;
+      return false;
+    }
+    offset += written;
+    bytes -= static_cast<size_t>(written);
+  }
+  return true;
+}
+
+// MAP_POPULATE alone is best-effort. Reserve the tmpfs backing first so an
+// exhausted device fails initialization instead of faulting on a later write.
+void* MapSegment(int fd, size_t size, size_t limit) {
+  int flags = MAP_SHARED;
+  if (limit != 0) {
+    if (size > limit) {
+      errno = EFBIG;
+      return MAP_FAILED;
+    }
+    int rc;
+    do {
+      rc = fallocate(fd, 0, 0, static_cast<off_t>(size));
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return MAP_FAILED;
+    flags |= MAP_POPULATE;
+  }
+  return mmap(nullptr, size, PROT_READ | PROT_WRITE, flags, fd, 0);
+}
 
 uint64_t NextSegmentGenerationSeed() {
   struct timespec ts {};
@@ -58,6 +107,21 @@ PosixSegment::PosixSegment(uint64_t channel_id) : Segment(channel_id) {
 }
 
 PosixSegment::~PosixSegment() { Destroy(); }
+
+std::shared_ptr<PosixSegment> PosixSegment::CreatePrefaulted(
+    uint64_t channel_id, size_t payload, size_t max_bytes) {
+  if (payload > ShmConf::MaxMessageSize() ||
+      ShmConf(payload).managed_shm_size() > max_bytes) {
+    return nullptr;
+  }
+  auto segment = std::make_shared<PosixSegment>(channel_id);
+  segment->prefault_limit_ = max_bytes;
+  if (!segment->InitOnly(payload)) return nullptr;
+  // A subsequent external resize can have a different capacity. Only the
+  // initial mapping was budgeted. Later remaps follow the normal sparse path.
+  segment->prefault_limit_ = 0;
+  return segment;
+}
 
 bool PosixSegment::OpenOrCreate() {
   if (init_) {
@@ -84,9 +148,18 @@ bool PosixSegment::OpenOrCreate() {
     return false;
   }
 
+  const size_t metadata =
+      sizeof(State) +
+      (conf_.block_num() + ShmConf::ARENA_BLOCK_NUM) * sizeof(Block);
+  if (!prefault_limit_ && !PopulateMetadata(fd, metadata)) {
+    AERROR << "Failed to reserve SHM metadata: " << strerror(errno);
+    close(fd);
+    shm_unlink(shm_name_.c_str());
+    return false;
+  }
+
   // attach managed_shm_
-  void* mapped =
-      mmap(nullptr, req_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  void* mapped = MapSegment(fd, req_size, prefault_limit_);
   close(fd);
   if (mapped == MAP_FAILED) {
     AERROR << "attach shm failed:" << strerror(errno);
@@ -166,7 +239,6 @@ bool PosixSegment::OpenOrCreate() {
   mapping->owns_refcount = true;
 
   managed_shm_ = mapped;
-  mapped_size_ = req_size;
   state_ = st;
   blocks_ = blks;
   arena_blocks_ = ablks;
@@ -203,8 +275,7 @@ bool PosixSegment::OpenOnly() {
   }
 
   const size_t map_sz = static_cast<size_t>(file_attr.st_size);
-  void* mapped =
-      mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  void* mapped = MapSegment(fd, map_sz, prefault_limit_);
   close(fd);
   if (mapped == MAP_FAILED) {
     AERROR << "attach shm failed: " << strerror(errno);
@@ -281,7 +352,6 @@ bool PosixSegment::OpenOnly() {
   mapping->owns_refcount = true;
 
   managed_shm_ = mapped;
-  mapped_size_ = map_sz;
   state_ = st;
   blocks_ = blks;
   arena_blocks_ = ablks;
@@ -303,19 +373,9 @@ void PosixSegment::Reset() {
   state_ = nullptr;
   blocks_ = nullptr;
   arena_blocks_ = nullptr;
-  if (mapping_) {
-    mapping_.reset();
-    mapped_size_ = 0;
-    managed_shm_ = nullptr;
-    return;
-  }
-  if (managed_shm_ != nullptr) {
-    munmap(managed_shm_,
-           mapped_size_ > 0 ? mapped_size_ : conf_.managed_shm_size());
-    mapped_size_ = 0;
-    managed_shm_ = nullptr;
-    return;
-  }
+  // SegmentMapping owns the mmap and its exact length, even after a remap.
+  mapping_.reset();
+  managed_shm_ = nullptr;
 }
 
 }  // namespace transport

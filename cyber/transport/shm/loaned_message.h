@@ -17,6 +17,7 @@
 #ifndef CYBER_TRANSPORT_SHM_LOANED_MESSAGE_H_
 #define CYBER_TRANSPORT_SHM_LOANED_MESSAGE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -247,6 +248,19 @@ class ShmLoanChannel {
         host_id_(host_id),
         segment_(std::make_shared<PosixSegment>(channel_id)) {}
 
+  // For fixed-size latency-sensitive channels. Call instead of Init on both
+  // endpoints, before any loans. Reserve backing and request page population
+  // at startup. Pages are not pinned. No thread scheduling policy is changed.
+  bool InitPrefaulted(size_t max_bytes,
+                      const std::string& notifier_shm_name = "") {
+    if (notifier_ || !segment_ || segment_->GetMapping()) return false;
+    auto prepared =
+        PosixSegment::CreatePrefaulted(channel_id_, sizeof(T), max_bytes);
+    if (!prepared || !Init(notifier_shm_name)) return false;
+    segment_ = std::move(prepared);
+    return true;
+  }
+
   bool Init(const std::string& notifier_shm_name = "") {
     if (!notifier_shm_name.empty()) {
       notifier_ = std::make_shared<FutexNotifier>(notifier_shm_name);
@@ -309,6 +323,12 @@ class ShmLoanChannel {
   }
 
   LoanedReadGuard<T> Take(int timeout_ms) {
+    return TakeWithSpin(timeout_ms, 0);
+  }
+
+  // Optional for sustained bursts on a dedicated SCHED_OTHER receiver.
+  // Keep blocking Take() for real-time threads to avoid RT quota exhaustion.
+  LoanedReadGuard<T> TakeWithSpin(int timeout_ms, uint32_t spin_us) {
     if (!notifier_ || !segment_) {
       return LoanedReadGuard<T>{};
     }
@@ -335,9 +355,11 @@ class ShmLoanChannel {
       }
 
       ReadableInfo info;
-      if (!notifier_->Listen(rem_ms, &info)) {
+      if (!notifier_->ListenWithSpin(rem_ms, spin_us, &info)) {
         return LoanedReadGuard<T>{};
       }
+      // One poll budget per Take, including filtered/stale notifications.
+      spin_us = 0;
       if (info.channel_id() != channel_id_) {
         if (timeout_ms <= 0 && ++nonblocking_drains >= kMaxNonBlockingDrain) {
           return LoanedReadGuard<T>{};

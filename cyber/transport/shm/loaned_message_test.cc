@@ -108,6 +108,47 @@ TEST(FdPasserTest, PassMemfdWithExtHandleMeta) {
   EXPECT_STREQ(read_buf, kPayload);
 }
 
+TEST(LoanedMessageTest, PrefaultRespectsBudgetAndPreservesLiveLoans) {
+  const auto id = 0x5631314C4F414E91ULL ^ static_cast<uint64_t>(::getpid());
+  const std::string name = "/cyber_prefault_" + std::to_string(::getpid());
+  const auto bytes = ShmConf(sizeof(SmallPodFrame)).managed_shm_size();
+  ShmLoanChannel<SmallPodFrame> writer(id), reader(id);
+  EXPECT_FALSE(writer.InitPrefaulted(bytes - 1, name));
+  ASSERT_TRUE(writer.InitPrefaulted(bytes, name));
+  EXPECT_FALSE(writer.InitPrefaulted(bytes, name));
+  auto message = writer.TryLoan();
+  ASSERT_TRUE(message);
+  message->seq = 42;
+  // Attaching and populating a second mapping must not clear live metadata
+  // or data, even while the writer is still holding a loan.
+  ASSERT_TRUE(reader.InitPrefaulted(bytes, name));
+  ASSERT_TRUE(writer.Publish(std::move(message)));
+  auto received = reader.TakeWithSpin(100, 15);
+  ASSERT_TRUE(received);
+  EXPECT_EQ(received->seq, 42u);
+  EXPECT_FALSE(reader.TakeWithSpin(0, UINT32_MAX));
+  EXPECT_FALSE(reader.TakeWithSpin(1, UINT32_MAX));
+  EXPECT_EQ(reader.stale_notification_drops(), 0u);
+  shm_unlink(name.c_str());
+}
+
+TEST(LoanedMessageTest, PrefaultRejectsOversizedExistingMapping) {
+  const auto id = 0x5631314C4F414E92ULL ^ static_cast<uint64_t>(::getpid());
+  PosixSegment owner(id);
+  ASSERT_TRUE(owner.InitOnly(65536));
+  const auto small_budget = ShmConf(sizeof(SmallPodFrame)).managed_shm_size();
+  EXPECT_FALSE(PosixSegment::CreatePrefaulted(id, sizeof(SmallPodFrame),
+                                              small_budget));
+  PosixSegment peer(id);
+  ASSERT_TRUE(peer.InitOnly(65536));
+  WritableBlock a, b;
+  ASSERT_TRUE(owner.TryAcquireBlockToWrite(65536, &a, 0));
+  ASSERT_TRUE(peer.TryAcquireBlockToWrite(65536, &b, 0));
+  EXPECT_NE(a.index, b.index);
+  owner.ReleaseWrittenBlock(a);
+  peer.ReleaseWrittenBlock(b);
+}
+
 TEST(LoanedMessageTest, FourMbZeroCopyRoundTripUnder500UsP99) {
   const uint64_t ch_id = 0x5631314C4F414E01ULL ^ static_cast<uint64_t>(::getpid());
   const std::string notif_name =

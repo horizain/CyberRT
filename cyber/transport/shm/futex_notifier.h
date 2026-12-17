@@ -65,6 +65,9 @@ class FutexNotifier : public NotifierBase {
   void Shutdown() override;
   bool Notify(const ReadableInfo& info) override;
   bool Listen(int timeout_ms, ReadableInfo* info) override;
+  // Optional short poll for burst traffic, included in the timeout. For a
+  // nonblocking read there is no poll window. No change to the wire format.
+  bool ListenWithSpin(int timeout_ms, uint32_t spin_us, ReadableInfo* info);
 
   static const char* Type() { return "futex"; }
   bool ok() const {
