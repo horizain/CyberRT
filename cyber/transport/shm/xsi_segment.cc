@@ -50,7 +50,9 @@ uint64_t NextXsiSegmentGenerationSeed() {
 
 }  // namespace
 
-XsiSegment::XsiSegment(uint64_t channel_id) : Segment(channel_id) {
+// Different 64-bit channel IDs can alias the same kernel key_t.
+XsiSegment::XsiSegment(uint64_t channel_id)
+    : Segment(static_cast<uint32_t>(channel_id)) {
   key_ = static_cast<key_t>(channel_id);
 }
 
@@ -168,22 +170,8 @@ bool XsiSegment::OpenOrCreate() {
   mapping->arena_blocks = ablks;
 
   st->IncreaseReferenceCounts();
+  mapping->lock_id = channel_id_;
   mapping->owns_refcount = true;
-
-  {
-    std::lock_guard<std::mutex> _g(block_buf_lock_);
-    block_buf_addrs_.clear();
-    for (uint32_t k = 0; k < conf_.block_num(); ++k) {
-      block_buf_addrs_[k] = mapping->block_buf_addrs[k];
-    }
-  }
-  {
-    std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
-    arena_block_buf_addrs_.clear();
-    for (uint32_t k = 0; k < ShmConf::ARENA_BLOCK_NUM; ++k) {
-      arena_block_buf_addrs_[k] = mapping->arena_block_buf_addrs[k];
-    }
-  }
 
   managed_shm_ = mapped;
   state_ = st;
@@ -291,22 +279,8 @@ bool XsiSegment::OpenOnly() {
   mapping->arena_blocks = ablks;
 
   st->IncreaseReferenceCounts();
+  mapping->lock_id = channel_id_;
   mapping->owns_refcount = true;
-
-  {
-    std::lock_guard<std::mutex> _g(block_buf_lock_);
-    block_buf_addrs_.clear();
-    for (uint32_t k = 0; k < conf_.block_num(); ++k) {
-      block_buf_addrs_[k] = mapping->block_buf_addrs[k];
-    }
-  }
-  {
-    std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
-    arena_block_buf_addrs_.clear();
-    for (uint32_t k = 0; k < ShmConf::ARENA_BLOCK_NUM; ++k) {
-      arena_block_buf_addrs_[k] = mapping->arena_block_buf_addrs[k];
-    }
-  }
 
   managed_shm_ = mapped;
   state_ = st;
@@ -332,14 +306,6 @@ void XsiSegment::Reset() {
   state_ = nullptr;
   blocks_ = nullptr;
   arena_blocks_ = nullptr;
-  {
-    std::lock_guard<std::mutex> _g(block_buf_lock_);
-    block_buf_addrs_.clear();
-  }
-  {
-    std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
-    arena_block_buf_addrs_.clear();
-  }
   if (mapping_) {
     mapping_.reset();
     managed_shm_ = nullptr;

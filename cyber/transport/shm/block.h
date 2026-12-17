@@ -74,6 +74,8 @@ class Block {
   static const int32_t kMaxTryLockTimes;
 
  private:
+  bool TryLockForWriteImpl(bool allow_recovery, int32_t self_pid);
+
   // Packed 64-bit atomic for exclusive write lock: [writer_pid:32 | write_flag:32].
   // 0 = no active writer; kWriteExclusive (-1) = write-locked by writer_pid.
   // Active readers are tracked exclusively via reader_pids_[kMaxTrackedReaders]

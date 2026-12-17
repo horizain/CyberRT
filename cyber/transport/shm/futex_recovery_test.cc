@@ -24,6 +24,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -346,6 +347,58 @@ TEST(BlockTest, ReaderRollbackCannotStealAnotherThreadsLease) {
   }
   for (uint32_t i = 0; i < Block::kMaxTrackedReaders; ++i) {
     block.ReleaseReadLock();
+  }
+}
+
+TEST(PosixSegmentTest, ZeroTimeoutOnlyContendsWithItsOwnChannel) {
+  struct PausedOpen : PosixSegment {
+    using PosixSegment::PosixSegment;
+    std::promise<void> entered, resume;
+    bool OpenOrCreate() override {
+      entered.set_value();
+      // Bound the test even if a zero-timeout call starts blocking.
+      EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)),
+                std::future_status::ready);
+      return false;
+    }
+  };
+  const uint64_t id = 941000ULL + 2ULL * getpid();
+  ScopedShmUnlink cleanup(id), other_cleanup(id + 1);
+  PausedOpen held(id);
+  PosixSegment same(id), other(id + 1);
+  ASSERT_TRUE(other.InitOnly(128));
+  auto entered = held.entered.get_future();
+  std::thread worker([&] { held.InitOnly(128); });
+  const auto status = entered.wait_for(std::chrono::seconds(2));
+  WritableBlock a, b;
+  bool acquired = same.TryAcquireBlockToWrite(128, &a, 0);
+  bool grew = other.TryAcquireBlockToWrite(65536, &b, 0);
+  held.resume.set_value();
+  worker.join();
+  EXPECT_EQ(status, std::future_status::ready);
+  EXPECT_FALSE(acquired);
+  EXPECT_TRUE(grew);
+  if (acquired) same.ReleaseWrittenBlock(a);
+  if (grew) other.ReleaseWrittenBlock(b);
+}
+
+TEST(PosixSegmentTest, ZeroTimeoutScansThroughLastFreeBlock) {
+  const uint64_t id = 942000ULL + getpid();
+  ScopedShmUnlink cleanup(id);
+  PosixSegment writer(id);
+  ASSERT_TRUE(writer.InitOnly(128));
+  const auto n = writer.block_num();
+  ASSERT_GT(n, 1u);
+  for (uint64_t i = 0; i + 1 < n; ++i) {
+    ASSERT_TRUE(writer.LockBlockForReadByIndex(i));
+  }
+  WritableBlock wb, full;
+  ASSERT_TRUE(writer.TryAcquireBlockToWrite(128, &wb, 0));
+  EXPECT_EQ(wb.index, n - 1);
+  EXPECT_FALSE(writer.TryAcquireBlockToWrite(128, &full, 0));
+  writer.ReleaseWrittenBlock(wb);
+  for (uint64_t i = 0; i + 1 < n; ++i) {
+    EXPECT_TRUE(writer.ReleaseBlockForReadByIndex(i));
   }
 }
 

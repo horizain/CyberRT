@@ -135,11 +135,7 @@ const int32_t Block::kRWLockFree = 0;
 const int32_t Block::kWriteExclusive = -1;
 const int32_t Block::kMaxTryLockTimes = 5;
 
-Block::Block() : msg_size_(0), msg_info_size_(0) {
-  for (uint32_t i = 0; i < kMaxTrackedReaders; ++i) {
-    reader_pids_[i].store(0, std::memory_order_relaxed);
-  }
-}
+Block::Block() : msg_size_(0), msg_info_size_(0), reader_pids_{} {}
 
 Block::~Block() {}
 
@@ -221,7 +217,16 @@ uint32_t Block::TryRecoverDeadReaders() {
 bool Block::TryLockForWriteFast() { return TryLockForWrite(false); }
 
 bool Block::TryLockForWrite(bool allow_recovery) {
-  const int32_t self_pid = static_cast<int32_t>(getpid());
+  return TryLockForWriteImpl(allow_recovery, static_cast<int32_t>(getpid()));
+}
+
+bool Block::TryLockForWriteImpl(bool allow_recovery, int32_t self_pid) {
+  // The first slot is normally occupied on a busy block. A relaxed hint
+  // can only reject an attempt. Successful writers still perform the full
+  // seq_cst check after claiming the exclusive lock.
+  if (!allow_recovery && reader_pids_[0].load(std::memory_order_relaxed)) {
+    return false;
+  }
   uint64_t expected = PackLockState(kRWLockFree, 0);
   const uint64_t desired = PackLockState(kWriteExclusive, self_pid);
 
@@ -287,15 +292,14 @@ bool Block::TryLockForRead() {
   }
 
   const int32_t self_pid = static_cast<int32_t>(getpid());
-  thread_local uint32_t slot_hint = 0;
-  const uint32_t start = slot_hint++ % kMaxTrackedReaders;
 
   // A negative PID reserves a slot while checking the writer. A concurrent
   // release from the same process may only take a committed (positive) slot.
   // Both states exclude writers and can be recovered if the owner dies.
   for (int pass = 0; pass < 2; ++pass) {
-    for (uint32_t offset = 0; offset < kMaxTrackedReaders; ++offset) {
-      const uint32_t idx = (start + offset) % kMaxTrackedReaders;
+    // Prefer low slots so a single reader can release without scanning.
+    for (uint32_t idx = 0; idx < kMaxTrackedReaders; ++idx) {
+      if (reader_pids_[idx].load(std::memory_order_relaxed) != 0) continue;
       int32_t empty = 0;
       if (reader_pids_[idx].compare_exchange_strong(
               empty, -self_pid, std::memory_order_seq_cst,

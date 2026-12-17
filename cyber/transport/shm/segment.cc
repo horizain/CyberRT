@@ -18,6 +18,8 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -34,29 +36,57 @@ namespace cyber {
 namespace transport {
 
 namespace {
-// The segment inode changes during growth. Lock a stable namespace inode
-// across unlink/create, attach and last detach, including across processes.
-// No lock file is left behind. Steady-state reads and writes skip this lock.
+// The data inode changes during growth. Serialize the name transition, not
+// the whole SHM namespace. The shared directory lock also interoperates with
+// older processes that take an exclusive directory lock for these operations.
 class MappingLock {
  public:
-  explicit MappingLock(bool nonblocking = false) {
-    fd_ = open("/dev/shm", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd_ < 0) return;
-    while (flock(fd_, LOCK_EX | (nonblocking ? LOCK_NB : 0)) != 0) {
-      if (errno == EINTR && !nonblocking) continue;
-      close(fd_);
-      fd_ = -1;
-      break;
-    }
+  explicit MappingLock(uint64_t id, bool nonblocking = false)
+      : name_("/cyber_map_lock_" + std::to_string(id)) {
+    directory_ = open("/dev/shm", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory_ < 0 || !Lock(directory_, LOCK_SH, nonblocking)) return;
+    do {
+      int fd = shm_open(name_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      if (fd < 0) return;
+      if (!Lock(fd, LOCK_EX, nonblocking)) {
+        close(fd);
+        return;
+      }
+      struct stat st {};
+      if (fstat(fd, &st) < 0) {
+        close(fd);
+        return;
+      }
+      // A waiter may have opened the outgoing lock just before unlink. It
+      // must retry against the current name rather than enter on an old fd.
+      if (st.st_nlink != 0) {
+        fd_ = fd;
+        return;
+      }
+      close(fd);
+    } while (!nonblocking);
   }
   MappingLock(const MappingLock&) = delete;
   MappingLock& operator=(const MappingLock&) = delete;
   ~MappingLock() {
-    if (fd_ >= 0) close(fd_);
+    if (fd_ >= 0) {
+      shm_unlink(name_.c_str());
+      close(fd_);
+    }
+    if (directory_ >= 0) close(directory_);
   }
   bool locked() const { return fd_ >= 0; }
 
  private:
+  static bool Lock(int fd, int mode, bool nonblocking) {
+    while (flock(fd, mode | (nonblocking ? LOCK_NB : 0)) < 0) {
+      if (errno != EINTR || nonblocking) return false;
+    }
+    return true;
+  }
+
+  const std::string name_;
+  int directory_ = -1;
   int fd_ = -1;
 };
 }  // namespace
@@ -68,7 +98,7 @@ SegmentMapping::~SegmentMapping() {
       // A superseded object no longer owns its name.
       state->DecreaseReferenceCounts();
     } else {
-      MappingLock lock;
+      MappingLock lock(lock_id);
       if (state->DecreaseReferenceCounts() == 0 && lock.locked() &&
           !state->need_remap() && remove_fn) {
         remove_fn();
@@ -139,7 +169,7 @@ bool Segment::TryAcquireBlockToWrite(std::size_t msg_size,
       }
       if (!EnsureMapping(true, msg_size, timeout_us == 0) ||
           !mapping_ || mapping_->blocks == nullptr) {
-        AERROR << "segment update failed.";
+        if (timeout_us != 0) AERROR << "segment update failed.";
         return false;
       }
 
@@ -557,7 +587,7 @@ bool Segment::EnsureMapping(bool create, uint64_t payload, bool nonblocking) {
       payload <= conf_.ceiling_msg_size()) {
     return true;
   }
-  MappingLock lock(nonblocking);
+  MappingLock lock(channel_id_, nonblocking);
   if (!lock.locked()) return false;
 
   // Another writer may have replaced the segment while we waited. Join its
@@ -606,6 +636,8 @@ Segment::AcquireIndexStatus Segment::TryGetNextWritableBlockIndex(
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
 
+  // Resolve once per acquisition. Never cache across calls (fork).
+  const int32_t self_pid = static_cast<int32_t>(getpid());
   uint64_t backoff_us = 50;
   uint32_t round = 0;
   while (true) {
@@ -620,7 +652,7 @@ Segment::AcquireIndexStatus Segment::TryGetNextWritableBlockIndex(
     // Pass 1 (hot path): fast lock-only probe with zero /proc I/O.
     for (uint32_t attempt = 0; attempt < block_num; ++attempt) {
       const uint32_t try_idx = (start + attempt) % block_num;
-      if (snap->blocks[try_idx].TryLockForWriteFast()) {
+      if (snap->blocks[try_idx].TryLockForWriteImpl(false, self_pid)) {
         *out_index = try_idx;
         return AcquireIndexStatus::kAcquired;
       }
@@ -638,7 +670,7 @@ Segment::AcquireIndexStatus Segment::TryGetNextWritableBlockIndex(
 
     for (uint32_t attempt = 0; attempt < block_num; ++attempt) {
       const uint32_t try_idx = (start + attempt) % block_num;
-      if (snap->blocks[try_idx].TryLockForWrite(true)) {
+      if (snap->blocks[try_idx].TryLockForWriteImpl(true, self_pid)) {
         *out_index = try_idx;
         return AcquireIndexStatus::kAcquired;
       }
@@ -677,6 +709,8 @@ Segment::AcquireIndexStatus Segment::TryGetNextArenaWritableBlockIndex(
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
 
+  // Resolve once per acquisition. Never cache across calls (fork).
+  const int32_t self_pid = static_cast<int32_t>(getpid());
   uint64_t backoff_us = 50;
   uint32_t round = 0;
   while (true) {
@@ -688,7 +722,7 @@ Segment::AcquireIndexStatus Segment::TryGetNextArenaWritableBlockIndex(
 
     for (uint32_t attempt = 0; attempt < block_num; ++attempt) {
       const uint32_t try_idx = (start + attempt) % block_num;
-      if (snap->arena_blocks[try_idx].TryLockForWriteFast()) {
+      if (snap->arena_blocks[try_idx].TryLockForWriteImpl(false, self_pid)) {
         *out_index = try_idx;
         return AcquireIndexStatus::kAcquired;
       }
@@ -705,7 +739,7 @@ Segment::AcquireIndexStatus Segment::TryGetNextArenaWritableBlockIndex(
 
     for (uint32_t attempt = 0; attempt < block_num; ++attempt) {
       const uint32_t try_idx = (start + attempt) % block_num;
-      if (snap->arena_blocks[try_idx].TryLockForWrite(true)) {
+      if (snap->arena_blocks[try_idx].TryLockForWriteImpl(true, self_pid)) {
         *out_index = try_idx;
         return AcquireIndexStatus::kAcquired;
       }

@@ -18,8 +18,10 @@
 #define CYBER_DATA_DATA_VISITOR_BASE_H_
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "cyber/common/global_data.h"
@@ -35,7 +37,10 @@ class DataVisitorBase {
   DataVisitorBase() : notifier_(new Notifier()) {}
 
   void RegisterNotifyCallback(std::function<void()>&& callback) {
-    notifier_->callback = callback;
+    std::atomic_store_explicit(
+        &notifier_->registered_callback,
+        std::make_shared<const Notifier::Callback>(std::move(callback)),
+        std::memory_order_release);
   }
 
  protected:

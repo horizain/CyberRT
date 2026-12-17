@@ -31,6 +31,7 @@
 
 #include "cyber/component/component.h"
 #include "cyber/cyber.h"
+#include "cyber/data/data_visitor.h"
 #include "cyber/message/raw_message.h"
 #include "cyber/node/reader.h"
 #include "cyber/node/writer.h"
@@ -50,6 +51,38 @@ proto::RoleAttributes MakeAttr(const std::string& node_name,
   attr.set_channel_id(common::GlobalData::RegisterChannel(channel_name));
   attr.mutable_qos_profile()->set_depth(8);
   return attr;
+}
+
+TEST(VisitorNotificationTest, RetiresOldVisitorsAndSnapshotsRegistrations) {
+  const auto key = common::Hash("/test/visitor/reload");
+  auto* notifier = data::DataNotifier::Instance();
+  int retired = 0, active = 0, added = 0;
+  for (int i = 0; i < 32; ++i) {
+    data::DataVisitor<int> old(key, 4);
+    old.RegisterNotifyCallback([&] { ++retired; });
+  }
+  EXPECT_FALSE(notifier->Notify(key));
+  {
+    data::DataVisitor<int> live(key, 4);
+    std::unique_ptr<data::DataVisitor<int>> extra;
+    live.RegisterNotifyCallback([&, count = 0]() mutable {
+      active = ++count;
+      if (count == 1) {
+        extra = std::make_unique<data::DataVisitor<int>>(key, 4);
+        extra->RegisterNotifyCallback([&] { ++added; });
+      } else {
+        live.RegisterNotifyCallback({});
+      }
+    });
+    EXPECT_TRUE(notifier->Notify(key));
+    EXPECT_EQ(added, 0);
+    EXPECT_TRUE(notifier->Notify(key));
+    EXPECT_TRUE(notifier->Notify(key));
+    EXPECT_EQ(active, 2);
+    EXPECT_EQ(added, 2);
+  }
+  EXPECT_FALSE(notifier->Notify(key));
+  EXPECT_EQ(retired, 0);
 }
 
 class NodeHybridRoutingTest : public ::testing::Test {

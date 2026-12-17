@@ -60,6 +60,8 @@ struct SegmentMapping {
   std::function<void(void*, size_t)> unmap_fn;
   std::function<void()> remove_fn;
 
+  // Retained by in-flight loans even after the Segment is destroyed.
+  uint64_t lock_id = 0;
   ~SegmentMapping();
 
   SegmentMapping() = default;
