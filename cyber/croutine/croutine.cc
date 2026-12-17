@@ -78,13 +78,15 @@ CRoutine::~CRoutine() { context_ = nullptr; }
 // Resolve TLS in a fresh call: otherwise the compiler (or LTO/IPA) can hoist
 // the thread pointer out of the coroutine loop and reuse it after a switch.
 CYBER_CROUTINE_NOIPA CRoutine *CRoutine::GetCurrentRoutine() {
-  asm volatile("" ::: "memory");
-  return current_routine_;
+  CRoutine *routine = current_routine_;
+  asm volatile("" : "+r"(routine) :: "memory");
+  return routine;
 }
 
 CYBER_CROUTINE_NOIPA char **CRoutine::GetMainStack() {
-  asm volatile("" ::: "memory");
-  return &main_stack_;
+  char **stack = &main_stack_;
+  asm volatile("" : "+r"(stack) :: "memory");
+  return stack;
 }
 
 #undef CYBER_CROUTINE_NOIPA

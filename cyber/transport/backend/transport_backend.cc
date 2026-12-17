@@ -19,10 +19,11 @@
 #include <dlfcn.h>
 
 #include <algorithm>
-#include <cstdio>
-#include <chrono>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <utility>
 
 #include "cyber/common/log.h"
@@ -225,6 +226,28 @@ void TransportRegistry::UnloadPluginsAtExit() {
   // A fresh thread still has working TLS for Zenoh cancellation and close.
   // If spawning fails at exit, skip plugin teardown instead of crashing via
   // std::terminate() or touching dead main-thread TLS.
+  auto abandon_plugins_for_os_reclaim = [this]() noexcept {
+    try {
+      // Intentionally leak plugin handles on process exit so ~backends_() does
+      // not run plugin destructors (e.g. Zenoh/Tokio) on dead main-thread TLS,
+      // and so ~TransportRegistry() does not retry spawning after ExitHandle().
+      static auto* leaked = new std::vector<TransportBackendPtr>();
+      std::lock_guard<std::mutex> lk(mtx_);
+      for (auto it = backends_.begin(); it != backends_.end();) {
+        if (it->second.is_plugin) {
+          if (it->second.backend) {
+            RetireBackendLocked(it->second);
+            leaked->push_back(std::move(it->second.backend));
+          }
+          it = backends_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    } catch (...) {
+      // Best-effort under severe OOM at process exit.
+    }
+  };
   try {
     std::thread cleanup([this] { UnloadAllPlugins(); });
     cleanup.join();
@@ -234,9 +257,11 @@ void TransportRegistry::UnloadPluginsAtExit() {
     std::fprintf(stderr,
                  "[CyberRT] Failed to spawn plugin cleanup thread at exit: %s\n",
                  e.what());
+    abandon_plugins_for_os_reclaim();
   } catch (...) {
     std::fprintf(stderr,
                  "[CyberRT] Failed to spawn plugin cleanup thread at exit\n");
+    abandon_plugins_for_os_reclaim();
   }
 }
 

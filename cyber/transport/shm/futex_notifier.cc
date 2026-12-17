@@ -59,7 +59,9 @@ int FutexWakeAll(std::atomic<uint32_t>* addr) {
 }
 
 inline void CpuRelax() {
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__) || \
+    (defined(__arm__) && (__ARM_ARCH >= 7 || defined(__ARM_ARCH_6K__) || \
+                          defined(__ARM_ARCH_6ZK__) || defined(__ARM_ARCH_6T2__)))
   asm volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
   asm volatile("pause" ::: "memory");
