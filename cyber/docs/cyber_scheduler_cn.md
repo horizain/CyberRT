@@ -24,10 +24,9 @@ scheduler_conf {
             policy: "SCHED_OTHER"
             prio: 0
         }, {
-            name: "shm"
-            cpuset: "2"
-            policy: "SCHED_FIFO"
-            prio: 10
+            name: "shm_disp"
+            policy: "SCHED_RR"
+            prio: 1
         }
     ]
     classic_conf {
@@ -123,10 +122,9 @@ scheduler_conf {
             policy: "SCHED_RR"
             prio: 10
         }, {
-            name: "shm"
-            cpuset: "2"
-            policy: "SCHED_FIFO"
-            prio: 10
+            name: "shm_disp"
+            policy: "SCHED_RR"
+            prio: 1
         }
     ]
     choreography_conf {

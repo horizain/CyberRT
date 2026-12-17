@@ -34,6 +34,7 @@
 #include "cyber/transport/shm/block.h"
 #include "cyber/transport/shm/futex_notifier.h"
 #include "cyber/transport/shm/posix_segment.h"
+#include "cyber/transport/shm/xsi_segment.h"
 
 namespace apollo {
 namespace cyber {
@@ -380,6 +381,54 @@ TEST(PosixSegmentTest, ZeroTimeoutOnlyContendsWithItsOwnChannel) {
   EXPECT_TRUE(grew);
   if (acquired) same.ReleaseWrittenBlock(a);
   if (grew) other.ReleaseWrittenBlock(b);
+}
+
+TEST(XsiSegmentTest, Preserves64BitChannelIdAndShares32BitKeyLock) {
+  struct InspectableXsiSegment : XsiSegment {
+    using XsiSegment::XsiSegment;
+    uint64_t inspected_channel_id() const { return channel_id_; }
+    uint64_t inspected_mapping_lock_id() const { return mapping_lock_id_; }
+  };
+  struct PausedXsiOpen : XsiSegment {
+    using XsiSegment::XsiSegment;
+    std::promise<void> entered, resume;
+    bool OpenOrCreate() override {
+      entered.set_value();
+      EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)),
+                std::future_status::ready);
+      return false;
+    }
+  };
+
+  // Use bit 31 set so key_t (signed 32-bit) is negative, verifying unsigned
+  // 32-bit zero-extension matches kernel key_t aliasing without sign drift.
+  const uint32_t low_key =
+      0x80000000U | (0x00400000U + static_cast<uint32_t>(getpid() & 0xFFFF));
+  const uint64_t id_a = (0x10000000ULL << 32) | static_cast<uint64_t>(low_key);
+  const uint64_t id_b = (0x20000000ULL << 32) | static_cast<uint64_t>(low_key);
+
+  InspectableXsiSegment seg_a(id_a);
+  InspectableXsiSegment seg_b(id_b);
+  EXPECT_EQ(seg_a.inspected_channel_id(), id_a);
+  EXPECT_EQ(seg_b.inspected_channel_id(), id_b);
+  EXPECT_NE(seg_a.inspected_channel_id(), seg_b.inspected_channel_id());
+  EXPECT_EQ(seg_a.inspected_mapping_lock_id(), static_cast<uint64_t>(low_key));
+  EXPECT_EQ(seg_b.inspected_mapping_lock_id(), static_cast<uint64_t>(low_key));
+
+  PausedXsiOpen held(id_a);
+  XsiSegment aliased(id_b);
+  auto entered = held.entered.get_future();
+  std::thread worker([&] { held.InitOnly(128); });
+  const auto status = entered.wait_for(std::chrono::seconds(2));
+  WritableBlock wb;
+  const bool acquired = aliased.TryAcquireBlockToWrite(128, &wb, 0);
+  held.resume.set_value();
+  worker.join();
+  EXPECT_EQ(status, std::future_status::ready);
+  EXPECT_FALSE(acquired);
+  if (acquired) {
+    aliased.ReleaseWrittenBlock(wb);
+  }
 }
 
 TEST(PosixSegmentTest, ZeroTimeoutScansThroughLastFreeBlock) {
