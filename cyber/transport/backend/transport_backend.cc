@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
@@ -222,8 +223,21 @@ void TransportRegistry::UnloadPluginsAtExit() {
   }
   // glibc destroys the main thread's TLS before atexit/static destructors.
   // A fresh thread still has working TLS for Zenoh cancellation and close.
-  std::thread cleanup([this] { UnloadAllPlugins(); });
-  cleanup.join();
+  // If spawning fails at exit, skip plugin teardown instead of crashing via
+  // std::terminate() or touching dead main-thread TLS.
+  try {
+    std::thread cleanup([this] { UnloadAllPlugins(); });
+    cleanup.join();
+  } catch (const std::exception& e) {
+    // Avoid AERROR here: StopLogger() may have already deleted async_logger
+    // before ~TransportRegistry() runs, and glog allocation could re-throw.
+    std::fprintf(stderr,
+                 "[CyberRT] Failed to spawn plugin cleanup thread at exit: %s\n",
+                 e.what());
+  } catch (...) {
+    std::fprintf(stderr,
+                 "[CyberRT] Failed to spawn plugin cleanup thread at exit\n");
+  }
 }
 
 bool TransportRegistry::RegisterBackend(TransportBackendPtr backend) {
@@ -447,6 +461,7 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
              << " (rebuild plugin against current transport_backend.h)";
       return false;
     }
+    retired_abi_.erase(bid);
     backends_[name] = Entry{backend, true, plugin_abi};
     backend_abi_by_id_[bid] = plugin_abi;
   }

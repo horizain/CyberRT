@@ -79,7 +79,7 @@ TEST(SchedulerClassicTest, sched_classic) {
   EXPECT_TRUE(sched1->DispatchTask(cr1));
 
   auto t = std::thread(func);
-  sched1->SetInnerThreadAttr("shm", &t);
+  sched1->SetInnerThreadAttr("shm_disp", &t);
   if (t.joinable()) {
     t.join();
   }

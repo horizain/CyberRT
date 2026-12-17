@@ -58,6 +58,16 @@ int FutexWakeAll(std::atomic<uint32_t>* addr) {
               INT_MAX, nullptr, nullptr, 0));
 }
 
+inline void CpuRelax() {
+#if defined(__aarch64__) || defined(__arm__)
+  asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+  asm volatile("pause" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
+}
+
 uint64_t NowMonotonicNs() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -261,7 +271,10 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
         return false;
       }
       const uint64_t now_ns = timeout_ms > 0 ? NowMonotonicNs() : 0;
-      if (now_ns < spin_until) continue;
+      if (now_ns < spin_until) {
+        CpuRelax();
+        continue;
+      }
       if (timeout_ms > 0 && now_ns >= deadline_ns) {
         // Skip wedged slot from a crashed writer if deadline expired.
         next_seq_.store(local_next + 1, std::memory_order_release);
@@ -285,7 +298,10 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
     if (now_ns >= deadline_ns) {
       return false;
     }
-    if (now_ns < spin_until) continue;
+    if (now_ns < spin_until) {
+      CpuRelax();
+      continue;
+    }
     const uint64_t remain_ns = deadline_ns - now_ns;
     struct timespec ts {};
     ts.tv_sec = static_cast<time_t>(remain_ns / 1000000000ULL);
