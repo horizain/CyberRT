@@ -627,6 +627,165 @@ TEST_F(NodeHybridRoutingTest, ComponentDagDrivenByPluginTransportAndDeduplicated
   EXPECT_EQ(comp_a->Received().back(), "pri_extra");
 }
 
+class FailingInitPluginComponent : public Component<proto::UnitTest> {
+ public:
+  bool Init() override { return false; }
+  bool Proc(const std::shared_ptr<proto::UnitTest>&) override { return true; }
+};
+
+class NonOwningPluginComponent
+    : public Component<NullType, NullType, NullType, NullType> {
+ public:
+  bool Init() override { return true; }
+};
+
+TEST_F(NodeHybridRoutingTest,
+       PreparedReadersWithSameNameAndChannelGetUniqueDispatchIds) {
+  const std::string suffix = std::to_string(::getpid());
+  const std::string channel = "/local_prepared/same_" + suffix;
+  auto* router = transport::HybridTransportRouter::Global();
+  router->AddRoute("/local_prepared/", "local");
+
+  const proto::RoleAttributes attr = MakeAttr("prepared_same_node", channel);
+  auto reader_a = std::make_shared<Reader<proto::UnitTest>>(attr);
+  auto reader_b = std::make_shared<Reader<proto::UnitTest>>(attr);
+  ASSERT_TRUE(reader_a->PrepareComponentInput());
+  ASSERT_TRUE(reader_b->PrepareComponentInput());
+  EXPECT_NE(reader_a->DispatchId(), reader_b->DispatchId());
+  EXPECT_NE(reader_a->DispatchId(), reader_a->ChannelId());
+  EXPECT_NE(reader_b->DispatchId(), reader_b->ChannelId());
+
+  data::DataVisitor<proto::UnitTest> visitor_a(reader_a->DispatchId(), 8);
+  data::DataVisitor<proto::UnitTest> visitor_b(reader_b->DispatchId(), 8);
+  std::atomic<int> notified_a{0};
+  std::atomic<int> notified_b{0};
+  visitor_a.RegisterNotifyCallback(
+      [&]() { notified_a.fetch_add(1, std::memory_order_release); });
+  visitor_b.RegisterNotifyCallback(
+      [&]() { notified_b.fetch_add(1, std::memory_order_release); });
+
+  ASSERT_TRUE(reader_a->Init());
+  ASSERT_TRUE(reader_b->Init());
+  auto writer = std::make_shared<Writer<proto::UnitTest>>(
+      MakeAttr("prepared_pub", channel));
+  ASSERT_TRUE(writer->Init());
+  EXPECT_EQ(writer->ActiveBackendName(), "local");
+
+  proto::UnitTest msg;
+  msg.set_case_name("once");
+  ASSERT_TRUE(writer->Write(msg));
+  for (int i = 0;
+       i < 100 && (notified_a.load() < 1 || notified_b.load() < 1); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(notified_a.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(notified_b.load(std::memory_order_acquire), 1);
+
+  writer->Shutdown();
+  reader_a->Shutdown();
+  reader_b->Shutdown();
+}
+
+TEST_F(NodeHybridRoutingTest,
+       PreparedReaderDispatchKeysAreReusedAcrossReloads) {
+  const std::string suffix = std::to_string(::getpid());
+  const std::string channel = "/local_prepared/reuse_" + suffix;
+  auto* router = transport::HybridTransportRouter::Global();
+  router->AddRoute("/local_prepared/", "local");
+  const proto::RoleAttributes attr = MakeAttr("prepared_reuse_node", channel);
+
+  auto prepare = [&]() {
+    auto reader = std::make_shared<Reader<proto::UnitTest>>(attr);
+    EXPECT_TRUE(reader->PrepareComponentInput());
+    return reader;
+  };
+
+  auto first = prepare();
+  const uint64_t reuse_key = first->DispatchId();
+  EXPECT_NE(reuse_key, 0u);
+  first.reset();
+  auto second = prepare();
+  EXPECT_EQ(second->DispatchId(), reuse_key);
+
+  auto live = prepare();
+  EXPECT_NE(live->DispatchId(), second->DispatchId());
+  const uint64_t live_key = live->DispatchId();
+  auto third = prepare();
+  EXPECT_NE(third->DispatchId(), second->DispatchId());
+  EXPECT_NE(third->DispatchId(), live_key);
+  second.reset();
+  auto reused = prepare();
+  EXPECT_EQ(reused->DispatchId(), reuse_key);
+  third.reset();
+  reused.reset();
+  live.reset();
+
+  auto lingering_reader = prepare();
+  const uint64_t lingering_key = lingering_reader->DispatchId();
+  auto visitor = std::make_unique<data::DataVisitor<proto::UnitTest>>(
+      lingering_key, 8);
+  lingering_reader.reset();
+  auto replacement = prepare();
+  EXPECT_NE(replacement->DispatchId(), lingering_key);
+  visitor.reset();
+  auto after_visitor = prepare();
+  EXPECT_EQ(after_visitor->DispatchId(), lingering_key);
+}
+
+TEST_F(NodeHybridRoutingTest,
+       FailedAndNonOwnerComponentShutdownPreserveUnrelatedTask) {
+  if (!apollo::cyber::OK()) {
+    ASSERT_TRUE(apollo::cyber::Init("node_hybrid_routing_component_owner"));
+  }
+  auto* router = transport::HybridTransportRouter::Global();
+  router->AddRoute("/local_owner/", "local");
+
+  auto* sched = scheduler::Instance();
+  const std::string suffix = std::to_string(::getpid());
+  const std::string failed_name = "node_hybrid_failed_" + suffix;
+  const std::string nonowner_name = "node_hybrid_nonowner_" + suffix;
+  const std::string task_fail_name = "node_hybrid_task_fail_" + suffix;
+
+  ASSERT_TRUE(sched->CreateTask([]() {}, failed_name));
+  ASSERT_TRUE(sched->CreateTask([]() {}, nonowner_name));
+  ASSERT_TRUE(sched->CreateTask([]() {}, task_fail_name));
+
+  auto failed = std::make_shared<FailingInitPluginComponent>();
+  proto::ComponentConfig failed_cfg;
+  failed_cfg.set_name(failed_name);
+  auto* failed_reader = failed_cfg.add_readers();
+  failed_reader->set_channel("/local_owner/failed_" + suffix);
+  failed_reader->set_pending_queue_size(8);
+  EXPECT_FALSE(failed->Initialize(failed_cfg));
+  failed->Shutdown();
+  EXPECT_FALSE(sched->CreateTask([]() {}, failed_name));
+
+  auto nonowner = std::make_shared<NonOwningPluginComponent>();
+  proto::ComponentConfig nonowner_cfg;
+  nonowner_cfg.set_name(nonowner_name);
+  EXPECT_TRUE(nonowner->Initialize(nonowner_cfg));
+  nonowner->Shutdown();
+  EXPECT_FALSE(sched->CreateTask([]() {}, nonowner_name));
+
+  auto task_failed = std::make_shared<SingleInputPluginComponent>();
+  proto::ComponentConfig task_failed_cfg;
+  task_failed_cfg.set_name(task_fail_name);
+  auto* task_failed_reader = task_failed_cfg.add_readers();
+  task_failed_reader->set_channel("/local_owner/task_failed_" + suffix);
+  task_failed_reader->set_pending_queue_size(8);
+  EXPECT_FALSE(task_failed->Initialize(task_failed_cfg));
+  task_failed->Shutdown();
+  EXPECT_FALSE(sched->CreateTask([]() {}, task_fail_name));
+
+  auto no_node = std::make_shared<FailingInitPluginComponent>();
+  no_node->Shutdown();
+
+  EXPECT_TRUE(sched->RemoveTask(failed_name));
+  EXPECT_TRUE(sched->RemoveTask(nonowner_name));
+  EXPECT_TRUE(sched->RemoveTask(task_fail_name));
+}
+
 TEST_F(NodeHybridRoutingTest, ComponentReplayIsPrivateAcrossRouteChanges) {
   if (!apollo::cyber::OK()) {
     ASSERT_TRUE(apollo::cyber::Init("node_hybrid_routing_replay_test"));

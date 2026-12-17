@@ -75,6 +75,7 @@ apollo_cc_library(
         "shm/segment.h",
         "shm/segment_factory.h",
         "shm/shm_conf.h",
+        "shm/shm_permissions.h",
         "shm/state.h",
         "shm/xsi_segment.h",
         "transmitter/hybrid_transmitter.h",

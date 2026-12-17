@@ -35,6 +35,7 @@
 #include "cyber/transport/shm/block.h"
 #include "cyber/transport/shm/segment.h"
 #include "cyber/transport/shm/shm_conf.h"
+#include "cyber/transport/shm/shm_permissions.h"
 
 namespace apollo {
 namespace cyber {
@@ -129,9 +130,9 @@ bool PosixSegment::OpenOrCreate() {
   }
 
   // create managed_shm_
-  int fd = shm_open(shm_name_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
+  int fd = shm_permissions::CreateExclusive(shm_name_.c_str(), 0644, 0);
   if (fd < 0) {
-    if (EEXIST == errno) {
+    if (EEXIST == errno || EACCES == errno) {
       ADEBUG << "shm already exist, open only.";
       return OpenOnly();
     } else {
@@ -253,7 +254,8 @@ bool PosixSegment::OpenOnly() {
   }
 
   // get managed_shm_
-  int fd = shm_open(shm_name_.c_str(), O_RDWR, 0644);
+  int fd =
+      shm_permissions::OpenExistingReadWrite(shm_name_.c_str(), 0, false);
   if (fd == -1) {
     AERROR << "get shm failed: " << strerror(errno);
     return false;
@@ -363,6 +365,7 @@ bool PosixSegment::OpenOnly() {
 
 bool PosixSegment::Remove() {
   if (shm_unlink(shm_name_.c_str()) < 0) {
+    if (errno == ENOENT) return true;
     AERROR << "shm_unlink failed: " << strerror(errno);
     return false;
   }

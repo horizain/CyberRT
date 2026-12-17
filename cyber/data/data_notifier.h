@@ -38,12 +38,49 @@ using apollo::cyber::Time;
 using apollo::cyber::base::AtomicHashMap;
 using apollo::cyber::event::PerfEventCache;
 
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+template <typename T>
+class AtomicSharedPtr {
+ public:
+  AtomicSharedPtr() = default;
+
+  std::shared_ptr<const T> Load() const {
+    return value_.load(std::memory_order_acquire);
+  }
+
+  void Store(std::shared_ptr<const T> value) {
+    value_.store(std::move(value), std::memory_order_release);
+  }
+
+ private:
+  std::atomic<std::shared_ptr<const T>> value_{};
+};
+#else
+template <typename T>
+class AtomicSharedPtr {
+ public:
+  AtomicSharedPtr() = default;
+
+  std::shared_ptr<const T> Load() const {
+    return std::atomic_load_explicit(&value_, std::memory_order_acquire);
+  }
+
+  void Store(std::shared_ptr<const T> value) {
+    std::atomic_store_explicit(&value_, std::move(value),
+                               std::memory_order_release);
+  }
+
+ private:
+  std::shared_ptr<const T> value_;
+};
+#endif
+
 struct Notifier {
   using Callback = std::function<void()>;
   // Direct users set this before AddNotifier. Visitors can replace their
   // callback concurrently after registration, including from inside a call.
   Callback callback;
-  std::shared_ptr<const Callback> registered_callback;
+  AtomicSharedPtr<Callback> registered_callback;
 };
 
 class DataNotifier {
@@ -60,7 +97,7 @@ class DataNotifier {
   std::mutex notifies_map_mutex_;
   // Entries are inserted once. Registration publishes an immutable snapshot
   // so Notify can run concurrently and callbacks may register other readers.
-  using Slot = std::shared_ptr<const NotifyVector>;
+  using Slot = AtomicSharedPtr<NotifyVector>;
   AtomicHashMap<uint64_t, Slot> notifies_map_;
 
   DECLARE_SINGLETON(DataNotifier)
@@ -77,28 +114,26 @@ inline void DataNotifier::AddNotifier(
     notifies_map_.Get(channel_id, &slot);
   }
   auto next = std::make_shared<NotifyVector>();
-  if (auto current = std::atomic_load_explicit(slot, std::memory_order_acquire)) {
+  if (auto current = slot->Load()) {
     next->reserve(current->size() + 1);
     for (const auto& weak : *current) {
       if (!weak.expired()) next->emplace_back(weak);
     }
   }
   next->emplace_back(notifier);
-  std::atomic_store_explicit(slot, Slot(std::move(next)),
-                             std::memory_order_release);
+  slot->Store(std::move(next));
 }
 
 inline bool DataNotifier::Notify(const uint64_t channel_id) {
   Slot* slot = nullptr;
   if (!notifies_map_.Get(channel_id, &slot)) return false;
-  auto current = std::atomic_load_explicit(slot, std::memory_order_acquire);
+  auto current = slot->Load();
   if (!current) return false;
   bool live = false;
   for (const auto& weak : *current) {
     if (auto notifier = weak.lock()) {
       live = true;
-      auto registered = std::atomic_load_explicit(
-          &notifier->registered_callback, std::memory_order_acquire);
+      auto registered = notifier->registered_callback.Load();
       const auto& callback = registered ? *registered : notifier->callback;
       if (callback) callback();
     }

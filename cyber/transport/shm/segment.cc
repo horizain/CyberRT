@@ -30,6 +30,7 @@
 #include "cyber/common/log.h"
 #include "cyber/common/util.h"
 #include "cyber/transport/shm/shm_conf.h"
+#include "cyber/transport/shm/shm_permissions.h"
 
 namespace apollo {
 namespace cyber {
@@ -46,8 +47,20 @@ class MappingLock {
     directory_ = open("/dev/shm", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory_ < 0 || !Lock(directory_, LOCK_SH, nonblocking)) return;
     do {
-      int fd = shm_open(name_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-      if (fd < 0) return;
+      int fd = shm_permissions::CreateExclusive(name_.c_str(), 0600,
+                                                O_CLOEXEC);
+      if (fd < 0) {
+        if (errno != EEXIST && errno != EACCES) return;
+        fd = shm_permissions::OpenExistingReadWrite(name_.c_str(), O_CLOEXEC,
+                                                    !nonblocking);
+        if (fd < 0) {
+          if (errno == ENOENT || errno == EEXIST) {
+            if (nonblocking) return;
+            continue;
+          }
+          return;
+        }
+      }
       if (!Lock(fd, LOCK_EX, nonblocking)) {
         close(fd);
         return;
@@ -614,12 +627,14 @@ bool Segment::Recreate(const uint64_t& msg_size) {
   if (msg_size > ShmConf::MaxMessageSize()) {
     return false;
   }
+  if (!Remove()) {
+    return false;
+  }
   init_ = false;
   if (state_ != nullptr) {
     state_->set_need_remap(true);
   }
   Reset();
-  Remove();
   conf_.Update(msg_size);
   return OpenOrCreate();
 }

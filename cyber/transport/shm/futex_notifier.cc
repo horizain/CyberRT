@@ -32,6 +32,7 @@
 #include <thread>
 
 #include "cyber/common/log.h"
+#include "cyber/transport/shm/shm_permissions.h"
 
 namespace apollo {
 namespace cyber {
@@ -319,9 +320,9 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
 bool FutexNotifier::Init() { return OpenOrCreate(); }
 
 bool FutexNotifier::OpenOrCreate() {
-  int fd = shm_open(shm_name_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
+  int fd = shm_permissions::CreateExclusive(shm_name_.c_str(), 0644, 0);
   if (fd < 0) {
-    if (errno == EEXIST) {
+    if (errno == EEXIST || errno == EACCES) {
       ADEBUG << "futex notifier shm already exists, opening: " << shm_name_;
       return OpenOnly();
     }
@@ -354,7 +355,8 @@ bool FutexNotifier::OpenOrCreate() {
 }
 
 bool FutexNotifier::OpenOnly() {
-  int fd = shm_open(shm_name_.c_str(), O_RDWR, 0644);
+  int fd =
+      shm_permissions::OpenExistingReadWrite(shm_name_.c_str(), 0, true);
   if (fd < 0) {
     AERROR << "open futex notifier shm failed: " << strerror(errno);
     return false;

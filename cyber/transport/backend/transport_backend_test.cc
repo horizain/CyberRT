@@ -16,7 +16,10 @@
 
 #include <atomic>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "gtest/gtest.h"
 
@@ -25,6 +28,41 @@
 namespace apollo {
 namespace cyber {
 namespace transport {
+
+namespace {
+
+class FakeShutdownBackend : public LocalTransportBackend {
+ public:
+  FakeShutdownBackend(std::string name, std::atomic<int>* shutdown_count,
+                      bool should_throw)
+      : name_(std::move(name)),
+        shutdown_count_(shutdown_count),
+        should_throw_(should_throw) {}
+
+  std::string Name() const override { return name_; }
+  void Shutdown() override {
+    shutdown_count_->fetch_add(1, std::memory_order_relaxed);
+    if (should_throw_) {
+      throw std::runtime_error("intentional shutdown failure");
+    }
+  }
+
+ private:
+  std::string name_;
+  std::atomic<int>* shutdown_count_;
+  bool should_throw_;
+};
+
+}  // namespace
+
+struct TransportRegistryTestAccess {
+  static void MarkPlugin(TransportRegistry* registry, const std::string& name) {
+    std::lock_guard<std::mutex> lk(registry->mtx_);
+    auto it = registry->backends_.find(name);
+    ASSERT_NE(it, registry->backends_.end());
+    it->second.is_plugin = true;
+  }
+};
 
 TEST(TransportBackendTest, LocalBackendPubSubAndRegistry) {
   auto* reg = TransportRegistry::Instance();
@@ -58,6 +96,55 @@ TEST(TransportBackendTest, LocalBackendPubSubAndRegistry) {
 TEST(TransportBackendTest, LoadNonExistentPluginFailsCleanly) {
   auto* reg = TransportRegistry::Instance();
   EXPECT_FALSE(reg->LoadPlugin("/nonexistent/libfake_transport.so"));
+}
+
+TEST(TransportBackendTest, ExitUnloadIsolatesThrowingShutdown) {
+  auto* reg = TransportRegistry::Instance();
+  std::atomic<int> throwing_shutdowns{0};
+  std::atomic<int> good_shutdowns{0};
+  auto throwing = std::make_shared<FakeShutdownBackend>(
+      "test_throwing_plugin", &throwing_shutdowns, true);
+  auto good = std::make_shared<FakeShutdownBackend>(
+      "test_good_plugin", &good_shutdowns, false);
+  std::weak_ptr<ITransportBackend> throwing_weak = throwing;
+  std::weak_ptr<ITransportBackend> good_weak = good;
+  ASSERT_TRUE(reg->RegisterBackend(throwing));
+  ASSERT_TRUE(reg->RegisterBackend(good));
+  TransportRegistryTestAccess::MarkPlugin(reg, throwing->Name());
+  TransportRegistryTestAccess::MarkPlugin(reg, good->Name());
+
+  EXPECT_NO_FATAL_FAILURE(reg->UnloadPluginsAtExit());
+
+  EXPECT_EQ(throwing_shutdowns.load(), 1);
+  EXPECT_EQ(good_shutdowns.load(), 1);
+  EXPECT_EQ(reg->GetBackend(throwing->Name()), nullptr);
+  EXPECT_EQ(reg->GetBackend(good->Name()), nullptr);
+  EXPECT_NE(reg->GetBackend("local"), nullptr);
+  throwing.reset();
+  good.reset();
+  EXPECT_TRUE(throwing_weak.expired());
+  EXPECT_TRUE(good_weak.expired());
+}
+
+TEST(TransportBackendTest, ExplicitUnloadRunsAllShutdownsBeforeRethrow) {
+  auto* reg = TransportRegistry::Instance();
+  std::atomic<int> throwing_shutdowns{0};
+  std::atomic<int> good_shutdowns{0};
+  auto throwing = std::make_shared<FakeShutdownBackend>(
+      "test_explicit_throwing_plugin", &throwing_shutdowns, true);
+  auto good = std::make_shared<FakeShutdownBackend>(
+      "test_explicit_good_plugin", &good_shutdowns, false);
+  ASSERT_TRUE(reg->RegisterBackend(throwing));
+  ASSERT_TRUE(reg->RegisterBackend(good));
+  TransportRegistryTestAccess::MarkPlugin(reg, throwing->Name());
+  TransportRegistryTestAccess::MarkPlugin(reg, good->Name());
+
+  EXPECT_THROW(reg->UnloadAllPlugins(), std::runtime_error);
+
+  EXPECT_EQ(throwing_shutdowns.load(), 1);
+  EXPECT_EQ(good_shutdowns.load(), 1);
+  EXPECT_EQ(reg->GetBackend(throwing->Name()), nullptr);
+  EXPECT_EQ(reg->GetBackend(good->Name()), nullptr);
 }
 
 }  // namespace transport

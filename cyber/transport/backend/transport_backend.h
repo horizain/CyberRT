@@ -311,6 +311,8 @@ class ITransportBackend {
 
 using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 
+struct TransportRegistryTestAccess;
+
 inline constexpr uint32_t kMinTransportPluginAbiVersion = 3;
 inline constexpr uint32_t kTransportPluginAbiVersion = 5;
 
@@ -376,6 +378,9 @@ class TransportRegistry {
   };
   void RetireBackendLocked(const Entry& entry);
   uint32_t BackendAbi(const ITransportBackend* backend) const;
+  static void* PluginCleanupThreadMain(void* arg) noexcept;
+  void AbandonBackendsAtExit() noexcept;
+  friend struct TransportRegistryTestAccess;
   std::unordered_map<uint64_t, RetiredAbi> retired_abi_;
 
   TransportRegistry();

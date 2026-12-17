@@ -76,6 +76,8 @@ class GlobalData {
     return common::Hash(name);
   }
 
+  static uint64_t GenerateComponentDispatchId();
+
   static uint64_t RegisterNode(const std::string& node_name);
   static std::string GetNodeById(uint64_t id);
 

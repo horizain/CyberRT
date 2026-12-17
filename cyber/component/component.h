@@ -223,9 +223,12 @@ bool Component<M0, NullType, NullType, NullType>::Initialize(
     AERROR << "Component create reader failed.";
     return false;
   }
-  readers_.emplace_back(std::move(reader));
+  AddReader(std::move(reader));
 
   if (cyber_unlikely(!is_reality_mode)) {
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RollbackComponentStart();
+    }
     return true;
   }
 
@@ -234,8 +237,7 @@ bool Component<M0, NullType, NullType, NullType>::Initialize(
   auto dv = std::make_shared<data::DataVisitor<M0>>(conf);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0>(func, dv);
-  auto sched = scheduler::Instance();
-  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
+  return StartComponentTask(factory);
 }
 
 template <typename M0, typename M1>
@@ -321,14 +323,16 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
     AERROR << "Component create reader failed.";
     return false;
   }
-  readers_.push_back(std::move(reader0));
-  readers_.push_back(std::move(reader1));
+  AddReader(std::move(reader0));
+  AddReader(std::move(reader1));
 
   if (cyber_unlikely(!is_reality_mode)) {
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RollbackComponentStart();
+    }
     return true;
   }
 
-  auto sched = scheduler::Instance();
   std::weak_ptr<Component<M0, M1>> self =
       std::dynamic_pointer_cast<Component<M0, M1>>(shared_from_this());
   auto func = [self, role_attr](const std::shared_ptr<M0>& msg0,
@@ -360,7 +364,7 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
   auto dv = std::make_shared<data::DataVisitor<M0, M1>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1>(func, dv);
-  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
+  return StartComponentTask(factory);
 }
 
 template <typename M0, typename M1, typename M2>
@@ -459,15 +463,17 @@ bool Component<M0, M1, M2, NullType>::Initialize(
     AERROR << "Component create reader failed.";
     return false;
   }
-  readers_.push_back(std::move(reader0));
-  readers_.push_back(std::move(reader1));
-  readers_.push_back(std::move(reader2));
+  AddReader(std::move(reader0));
+  AddReader(std::move(reader1));
+  AddReader(std::move(reader2));
 
   if (cyber_unlikely(!is_reality_mode)) {
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RollbackComponentStart();
+    }
     return true;
   }
 
-  auto sched = scheduler::Instance();
   std::weak_ptr<Component<M0, M1, M2, NullType>> self =
       std::dynamic_pointer_cast<Component<M0, M1, M2, NullType>>(
           shared_from_this());
@@ -501,7 +507,7 @@ bool Component<M0, M1, M2, NullType>::Initialize(
   auto dv = std::make_shared<data::DataVisitor<M0, M1, M2>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1, M2>(func, dv);
-  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
+  return StartComponentTask(factory);
 }
 
 template <typename M0, typename M1, typename M2, typename M3>
@@ -611,16 +617,18 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
     AERROR << "Component create reader failed." << std::endl;
     return false;
   }
-  readers_.push_back(std::move(reader0));
-  readers_.push_back(std::move(reader1));
-  readers_.push_back(std::move(reader2));
-  readers_.push_back(std::move(reader3));
+  AddReader(std::move(reader0));
+  AddReader(std::move(reader1));
+  AddReader(std::move(reader2));
+  AddReader(std::move(reader3));
 
   if (cyber_unlikely(!is_reality_mode)) {
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RollbackComponentStart();
+    }
     return true;
   }
 
-  auto sched = scheduler::Instance();
   std::weak_ptr<Component<M0, M1, M2, M3>> self =
       std::dynamic_pointer_cast<Component<M0, M1, M2, M3>>(shared_from_this());
   auto func = [self, role_attr](const std::shared_ptr<M0>& msg0,
@@ -654,7 +662,7 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
   auto dv = std::make_shared<data::DataVisitor<M0, M1, M2, M3>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1, M2, M3>(func, dv);
-  return sched->CreateTask(factory, node_->Name()) && StartComponentInputs();
+  return StartComponentTask(factory);
 }
 
 #define CYBER_REGISTER_COMPONENT(name) \

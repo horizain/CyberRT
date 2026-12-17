@@ -400,4 +400,7 @@ cyber_recorder play -f run.mcap --zero-dds --clock --clock-hz 100 --plugin "$CYB
 cyber_recorder convert -f input.record -o output.mcap -z zstd
 ```
 
+### Linux 跨 UID 同组 SHM 共享（opt-in）
+默认权限不变；仅当环境中显式设置 `CYBER_SHM_GROUP_ACCESS=1` 时，新建的 `MappingLock`、`PosixSegment`、`XsiSegment` 与 `FutexNotifier` 才使用 `0660`（仅对新建 fd 执行 `fchmod`，不改 umask，也不修改已有对象）。同组进程需使用相同有效 gid（如通过 `sg` / `newgrp` 或 `setgid`），并各自设置该环境变量；对象无 world 写权限。启用前遗留的 `0600` 或组不可写对象需由原属主或 root 手动清理后重启。非属主同组进程可读写和附加，但不能扩容或删除旧对象（`Recreate` 会失败并保留旧映射），扩容、`shm_unlink` 与 `ipcrm` 清理须由对象属主执行。
+
 更多运维部署、可观测性端点与故障排障细节请参阅 [V11 运维手册](docs/V11_OPERATIONS_GUIDE.md)。

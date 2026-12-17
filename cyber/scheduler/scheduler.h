@@ -85,6 +85,10 @@ class Scheduler {
   }
 
  protected:
+  const InnerThread* FindInnerThreadConf(const std::string& name) const;
+
+  friend class SchedulerClassicTestAccess;
+
   Scheduler() : stop_(false) {}
 
   AtomicRWLock id_cr_lock_;

@@ -65,6 +65,48 @@ const uint32_t DEFAULT_PENDING_QUEUE_SIZE = 1;
 
 namespace detail {
 
+// Bounds insert-only DataDispatcher/DataNotifier channel maps by reusing a
+// small per-MessageT pool of stable keys once readers and visitors release them.
+template <typename MessageT>
+class ComponentDispatchSlotPool {
+ public:
+  struct Lease {
+    uint64_t key = 0;
+    std::shared_ptr<int> marker;
+  };
+
+  static ComponentDispatchSlotPool* Instance() {
+    static ComponentDispatchSlotPool instance;
+    return &instance;
+  }
+
+  Lease Acquire() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto& slot : slots_) {
+      if (!slot.owner.expired() ||
+          data::DataDispatcher<MessageT>::Instance()->HasBuffers(slot.key)) {
+        continue;
+      }
+      auto marker = std::make_shared<int>(0);
+      slot.owner = marker;
+      return Lease{slot.key, std::move(marker)};
+    }
+    auto marker = std::make_shared<int>(0);
+    const uint64_t key = common::GlobalData::GenerateComponentDispatchId();
+    slots_.push_back(Slot{key, marker});
+    return Lease{key, std::move(marker)};
+  }
+
+ private:
+  struct Slot {
+    uint64_t key = 0;
+    std::weak_ptr<int> owner;
+  };
+
+  std::mutex mtx_;
+  std::vector<Slot> slots_;
+};
+
 // Per-(backend_id, channel_name) ref-counted bridge from V11 plugin transport
 // into DataDispatcher<MessageT>, so Component<...> DAGs (which wait on
 // DataVisitor in MODE_REALITY) are driven cleanly with exactly one dispatch
@@ -414,10 +456,12 @@ bool Reader<MessageT>::PrepareComponentInput() {
     if (prepared_backend_) {
       // Pin the route even if another component changes it before Init().
       // One scoped callback feeds only this visitor, including latch replay.
-      component_dispatch_id_ = common::Hash(
-          "plugin/" + std::to_string(prepared_backend_->backend_id()) + "/" +
-          role_attr_.node_name() + "/" + std::to_string(ChannelId()));
-      reader_func_ = [id = DispatchId()](const std::shared_ptr<MessageT>& msg) {
+      auto lease =
+          detail::ComponentDispatchSlotPool<MessageT>::Instance()->Acquire();
+      component_dispatch_id_ = lease.key;
+      reader_func_ = [id = lease.key, marker = std::move(lease.marker)](
+                         const std::shared_ptr<MessageT>& msg) {
+        (void)marker;
         data::DataDispatcher<MessageT>::Instance()->Dispatch(id, msg);
       };
       return true;

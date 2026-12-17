@@ -30,6 +30,7 @@
 #include "cyber/common/util.h"
 #include "cyber/transport/shm/segment.h"
 #include "cyber/transport/shm/shm_conf.h"
+#include "cyber/transport/shm/shm_permissions.h"
 
 namespace apollo {
 namespace cyber {
@@ -66,18 +67,22 @@ bool XsiSegment::OpenOrCreate() {
   }
 
   // create managed_shm_
+  const int mode = shm_permissions::CreateMode(0644);
   int retry = 0;
   int shmid = 0;
   while (retry < 2) {
-    shmid = shmget(key_, conf_.managed_shm_size(), 0644 | IPC_CREAT | IPC_EXCL);
+    shmid = shmget(key_, conf_.managed_shm_size(), mode | IPC_CREAT | IPC_EXCL);
     if (shmid != -1) {
       break;
     }
 
     if (EINVAL == errno) {
       AINFO << "need larger space, recreate.";
+      if (!Remove()) return false;
+      if (mapping_ != nullptr && state_ != nullptr) {
+        state_->set_need_remap(true);
+      }
       Reset();
-      Remove();
       ++retry;
     } else if (EEXIST == errno) {
       ADEBUG << "shm already exist, open only.";
@@ -110,8 +115,9 @@ bool XsiSegment::OpenOrCreate() {
     }
   };
   const key_t remove_key = key_;
-  mapping->remove_fn = [remove_key]() {
-    int id = shmget(remove_key, 0, 0644);
+  const int remove_mode = mode;
+  mapping->remove_fn = [remove_key, remove_mode]() {
+    int id = shmget(remove_key, 0, remove_mode);
     if (id != -1) {
       shmctl(id, IPC_RMID, 0);
     }
@@ -191,7 +197,8 @@ bool XsiSegment::OpenOnly() {
   }
 
   // get managed_shm_
-  int shmid = shmget(key_, 0, 0644);
+  const int mode = shm_permissions::CreateMode(0644);
+  int shmid = shmget(key_, 0, mode);
   if (shmid == -1) {
     AERROR << "get shm failed. error: " << strerror(errno);
     return false;
@@ -220,8 +227,9 @@ bool XsiSegment::OpenOnly() {
     }
   };
   const key_t remove_key = key_;
-  mapping->remove_fn = [remove_key]() {
-    int id = shmget(remove_key, 0, 0644);
+  const int remove_mode = mode;
+  mapping->remove_fn = [remove_key, remove_mode]() {
+    int id = shmget(remove_key, 0, remove_mode);
     if (id != -1) {
       shmctl(id, IPC_RMID, 0);
     }
@@ -295,8 +303,15 @@ bool XsiSegment::OpenOnly() {
 }
 
 bool XsiSegment::Remove() {
-  int shmid = shmget(key_, 0, 0644);
-  if (shmid == -1 || shmctl(shmid, IPC_RMID, 0) == -1) {
+  const int mode = shm_permissions::CreateMode(0644);
+  int shmid = shmget(key_, 0, mode);
+  if (shmid == -1) {
+    if (errno == ENOENT) return true;
+    AERROR << "remove shm failed, error code: " << strerror(errno);
+    return false;
+  }
+  if (shmctl(shmid, IPC_RMID, 0) == -1) {
+    if (errno == EIDRM || errno == EINVAL) return true;
     AERROR << "remove shm failed, error code: " << strerror(errno);
     return false;
   }

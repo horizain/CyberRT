@@ -37,10 +37,8 @@ class DataVisitorBase {
   DataVisitorBase() : notifier_(new Notifier()) {}
 
   void RegisterNotifyCallback(std::function<void()>&& callback) {
-    std::atomic_store_explicit(
-        &notifier_->registered_callback,
-        std::make_shared<const Notifier::Callback>(std::move(callback)),
-        std::memory_order_release);
+    notifier_->registered_callback.Store(
+        std::make_shared<const Notifier::Callback>(std::move(callback)));
   }
 
  protected:

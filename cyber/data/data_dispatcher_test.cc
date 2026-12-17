@@ -16,12 +16,16 @@
 
 #include "cyber/data/data_dispatcher.h"
 
+#include <atomic>
+#include <future>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "cyber/common/util.h"
+#include "cyber/data/data_visitor_base.h"
 
 namespace apollo {
 namespace cyber {
@@ -56,6 +60,57 @@ TEST(DataDispatcher, Dispatch) {
   auto notifier = std::make_shared<Notifier>();
   DataNotifier::Instance()->AddNotifier(channel0, notifier);
   EXPECT_TRUE(dispatcher->Dispatch(channel0, msg));
+}
+
+TEST(DataNotifier, ConcurrentReregistrationAndNotifications) {
+  constexpr int kRegisterIterations = 10000;
+  constexpr int kNotifyIterations = 10000;
+  class Visitor : public DataVisitorBase {
+   public:
+    explicit Visitor(uint64_t channel_id) {
+      data_notifier_->AddNotifier(channel_id, notifier_);
+    }
+  };
+  const auto channel = common::Hash("/channel_notify_concurrent");
+  Visitor visitor(channel);
+  std::atomic<int> callback_hits{0};
+  std::promise<void> registered;
+  auto ready = registered.get_future();
+  std::thread registrar([&] {
+    for (int i = 0; i < kRegisterIterations; ++i) {
+      visitor.RegisterNotifyCallback([&callback_hits] {
+        callback_hits.fetch_add(1, std::memory_order_relaxed);
+      });
+      if (i == 0) registered.set_value();
+    }
+  });
+  ready.wait();
+  std::atomic<int> successful_notifies{0};
+  std::thread notifier([&] {
+    for (int i = 0; i < kNotifyIterations; ++i) {
+      if (DataNotifier::Instance()->Notify(channel)) {
+        successful_notifies.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  int main_notifies = 0;
+  for (int i = 0; i < kNotifyIterations; ++i) {
+    if (DataNotifier::Instance()->Notify(channel)) {
+      ++main_notifies;
+    }
+  }
+  registrar.join();
+  notifier.join();
+  EXPECT_EQ(main_notifies, kNotifyIterations);
+  EXPECT_EQ(successful_notifies.load(), kNotifyIterations);
+  const int hits_before_final = callback_hits.load(std::memory_order_relaxed);
+  EXPECT_EQ(hits_before_final, 2 * kNotifyIterations);
+  std::atomic<int> final_calls{0};
+  visitor.RegisterNotifyCallback(
+      [&final_calls] { final_calls.fetch_add(1, std::memory_order_relaxed); });
+  EXPECT_TRUE(DataNotifier::Instance()->Notify(channel));
+  EXPECT_EQ(final_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(callback_hits.load(std::memory_order_relaxed), hits_before_final);
 }
 
 }  // namespace data

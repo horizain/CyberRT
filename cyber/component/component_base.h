@@ -19,7 +19,9 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gflags/gflags.h"
@@ -53,10 +55,8 @@ class ComponentBase : public std::enable_shared_from_this<ComponentBase> {
     }
 
     Clear();
-    for (auto& reader : readers_) {
-      reader->Shutdown();
-    }
-    scheduler::Instance()->RemoveTask(node_->Name());
+    ShutdownReaders();
+    RemoveComponentTask();
   }
 
   template <typename T>
@@ -70,14 +70,62 @@ class ComponentBase : public std::enable_shared_from_this<ComponentBase> {
   bool StartComponentInputs() {
     // Subscribe secondary inputs before the trigger so historical primary
     // messages can be fused with the already available secondary samples.
-    for (auto it = readers_.rbegin(); it != readers_.rend(); ++it) {
+    auto readers = SnapshotReaders();
+    for (auto it = readers.rbegin(); it != readers.rend(); ++it) {
+      if (is_shutdown_.load(std::memory_order_acquire)) {
+        return RollbackComponentStart();
+      }
       if (!(*it)->IsInit() && !(*it)->Init()) {
-        for (auto& reader : readers_) reader->Shutdown();
-        scheduler::Instance()->RemoveTask(node_->Name());
-        return false;
+        return RollbackComponentStart();
       }
     }
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RollbackComponentStart();
+    }
     return true;
+  }
+
+  bool StartComponentTask(const croutine::RoutineFactory& factory) {
+    if (is_shutdown_.load(std::memory_order_acquire) || node_ == nullptr ||
+        !scheduler::Instance()->CreateTask(factory, node_->Name())) {
+      return RollbackComponentStart();
+    }
+    task_owned_.store(true, std::memory_order_release);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RollbackComponentStart();
+    }
+    return StartComponentInputs();
+  }
+
+  bool RollbackComponentStart() {
+    ShutdownReaders();
+    RemoveComponentTask();
+    return false;
+  }
+
+  void RemoveComponentTask() {
+    if (!task_owned_.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    if (node_ != nullptr) {
+      scheduler::Instance()->RemoveTask(node_->Name());
+    }
+  }
+
+  void AddReader(std::shared_ptr<ReaderBase> reader) {
+    std::lock_guard<std::mutex> lk(readers_mtx_);
+    readers_.push_back(std::move(reader));
+  }
+
+  void ShutdownReaders() {
+    for (auto& reader : SnapshotReaders()) {
+      reader->Shutdown();
+    }
+  }
+
+  std::vector<std::shared_ptr<ReaderBase>> SnapshotReaders() {
+    std::lock_guard<std::mutex> lk(readers_mtx_);
+    return readers_;
   }
 
   virtual void Clear() { return; }
@@ -130,8 +178,10 @@ class ComponentBase : public std::enable_shared_from_this<ComponentBase> {
   }
 
   std::atomic<bool> is_shutdown_ = {false};
+  std::atomic<bool> task_owned_ = {false};
   std::shared_ptr<Node> node_ = nullptr;
   std::string config_file_path_ = "";
+  std::mutex readers_mtx_;
   std::vector<std::shared_ptr<ReaderBase>> readers_;
 };
 

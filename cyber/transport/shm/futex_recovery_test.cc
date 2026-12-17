@@ -14,7 +14,11 @@
  * limitations under the License.
  *****************************************************************************/
 
+#include <fcntl.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -23,6 +27,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <string>
@@ -173,6 +178,188 @@ struct ScopedChildReaper {
     }
   }
 };
+
+struct ScopedEnvVar {
+  std::string name;
+  bool had_value = false;
+  std::string old_value;
+  ScopedEnvVar(const char* env_name, const char* value) : name(env_name) {
+    const char* old = std::getenv(env_name);
+    if (old != nullptr) {
+      had_value = true;
+      old_value = old;
+    }
+    if (value == nullptr) {
+      ::unsetenv(env_name);
+    } else {
+      ::setenv(env_name, value, 1);
+    }
+  }
+  ~ScopedEnvVar() {
+    if (had_value) {
+      ::setenv(name.c_str(), old_value.c_str(), 1);
+    } else {
+      ::unsetenv(name.c_str());
+    }
+  }
+};
+
+struct ScopedUmask {
+  mode_t old_mask;
+  explicit ScopedUmask(mode_t mask) : old_mask(::umask(mask)) {}
+  ~ScopedUmask() { ::umask(old_mask); }
+};
+
+// Only unlinks a resource after the test has created/opened it.
+struct ScopedShmUnlinkOnce {
+  std::string name;
+  bool armed = false;
+  explicit ScopedShmUnlinkOnce(const std::string& shm_name) : name(shm_name) {}
+  void Arm() { armed = true; }
+  ~ScopedShmUnlinkOnce() {
+    if (armed) ::shm_unlink(name.c_str());
+  }
+};
+
+mode_t ShmFilePathMode(const std::string& shm_name) {
+  struct stat st {};
+  if (::stat(("/dev/shm" + shm_name).c_str(), &st) != 0) return 0;
+  return st.st_mode & 0777;
+}
+
+void ExpectShmMode(const std::string& shm_name, mode_t expected) {
+  struct stat st {};
+  ASSERT_EQ(::stat(("/dev/shm" + shm_name).c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, expected);
+  if (expected == 0660) EXPECT_EQ(st.st_gid, getegid());
+}
+
+bool SysVShmAvailable() {
+  int id = ::shmget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+  if (id == -1) return false;
+  ::shmctl(id, IPC_RMID, 0);
+  return true;
+}
+
+bool XsiKeyInUse(key_t key) { return ::shmget(key, 0, 0) != -1; }
+
+template <typename SegmentT>
+struct FailRemoveSegment : SegmentT {
+  using SegmentT::SegmentT;
+  bool Remove() override { return false; }
+};
+
+template <typename SegmentT>
+void ExpectRecreateFailureKeepsOldMapping(uint64_t channel_id) {
+  FailRemoveSegment<SegmentT> seg(channel_id);
+  ASSERT_TRUE(seg.InitOnly(256));
+  const uint64_t old_blocks = seg.block_num();
+  WritableBlock wb;
+  ASSERT_TRUE(seg.AcquireBlockToWrite(256, &wb));
+  const char payload[] = "old_mapping_still_valid";
+  std::memcpy(wb.buf, payload, sizeof(payload));
+  wb.block->set_msg_size(sizeof(payload));
+  const uint32_t index = wb.index;
+  seg.ReleaseWrittenBlock(wb);
+
+  WritableBlock grown;
+  const bool grew = seg.AcquireBlockToWrite(65536, &grown);
+  if (grew) seg.ReleaseWrittenBlock(grown);
+  EXPECT_FALSE(grew);
+
+  ReadableBlock rb;
+  rb.index = index;
+  ASSERT_TRUE(seg.AcquireBlockToRead(&rb));
+  EXPECT_STREQ(reinterpret_cast<const char*>(rb.buf), payload);
+  seg.ReleaseReadBlock(rb);
+
+  WritableBlock again;
+  ASSERT_TRUE(seg.AcquireBlockToWrite(256, &again));
+  seg.ReleaseWrittenBlock(again);
+  EXPECT_EQ(seg.block_num(), old_blocks);
+}
+
+enum ChildExitCode {
+  kChildOk = 0,
+  kChildOpenFailed = 1,
+  kChildReadFailed = 2,
+  kChildGrowUnexpected = 3,
+  kChildOldMappingUnusable = 4,
+  kChildSkip = 77,
+};
+
+int WaitChildExit(pid_t child) {
+  ScopedChildReaper reaper(child);
+  int status = 0;
+  if (::waitpid(child, &status, 0) != child) return -1;
+  reaper.MarkReaped();
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+template <typename SegmentT>
+void ExpectCrossUidRecreateFailure(uint64_t channel_id) {
+  if (geteuid() != 0) GTEST_SKIP() << "requires root to switch uid";
+  const std::string lock_name =
+      "/cyber_map_lock_" + std::to_string(static_cast<uint32_t>(channel_id));
+  if (ShmFilePathMode(lock_name) != 0) {
+    GTEST_SKIP() << "stale MappingLock name collision";
+  }
+  ScopedEnvVar env("CYBER_SHM_GROUP_ACCESS", "1");
+  ScopedUmask mask(022);
+  ScopedShmUnlinkOnce lock_cleanup(lock_name);
+  SegmentT writer(channel_id);
+  WritableBlock wb;
+  ASSERT_TRUE(writer.AcquireBlockToWrite(256, &wb));
+  const char payload[] = "group_shared_payload";
+  std::memcpy(wb.buf, payload, sizeof(payload));
+  wb.block->set_msg_size(sizeof(payload));
+  const uint32_t parent_index = wb.index;
+  writer.ReleaseWrittenBlock(wb);
+
+  const int lock_fd =
+      ::shm_open(lock_name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+  ASSERT_GE(lock_fd, 0);
+  lock_cleanup.Arm();
+  ASSERT_EQ(::fchmod(lock_fd, 0660), 0);
+  ::close(lock_fd);
+
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    auto run_peer = [&]() {
+      if (setuid(65534) != 0) return kChildSkip;
+      SegmentT peer(channel_id);
+      if (!peer.InitOnly(256)) return kChildOpenFailed;
+      ReadableBlock rb;
+      rb.index = parent_index;
+      if (!peer.AcquireBlockToRead(&rb)) return kChildReadFailed;
+      const bool read_ok =
+          rb.block->msg_size() == sizeof(payload) &&
+          std::strcmp(reinterpret_cast<const char*>(rb.buf), payload) == 0;
+      peer.ReleaseReadBlock(rb);
+      if (!read_ok) return kChildReadFailed;
+      WritableBlock big;
+      if (peer.AcquireBlockToWrite(65536, &big)) {
+        peer.ReleaseWrittenBlock(big);
+        return kChildGrowUnexpected;
+      }
+      WritableBlock small;
+      if (!peer.AcquireBlockToWrite(256, &small)) {
+        return kChildOldMappingUnusable;
+      }
+      peer.ReleaseWrittenBlock(small);
+      return kChildOk;
+    };
+    _exit(run_peer());
+  }
+  const int code = WaitChildExit(child);
+  if (code == kChildSkip) GTEST_SKIP() << "setuid unavailable";
+  EXPECT_EQ(code, kChildOk);
+
+  WritableBlock after;
+  ASSERT_TRUE(writer.AcquireBlockToWrite(256, &after));
+  writer.ReleaseWrittenBlock(after);
+}
 
 TEST(PosixSegmentTest, OpenOrCreateAndOpenOnlyRoundTrip) {
   const uint64_t ch_id = 900000ULL + static_cast<uint64_t>(getpid());
@@ -560,6 +747,192 @@ TEST(PosixSegmentTest, RemapKeepsInFlightLoanValidAndRevalidatesBlockIndex) {
   ASSERT_TRUE(reader.AcquireBlockToRead(&rb_new));
   EXPECT_STREQ(reinterpret_cast<const char*>(rb_new.buf), new_payload);
   reader.ReleaseReadBlock(rb_new);
+}
+
+TEST(PosixSegmentTest, GroupAccessModes) {
+  const uint64_t base = 960000ULL + static_cast<uint64_t>(getpid());
+  struct Case {
+    uint64_t id;
+    const char* env;
+    mode_t mode;
+  };
+  const Case cases[] = {{base, nullptr, 0644},
+                        {base + 1, "true", 0644},
+                        {base + 2, "1", 0660}};
+  for (const auto& c : cases) {
+    const std::string name = "/cyber_shm_" + std::to_string(c.id);
+    if (ShmFilePathMode(name) != 0) {
+      GTEST_SKIP() << "shm name collision";
+    }
+    ScopedEnvVar env("CYBER_SHM_GROUP_ACCESS", c.env);
+    ScopedUmask mask(022);
+    PosixSegment seg(c.id);
+    ASSERT_TRUE(seg.InitOnly(128));
+    ExpectShmMode(name, c.mode);
+    if (c.env == nullptr) {
+      ScopedEnvVar enabled("CYBER_SHM_GROUP_ACCESS", "1");
+      PosixSegment reader(c.id);
+      ASSERT_TRUE(reader.InitOnly(128));
+      ExpectShmMode(name, 0644);
+    }
+  }
+}
+
+TEST(PosixSegmentTest, GroupAccessMappingLockMode) {
+  const uint64_t id = 960100ULL + static_cast<uint64_t>(getpid());
+  const std::string lock_name = "/cyber_map_lock_" + std::to_string(id);
+  if (ShmFilePathMode(lock_name) != 0) {
+    GTEST_SKIP() << "stale MappingLock name collision";
+  }
+  struct PausedOpen : PosixSegment {
+    using PosixSegment::PosixSegment;
+    std::promise<void> entered, resume;
+    bool OpenOrCreate() override {
+      entered.set_value();
+      EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)),
+                std::future_status::ready);
+      return false;
+    }
+  };
+  auto check = [&](const char* env_value, mode_t expected) {
+    ScopedEnvVar env("CYBER_SHM_GROUP_ACCESS", env_value);
+    ScopedUmask mask(022);
+    PausedOpen held(id);
+    auto entered = held.entered.get_future();
+    std::thread worker([&] { held.InitOnly(128); });
+    const auto status = entered.wait_for(std::chrono::seconds(2));
+    const mode_t observed =
+        status == std::future_status::ready ? ShmFilePathMode(lock_name) : 0;
+    held.resume.set_value();
+    worker.join();
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(observed, expected);
+  };
+  check(nullptr, 0600);
+  check("1", 0660);
+}
+
+TEST(FutexNotifierTest, GroupAccessModes) {
+  const pid_t pid = getpid();
+  struct Case {
+    std::string name;
+    const char* env;
+    mode_t mode;
+  };
+  const Case cases[] = {
+      {"/cyber_futex_group_mode_a_" + std::to_string(pid), nullptr, 0644},
+      {"/cyber_futex_group_mode_b_" + std::to_string(pid), "1", 0660}};
+  for (const auto& c : cases) {
+    if (ShmFilePathMode(c.name) != 0) GTEST_SKIP() << "shm name collision";
+    ScopedEnvVar env("CYBER_SHM_GROUP_ACCESS", c.env);
+    ScopedUmask mask(022);
+    ScopedShmUnlinkOnce cleanup(c.name);
+    FutexNotifier notifier(c.name);
+    ASSERT_TRUE(notifier.ok());
+    cleanup.Arm();
+    ExpectShmMode(c.name, c.mode);
+    notifier.Shutdown();
+  }
+}
+
+TEST(XsiSegmentTest, GroupAccessMode) {
+  if (!SysVShmAvailable()) GTEST_SKIP() << "SysV shared memory unavailable";
+  const uint64_t id = 0x004C0000ULL + (getpid() & 0xFFFF);
+  const key_t key = static_cast<key_t>(id);
+  if (XsiKeyInUse(key)) GTEST_SKIP() << "SysV key collision";
+  ScopedEnvVar env("CYBER_SHM_GROUP_ACCESS", "1");
+  ScopedUmask mask(022);
+  XsiSegment seg(id);
+  WritableBlock wb;
+  ASSERT_TRUE(seg.AcquireBlockToWrite(256, &wb));
+  const int shmid = ::shmget(key, 0, 0);
+  ASSERT_NE(shmid, -1);
+  struct shmid_ds ds {};
+  ASSERT_EQ(::shmctl(shmid, IPC_STAT, &ds), 0);
+  EXPECT_EQ(ds.shm_perm.mode & 0777, 0660);
+  EXPECT_EQ(ds.shm_perm.gid, getegid());
+  seg.ReleaseWrittenBlock(wb);
+}
+
+TEST(PosixSegmentTest, RecreateFailureKeepsOldMappingUsable) {
+  const uint64_t id = 961000ULL + static_cast<uint64_t>(getpid());
+  if (ShmFilePathMode("/cyber_shm_" + std::to_string(id)) != 0) {
+    GTEST_SKIP() << "shm name collision";
+  }
+  ExpectRecreateFailureKeepsOldMapping<PosixSegment>(id);
+}
+
+TEST(XsiSegmentTest, RecreateFailureKeepsOldMappingUsable) {
+  if (!SysVShmAvailable()) GTEST_SKIP() << "SysV shared memory unavailable";
+  const uint64_t id = 0x004D0000ULL + (getpid() & 0xFFFF);
+  if (XsiKeyInUse(static_cast<key_t>(id))) {
+    GTEST_SKIP() << "SysV key collision";
+  }
+  ExpectRecreateFailureKeepsOldMapping<XsiSegment>(id);
+}
+
+TEST(PosixSegmentTest, RecreateToleratesMissingSegmentName) {
+  const uint64_t id = 962000ULL + static_cast<uint64_t>(getpid());
+  const std::string name = "/cyber_shm_" + std::to_string(id);
+  if (ShmFilePathMode(name) != 0) GTEST_SKIP() << "shm name collision";
+  PosixSegment seg(id);
+  ASSERT_TRUE(seg.InitOnly(256));
+  ASSERT_EQ(::shm_unlink(name.c_str()), 0);
+  WritableBlock wb;
+  ASSERT_TRUE(seg.AcquireBlockToWrite(65536, &wb));
+  seg.ReleaseWrittenBlock(wb);
+}
+
+TEST(PosixSegmentTest, GroupAccessCrossUidRecreateFailure) {
+  const uint64_t id = 970000ULL + static_cast<uint64_t>(getpid());
+  if (ShmFilePathMode("/cyber_shm_" + std::to_string(id)) != 0) {
+    GTEST_SKIP() << "shm name collision";
+  }
+  ExpectCrossUidRecreateFailure<PosixSegment>(id);
+}
+
+TEST(XsiSegmentTest, GroupAccessCrossUidRecreateFailure) {
+  if (!SysVShmAvailable()) GTEST_SKIP() << "SysV shared memory unavailable";
+  const uint64_t id = 0x004E0000ULL + (getpid() & 0xFFFF);
+  if (XsiKeyInUse(static_cast<key_t>(id))) {
+    GTEST_SKIP() << "SysV key collision";
+  }
+  ExpectCrossUidRecreateFailure<XsiSegment>(id);
+}
+
+TEST(FutexNotifierTest, GroupAccessCrossUidNotifyListen) {
+  if (geteuid() != 0) GTEST_SKIP() << "requires root to switch uid";
+  const std::string shm_name =
+      "/cyber_futex_group_cross_" + std::to_string(getpid());
+  if (ShmFilePathMode(shm_name) != 0) GTEST_SKIP() << "shm name collision";
+  ScopedEnvVar env("CYBER_SHM_GROUP_ACCESS", "1");
+  ScopedUmask mask(022);
+  ScopedShmUnlinkOnce cleanup(shm_name);
+  FutexNotifier notifier(shm_name);
+  ASSERT_TRUE(notifier.ok());
+  cleanup.Arm();
+  ExpectShmMode(shm_name, 0660);
+
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    if (setuid(65534) != 0) _exit(kChildSkip);
+    bool ok = false;
+    {
+      FutexNotifier peer(shm_name);
+      ok = peer.ok() && peer.Notify(ReadableInfo(1, 77, 1234ULL));
+    }
+    _exit(ok ? kChildOk : kChildOpenFailed);
+  }
+  const int code = WaitChildExit(child);
+  if (code == kChildSkip) GTEST_SKIP() << "setuid unavailable";
+  EXPECT_EQ(code, kChildOk);
+
+  ReadableInfo info;
+  ASSERT_TRUE(notifier.Listen(500, &info));
+  EXPECT_EQ(info.block_index(), 77);
+  EXPECT_EQ(info.channel_id(), 1234ULL);
+  notifier.Shutdown();
 }
 
 }  // namespace transport

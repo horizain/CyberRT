@@ -22,6 +22,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 
@@ -300,6 +301,18 @@ std::string GlobalData::GetTaskNameById(uint64_t id) {
     return *task_name;
   }
   return kEmptyString;
+}
+
+uint64_t GlobalData::GenerateComponentDispatchId() {
+  static std::atomic<uint64_t> sequence{0};
+  constexpr uint64_t kPluginDispatchSalt = 0x706c7567696e2f2fULL;
+  for (;;) {
+    const uint64_t seq = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t id = seq ^ kPluginDispatchSalt;
+    if (id != 0) {
+      return id;
+    }
+  }
 }
 
 }  // namespace common
