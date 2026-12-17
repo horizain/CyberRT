@@ -19,9 +19,11 @@
 #include <dlfcn.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <utility>
 
 #include "cyber/common/log.h"
@@ -222,8 +224,45 @@ void TransportRegistry::UnloadPluginsAtExit() {
   }
   // glibc destroys the main thread's TLS before atexit/static destructors.
   // A fresh thread still has working TLS for Zenoh cancellation and close.
-  std::thread cleanup([this] { UnloadAllPlugins(); });
-  cleanup.join();
+  // If spawning fails at exit, skip plugin teardown instead of crashing via
+  // std::terminate() or touching dead main-thread TLS.
+  auto abandon_plugins_for_os_reclaim = [this]() noexcept {
+    try {
+      // Intentionally leak plugin handles on process exit so ~backends_() does
+      // not run plugin destructors (e.g. Zenoh/Tokio) on dead main-thread TLS,
+      // and so ~TransportRegistry() does not retry spawning after ExitHandle().
+      static auto* leaked = new std::vector<TransportBackendPtr>();
+      std::lock_guard<std::mutex> lk(mtx_);
+      for (auto it = backends_.begin(); it != backends_.end();) {
+        if (it->second.is_plugin) {
+          if (it->second.backend) {
+            RetireBackendLocked(it->second);
+            leaked->push_back(std::move(it->second.backend));
+          }
+          it = backends_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    } catch (...) {
+      // Best-effort under severe OOM at process exit.
+    }
+  };
+  try {
+    std::thread cleanup([this] { UnloadAllPlugins(); });
+    cleanup.join();
+  } catch (const std::exception& e) {
+    // Avoid AERROR here: StopLogger() may have already deleted async_logger
+    // before ~TransportRegistry() runs, and glog allocation could re-throw.
+    std::fprintf(stderr,
+                 "[CyberRT] Failed to spawn plugin cleanup thread at exit: %s\n",
+                 e.what());
+    abandon_plugins_for_os_reclaim();
+  } catch (...) {
+    std::fprintf(stderr,
+                 "[CyberRT] Failed to spawn plugin cleanup thread at exit\n");
+    abandon_plugins_for_os_reclaim();
+  }
 }
 
 bool TransportRegistry::RegisterBackend(TransportBackendPtr backend) {
@@ -447,6 +486,7 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
              << " (rebuild plugin against current transport_backend.h)";
       return false;
     }
+    retired_abi_.erase(bid);
     backends_[name] = Entry{backend, true, plugin_abi};
     backend_abi_by_id_[bid] = plugin_abi;
   }

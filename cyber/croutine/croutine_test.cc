@@ -15,6 +15,12 @@
  *****************************************************************************/
 #include "cyber/croutine/croutine.h"
 
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include "gtest/gtest.h"
 
 #include "cyber/common/global_data.h"
@@ -47,6 +53,82 @@ TEST(Croutine, croutinetest) {
   EXPECT_EQ(cr->state(), RoutineState::IO_WAIT);
   cr->Stop();
   EXPECT_EQ(cr->Resume(), RoutineState::FINISHED);
+}
+
+TEST(Croutine, CrossThreadResumeRefreshesTls) {
+  if (!apollo::cyber::OK()) {
+    ASSERT_TRUE(apollo::cyber::Init("croutine_test"));
+  }
+
+  constexpr int kRounds = 8;
+  std::vector<CRoutine*> observed_routines;
+  std::vector<char**> observed_main_stacks;
+  observed_routines.reserve(kRounds);
+  observed_main_stacks.reserve(kRounds);
+
+  auto cr = std::make_shared<CRoutine>([&]() {
+    for (int i = 0; i < kRounds; ++i) {
+      observed_routines.push_back(CRoutine::GetCurrentRoutine());
+      observed_main_stacks.push_back(CRoutine::GetMainStack());
+      CRoutine::Yield(RoutineState::READY);
+    }
+  });
+
+  std::mutex mtx;
+  std::condition_variable cv;
+  int turn = 0;  // 0..kRounds-1 for worker turns; kRounds finishes the routine.
+  bool finished = false;
+  std::vector<char**> worker_main_stacks(kRounds, nullptr);
+  RoutineState final_state = RoutineState::READY;
+
+  auto run_worker = [&](int worker_id) {
+    char** const my_main_stack = CRoutine::GetMainStack();
+    while (true) {
+      std::unique_lock<std::mutex> lk(mtx);
+      cv.wait(lk, [&] {
+        return finished || (turn < kRounds && (turn % 2) == worker_id) ||
+               (turn == kRounds && worker_id == 0);
+      });
+      if (finished) {
+        return;
+      }
+      const int cur = turn;
+      lk.unlock();
+
+      if (cur < kRounds) {
+        worker_main_stacks[cur] = my_main_stack;
+        EXPECT_EQ(cr->Resume(), RoutineState::READY);
+        {
+          std::lock_guard<std::mutex> glk(mtx);
+          ++turn;
+        }
+        cv.notify_all();
+      } else {
+        final_state = cr->Resume();
+        {
+          std::lock_guard<std::mutex> glk(mtx);
+          finished = true;
+        }
+        cv.notify_all();
+        return;
+      }
+    }
+  };
+
+  std::thread t0(run_worker, 0);
+  std::thread t1(run_worker, 1);
+  t0.join();
+  t1.join();
+
+  EXPECT_EQ(final_state, RoutineState::FINISHED);
+  ASSERT_EQ(observed_routines.size(), static_cast<size_t>(kRounds));
+  ASSERT_EQ(observed_main_stacks.size(), static_cast<size_t>(kRounds));
+  // Two simultaneously live worker threads must have distinct TLS addresses.
+  EXPECT_NE(worker_main_stacks[0], worker_main_stacks[1]);
+  for (int i = 0; i < kRounds; ++i) {
+    EXPECT_EQ(observed_routines[i], cr.get()) << "round " << i;
+    EXPECT_EQ(observed_main_stacks[i], worker_main_stacks[i]) << "round " << i;
+  }
 }
 
 }  // namespace croutine

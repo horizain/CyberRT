@@ -24,7 +24,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "cyber/transport/shm/block.h"
@@ -130,6 +129,8 @@ class Segment {
   uint64_t ceiling_msg_size() const;
 
  protected:
+  Segment(uint64_t channel_id, uint64_t mapping_lock_id);
+
   virtual bool Destroy();
   virtual void Reset() = 0;
   virtual bool Remove() = 0;
@@ -139,6 +140,7 @@ class Segment {
   bool init_;
   ShmConf conf_;
   uint64_t channel_id_;
+  uint64_t mapping_lock_id_;
 
   State* state_;
   Block* blocks_;
@@ -146,10 +148,6 @@ class Segment {
   void* managed_shm_;
   std::shared_ptr<SegmentMapping> mapping_;
   mutable std::mutex mapping_mtx_;
-  std::mutex block_buf_lock_;
-  std::mutex arena_block_buf_lock_;
-  std::unordered_map<uint32_t, uint8_t*> block_buf_addrs_;
-  std::unordered_map<uint32_t, uint8_t*> arena_block_buf_addrs_;
   std::atomic<uint64_t> stale_notification_drops_{0};
   std::atomic<uint64_t> mapping_epoch_counter_{0};
 

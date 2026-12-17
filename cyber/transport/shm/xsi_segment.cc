@@ -51,8 +51,10 @@ uint64_t NextXsiSegmentGenerationSeed() {
 }  // namespace
 
 // Different 64-bit channel IDs can alias the same kernel key_t.
+// Preserve full 64-bit channel_id_ for diagnostics while keying the IPC
+// mapping lock by the 32-bit key_t space.
 XsiSegment::XsiSegment(uint64_t channel_id)
-    : Segment(static_cast<uint32_t>(channel_id)) {
+    : Segment(channel_id, static_cast<uint32_t>(channel_id)) {
   key_ = static_cast<key_t>(channel_id);
 }
 
@@ -170,7 +172,7 @@ bool XsiSegment::OpenOrCreate() {
   mapping->arena_blocks = ablks;
 
   st->IncreaseReferenceCounts();
-  mapping->lock_id = channel_id_;
+  mapping->lock_id = mapping_lock_id_;
   mapping->owns_refcount = true;
 
   managed_shm_ = mapped;
@@ -279,7 +281,7 @@ bool XsiSegment::OpenOnly() {
   mapping->arena_blocks = ablks;
 
   st->IncreaseReferenceCounts();
-  mapping->lock_id = channel_id_;
+  mapping->lock_id = mapping_lock_id_;
   mapping->owns_refcount = true;
 
   managed_shm_ = mapped;

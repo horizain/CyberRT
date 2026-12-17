@@ -235,7 +235,7 @@ bool PosixSegment::OpenOrCreate() {
   mapping->arena_blocks = ablks;
 
   st->IncreaseReferenceCounts();
-  mapping->lock_id = channel_id_;
+  mapping->lock_id = mapping_lock_id_;
   mapping->owns_refcount = true;
 
   managed_shm_ = mapped;
@@ -348,7 +348,7 @@ bool PosixSegment::OpenOnly() {
   mapping->arena_blocks = ablks;
 
   st->IncreaseReferenceCounts();
-  mapping->lock_id = channel_id_;
+  mapping->lock_id = mapping_lock_id_;
   mapping->owns_refcount = true;
 
   managed_shm_ = mapped;

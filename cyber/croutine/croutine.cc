@@ -68,16 +68,28 @@ CRoutine::CRoutine(const std::function<void()> &func) : func_(func) {
 
 CRoutine::~CRoutine() { context_ = nullptr; }
 
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#define CYBER_CROUTINE_NOIPA __attribute__((noinline, noipa))
+#else
+#define CYBER_CROUTINE_NOIPA __attribute__((noinline))
+#endif
+
 // Resume may move the same suspended stack between scheduler workers.
-// Resolve TLS in a fresh call: otherwise the compiler can hoist the thread
-// pointer out of the coroutine loop and reuse it after a context switch.
-__attribute__((noinline)) CRoutine *CRoutine::GetCurrentRoutine() {
-  return current_routine_;
+// Resolve TLS in a fresh call: otherwise the compiler (or LTO/IPA) can hoist
+// the thread pointer out of the coroutine loop and reuse it after a switch.
+CYBER_CROUTINE_NOIPA CRoutine *CRoutine::GetCurrentRoutine() {
+  CRoutine *routine = current_routine_;
+  asm volatile("" : "+r"(routine) :: "memory");
+  return routine;
 }
 
-__attribute__((noinline)) char **CRoutine::GetMainStack() {
-  return &main_stack_;
+CYBER_CROUTINE_NOIPA char **CRoutine::GetMainStack() {
+  char **stack = &main_stack_;
+  asm volatile("" : "+r"(stack) :: "memory");
+  return stack;
 }
+
+#undef CYBER_CROUTINE_NOIPA
 
 RoutineState CRoutine::Resume() {
   if (cyber_unlikely(force_stop_)) {

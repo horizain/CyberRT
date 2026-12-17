@@ -108,19 +108,18 @@ SegmentMapping::~SegmentMapping() {
   if (base && unmap_fn) unmap_fn(base, size);
 }
 
-Segment::Segment(uint64_t channel_id)
+Segment::Segment(uint64_t channel_id) : Segment(channel_id, channel_id) {}
+
+Segment::Segment(uint64_t channel_id, uint64_t mapping_lock_id)
     : init_(false),
       conf_(),
       channel_id_(channel_id),
+      mapping_lock_id_(mapping_lock_id),
       state_(nullptr),
       blocks_(nullptr),
       arena_blocks_(nullptr),
       managed_shm_(nullptr),
-      mapping_(nullptr),
-      block_buf_lock_(),
-      arena_block_buf_lock_(),
-      block_buf_addrs_(),
-      arena_block_buf_addrs_() {}
+      mapping_(nullptr) {}
 
 uint64_t Segment::block_num() const {
   std::lock_guard<std::mutex> lk(mapping_mtx_);
@@ -587,7 +586,7 @@ bool Segment::EnsureMapping(bool create, uint64_t payload, bool nonblocking) {
       payload <= conf_.ceiling_msg_size()) {
     return true;
   }
-  MappingLock lock(channel_id_, nonblocking);
+  MappingLock lock(mapping_lock_id_, nonblocking);
   if (!lock.locked()) return false;
 
   // Another writer may have replaced the segment while we waited. Join its
