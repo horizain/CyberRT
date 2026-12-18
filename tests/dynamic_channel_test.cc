@@ -170,6 +170,97 @@ class FakeZenoh : public ITransportBackend, public IZenohMatchingBackend {
   std::vector<Published> published_;
   bool fail_query_ = false;
 };
+class FlakyLocal : public FakeLocal {
+ public:
+  FlakyLocal() : FakeLocal("iceoryx2", true) {}
+  bool Subscribe(const std::string& ch, RawMessageCallback cb) override {
+    if (fail_.load(std::memory_order_acquire)) {
+      attempts_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    return FakeLocal::Subscribe(ch, std::move(cb));
+  }
+  void set_fail(bool fail) { fail_.store(fail, std::memory_order_release); }
+  size_t attempts() const { return attempts_.load(std::memory_order_relaxed); }
+
+ private:
+  std::atomic<bool> fail_{true};
+  std::atomic<size_t> attempts_{0};
+};
+class BlockingZenoh : public FakeZenoh {
+ public:
+  bool Publish(const std::string& ch, const void* d, size_t n,
+               const MessageInfo& info) override {
+    bool first = false;
+    {
+      std::lock_guard<std::mutex> lk(gate_mtx_);
+      seqs_.push_back(info.seq_num());
+      first = seqs_.size() == 1u;
+    }
+    gate_cv_.notify_all();
+    if (first) {
+      std::unique_lock<std::mutex> lk(gate_mtx_);
+      gate_cv_.wait_for(lk, std::chrono::seconds(5), [this] {
+        return released_.load(std::memory_order_acquire);
+      });
+    }
+    return FakeZenoh::Publish(ch, d, n, info);
+  }
+  bool WaitFirstPublish() {
+    std::unique_lock<std::mutex> lk(gate_mtx_);
+    return gate_cv_.wait_for(lk, std::chrono::seconds(3),
+                             [this] { return !seqs_.empty(); });
+  }
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lk(gate_mtx_);
+      released_.store(true, std::memory_order_release);
+    }
+    gate_cv_.notify_all();
+  }
+  std::vector<uint64_t> PublishedSeqs() const {
+    std::lock_guard<std::mutex> lk(gate_mtx_);
+    return seqs_;
+  }
+
+ private:
+  mutable std::mutex gate_mtx_;
+  std::condition_variable gate_cv_;
+  std::vector<uint64_t> seqs_;
+  std::atomic<bool> released_{false};
+};
+class GateReleaser {
+ public:
+  explicit GateReleaser(BlockingZenoh* zenoh) : zenoh_(zenoh) {}
+  ~GateReleaser() { Release(); }
+  void Release() {
+    if (zenoh_ != nullptr) zenoh_->Release();
+  }
+  GateReleaser(const GateReleaser&) = delete;
+  GateReleaser& operator=(const GateReleaser&) = delete;
+
+ private:
+  BlockingZenoh* zenoh_;
+};
+class PollOnlyMatchingZenoh : public FakeZenoh {
+ public:
+  bool GetMatchingStatus(const std::string&, bool* matching) override {
+    if (matching == nullptr) return false;
+    const auto id = std::this_thread::get_id();
+    bool poll = false;
+    {
+      std::lock_guard<std::mutex> lk(match_mtx_);
+      if (poll_thread_ == std::thread::id()) poll_thread_ = id;
+      poll = id == poll_thread_;
+    }
+    *matching = poll;
+    return true;
+  }
+
+ private:
+  std::mutex match_mtx_;
+  std::thread::id poll_thread_;
+};
 using Writer = DynamicWriter<Scan>;
 using Reader = DynamicReader<Scan>;
 using Loan = Writer::LoanHandle;
@@ -199,6 +290,14 @@ bool SendFrame(Writer& w, uint64_t seq, size_t ranges = 0, size_t points = 0,
   auto& v = loan.view();
   for (size_t i = 0; i < v.points().size(); ++i) v.points()[i].x = 4.0f;
   return w.WriteLoaned(std::move(loan));
+}
+bool SendFrameWithInfo(Writer& w, uint64_t frame_seq, uint64_t info_seq) {
+  auto loan = w.Loan(MakeSizes());
+  if (!loan || !loan.is_zero_copy()) return false;
+  FillLoan(loan, frame_seq);
+  MessageInfo info;
+  info.set_seq_num(info_seq);
+  return w.WriteLoaned(std::move(loan), info);
 }
 TEST(DynamicChannelTest, WriterRejectsInvalidLoans) {
   Writer empty;
@@ -466,5 +565,134 @@ TEST(DynamicChannelTest, BridgeRejectsInvalidConfiguration) {
   bridge.Stop();
   bridge.Stop();
   EXPECT_FALSE(bridge.active());
+}
+TEST(DynamicChannelTest, BridgePrewarmSubscriptionLifecycle) {
+  using LocalSubscription = DynamicBridge<Scan>::LocalSubscription;
+  auto local = std::make_shared<FakeLocal>("iceoryx2", true);
+  auto zenoh = std::make_shared<FakeZenoh>();
+  const std::string channel = "/dyn/prewarm";
+  Writer writer(local, channel);
+  DynamicBridge<Scan> bridge;
+
+  ASSERT_TRUE(bridge.Start(local, zenoh, channel, LocalSubscription::kPrewarm));
+  EXPECT_FALSE(bridge.active());
+  ASSERT_TRUE(WaitFor([&] { return local->SubscriberCount(channel) == 1u; }));
+  ASSERT_TRUE(SendFrameWithInfo(writer, 100, 1));
+  EXPECT_EQ(bridge.converted(), 0u);
+  EXPECT_EQ(bridge.sent(), 0u);
+  EXPECT_TRUE(zenoh->Snapshot().empty());
+
+  zenoh->SetMatching(channel, true);
+  ASSERT_TRUE(WaitFor([&] { return bridge.active(); }));
+  ASSERT_TRUE(SendFrameWithInfo(writer, 101, 2));
+  ASSERT_TRUE(WaitFor([&] { return bridge.sent() == 1u; }));
+  EXPECT_EQ(bridge.last_sent_seq(), 2u);
+
+  zenoh->SetMatching(channel, false);
+  ASSERT_TRUE(WaitFor([&] { return !bridge.active(); }));
+  EXPECT_EQ(local->SubscriberCount(channel), 1u);
+  EXPECT_EQ(bridge.cancelled(), 0u);
+  ASSERT_TRUE(SendFrameWithInfo(writer, 102, 3));
+  EXPECT_EQ(bridge.converted(), 1u);
+  EXPECT_EQ(bridge.sent(), 1u);
+
+  zenoh->SetMatching(channel, true);
+  ASSERT_TRUE(WaitFor([&] { return bridge.active(); }));
+  ASSERT_TRUE(SendFrameWithInfo(writer, 103, 4));
+  ASSERT_TRUE(WaitFor([&] { return bridge.sent() == 2u; }));
+  EXPECT_EQ(bridge.converted(), 2u);
+  EXPECT_EQ(bridge.last_sent_seq(), 4u);
+  auto published = zenoh->Snapshot();
+  ASSERT_EQ(published.size(), 2u);
+  Scan::Proto proto;
+  ASSERT_TRUE(proto.ParseFromString(published[0].payload));
+  EXPECT_EQ(proto.seq(), 101u);
+  ASSERT_TRUE(proto.ParseFromString(published[1].payload));
+  EXPECT_EQ(proto.seq(), 103u);
+
+  bridge.Stop();
+  EXPECT_FALSE(bridge.active());
+  EXPECT_EQ(local->SubscriberCount(channel), 0u);
+  EXPECT_EQ(bridge.cancelled(), 0u);
+
+  ASSERT_TRUE(bridge.Start(local, zenoh, channel));
+  ASSERT_TRUE(WaitFor([&] {
+    return bridge.active() && local->SubscriberCount(channel) == 1u;
+  }));
+  ASSERT_TRUE(SendFrameWithInfo(writer, 104, 5));
+  ASSERT_TRUE(WaitFor([&] { return bridge.sent() == 3u; }));
+  EXPECT_EQ(bridge.last_sent_seq(), 5u);
+  bridge.Stop();
+  EXPECT_EQ(local->SubscriberCount(channel), 0u);
+}
+TEST(DynamicChannelTest, BridgePrewarmStartFailureCleansUp) {
+  using LocalSubscription = DynamicBridge<Scan>::LocalSubscription;
+  auto local = std::make_shared<FlakyLocal>();
+  auto zenoh = std::make_shared<FakeZenoh>();
+  const std::string channel = "/dyn/prewarm_failure";
+  DynamicBridge<Scan> bridge;
+
+  EXPECT_FALSE(bridge.Start(local, zenoh, channel, LocalSubscription::kPrewarm));
+  EXPECT_FALSE(bridge.active());
+  EXPECT_EQ(local->SubscriberCount(channel), 0u);
+  EXPECT_GT(local->attempts(), 0u);
+
+  local->set_fail(false);
+  ASSERT_TRUE(bridge.Start(local, zenoh, channel, LocalSubscription::kPrewarm));
+  ASSERT_TRUE(WaitFor([&] { return local->SubscriberCount(channel) == 1u; }));
+  EXPECT_FALSE(bridge.active());
+  bridge.Stop();
+  EXPECT_EQ(local->SubscriberCount(channel), 0u);
+}
+TEST(DynamicChannelTest, BridgeCancelsQueuedSendsOnUnmatch) {
+  using LocalSubscription = DynamicBridge<Scan>::LocalSubscription;
+  auto local = std::make_shared<FakeLocal>("iceoryx2", true);
+  auto zenoh = std::make_shared<BlockingZenoh>();
+  const std::string channel = "/dyn/stale";
+  Writer writer(local, channel);
+  DynamicBridge<Scan> bridge;
+  GateReleaser releaser(zenoh.get());
+
+  zenoh->SetMatching(channel, true);
+  ASSERT_TRUE(bridge.Start(local, zenoh, channel, LocalSubscription::kPrewarm));
+  ASSERT_TRUE(WaitFor([&] {
+    return bridge.active() && local->SubscriberCount(channel) == 1u;
+  }));
+
+  ASSERT_TRUE(SendFrameWithInfo(writer, 1, 11));
+  ASSERT_TRUE(zenoh->WaitFirstPublish());
+  ASSERT_TRUE(SendFrameWithInfo(writer, 2, 12));
+  ASSERT_TRUE(SendFrameWithInfo(writer, 3, 13));
+  ASSERT_TRUE(WaitFor([&] { return bridge.converted() == 3u; }));
+
+  zenoh->SetMatching(channel, false);
+  ASSERT_TRUE(WaitFor([&] { return !bridge.active() && bridge.cancelled() == 2u; }));
+  EXPECT_EQ(local->SubscriberCount(channel), 1u);
+
+  releaser.Release();
+  ASSERT_TRUE(WaitFor([&] { return bridge.sent() == 1u; }));
+  EXPECT_EQ(bridge.last_sent_seq(), 11u);
+  bridge.Stop();
+  EXPECT_EQ(bridge.cancelled(), 2u);
+  EXPECT_EQ(zenoh->PublishedSeqs(), std::vector<uint64_t>({11}));
+}
+TEST(DynamicChannelTest, BridgeSenderRechecksMatching) {
+  using LocalSubscription = DynamicBridge<Scan>::LocalSubscription;
+  auto local = std::make_shared<FakeLocal>("iceoryx2", true);
+  auto zenoh = std::make_shared<PollOnlyMatchingZenoh>();
+  const std::string channel = "/dyn/recheck";
+  Writer writer(local, channel);
+  DynamicBridge<Scan> bridge;
+
+  ASSERT_TRUE(bridge.Start(local, zenoh, channel, LocalSubscription::kPrewarm));
+  ASSERT_TRUE(WaitFor([&] { return bridge.active(); }));
+  ASSERT_TRUE(SendFrame(writer, 7));
+  ASSERT_TRUE(WaitFor([&] { return bridge.cancelled() == 1u; }));
+  EXPECT_EQ(bridge.sent(), 0u);
+  EXPECT_EQ(bridge.dropped(), 0u);
+  EXPECT_EQ(bridge.errors(), 0u);
+  EXPECT_EQ(bridge.converted(), 1u);
+  EXPECT_TRUE(zenoh->Snapshot().empty());
+  bridge.Stop();
 }
 }  // namespace

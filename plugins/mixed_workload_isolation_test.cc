@@ -19,10 +19,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +34,7 @@
 #include "cyber/node/reader.h"
 #include "cyber/node/writer.h"
 #include "cyber/proto/role_attributes.pb.h"
+#include "cyber/transport/backend/subscription_delivery.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
@@ -53,6 +57,77 @@ proto::RoleAttributes MakeAttr(const std::string& node_name,
   attr.set_channel_id(common::GlobalData::RegisterChannel(channel_name));
   attr.mutable_qos_profile()->set_depth(64);
   return attr;
+}
+
+proto::RoleAttributes MakeReliableFifoAttr(const std::string& node_name,
+                                           const std::string& channel_name) {
+  auto attr = MakeAttr(node_name, channel_name);
+  auto* qos = attr.mutable_qos_profile();
+  qos->set_history(proto::QosHistoryPolicy::HISTORY_KEEP_LAST);
+  qos->set_reliability(proto::QosReliabilityPolicy::RELIABILITY_RELIABLE);
+  qos->set_durability(proto::QosDurabilityPolicy::DURABILITY_VOLATILE);
+  return attr;
+}
+
+transport::DeliveryOptions IsolatedDeliveryOptions(
+    uint32_t capacity, size_t max_bytes,
+    const std::shared_ptr<transport::DeliveryStats>& stats) {
+  transport::DeliveryOptions options;
+  options.mode = transport::DeliveryMode::kIsolated;
+  options.capacity = capacity;
+  options.max_bytes = max_bytes;
+  options.lifespan_ms = 0;
+  options.max_queue_age_ms = 0;
+  options.auto_queue_age = false;
+  options.stats = stats;
+  return options;
+}
+
+std::string DescribeDeliveryStats(
+    const std::shared_ptr<transport::DeliveryStats>& stats) {
+  std::ostringstream os;
+  os << "received=" << stats->received.load(std::memory_order_relaxed)
+     << " delivered=" << stats->delivered.load(std::memory_order_relaxed)
+     << " overflow=" << stats->overflow.load(std::memory_order_relaxed)
+     << " expired=" << stats->expired.load(std::memory_order_relaxed)
+     << " dag_expired=" << stats->dag_expired.load(std::memory_order_relaxed)
+     << " invalid_time=" << stats->invalid_time.load(std::memory_order_relaxed)
+     << " oversize=" << stats->oversize.load(std::memory_order_relaxed)
+     << " cancelled=" << stats->cancelled.load(std::memory_order_relaxed)
+     << " exceptions=" << stats->exceptions.load(std::memory_order_relaxed)
+     << " pending=" << stats->pending.load(std::memory_order_relaxed)
+     << " peak_pending=" << stats->peak_pending.load(std::memory_order_relaxed)
+     << " max_queue_ns=" << stats->max_queue_ns.load(std::memory_order_relaxed)
+     << " max_callback_ns="
+     << stats->max_callback_ns.load(std::memory_order_relaxed);
+  return os.str();
+}
+
+void ExpectCleanDelivery(
+    const char* label, uint64_t expected,
+    const std::shared_ptr<transport::DeliveryStats>& stats) {
+  const std::string summary = DescribeDeliveryStats(stats);
+  std::cout << label << " delivery stats: " << summary << '\n';
+  EXPECT_EQ(stats->received.load(std::memory_order_relaxed), expected)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->delivered.load(std::memory_order_relaxed), expected)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->overflow.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->expired.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->dag_expired.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->invalid_time.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->oversize.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->cancelled.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->exceptions.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
+  EXPECT_EQ(stats->pending.load(std::memory_order_relaxed), 0u)
+      << label << ": " << summary;
 }
 
 class MixedWorkloadIsolationTest : public ::testing::Test {
@@ -91,6 +166,18 @@ TEST_F(MixedWorkloadIsolationTest, ThreeStreamHybridIsolation) {
   router->AddRoute("/perception/", "iceoryx2");
   router->AddRoute("/cloud/", "zenoh");
 
+  constexpr int kCtrlCount = 200;
+  constexpr int kPercCount = 15;
+  constexpr int kCloudCount = 10;
+  constexpr size_t kCtrlFrameBytes = 1024;
+  constexpr size_t kPercFrameBytes = 4ULL * 1024ULL * 1024ULL;
+  constexpr size_t kCloudFrameBytes = 65536;
+  constexpr size_t kHeaderBudgetPerMessage = 4096;
+
+  auto ctrl_stats = std::make_shared<transport::DeliveryStats>();
+  auto perc_stats = std::make_shared<transport::DeliveryStats>();
+  auto cloud_stats = std::make_shared<transport::DeliveryStats>();
+
   std::mutex lat_mtx;
   std::vector<double> ctrl_lat_us;
   ctrl_lat_us.reserve(256);
@@ -99,7 +186,7 @@ TEST_F(MixedWorkloadIsolationTest, ThreeStreamHybridIsolation) {
   std::atomic<int> cloud_rx{0};
 
   auto ctrl_reader = std::make_shared<Reader<message::RawMessage>>(
-      MakeAttr("iso_ctrl_sub", "/ctrl/cmd_iso"),
+      MakeReliableFifoAttr("iso_ctrl_sub", "/ctrl/cmd_iso"),
       [&](const std::shared_ptr<message::RawMessage>& msg) {
         if (msg->message.size() >= sizeof(int64_t)) {
           int64_t ts_ns = 0;
@@ -111,38 +198,44 @@ TEST_F(MixedWorkloadIsolationTest, ThreeStreamHybridIsolation) {
         ctrl_rx.fetch_add(1, std::memory_order_release);
       });
   auto perc_reader = std::make_shared<Reader<message::RawMessage>>(
-      MakeAttr("iso_perc_sub", "/perception/frame_iso"),
+      MakeReliableFifoAttr("iso_perc_sub", "/perception/frame_iso"),
       [&](const std::shared_ptr<message::RawMessage>& msg) {
-        if (msg->message.size() == 4ULL * 1024ULL * 1024ULL) {
+        if (msg->message.size() == kPercFrameBytes) {
           perc_rx.fetch_add(1, std::memory_order_release);
         }
       });
   auto cloud_reader = std::make_shared<Reader<message::RawMessage>>(
-      MakeAttr("iso_cloud_sub", "/cloud/telem_iso"),
+      MakeReliableFifoAttr("iso_cloud_sub", "/cloud/telem_iso"),
       [&](const std::shared_ptr<message::RawMessage>& msg) {
-        if (msg->message.size() == 65536ULL) {
+        if (msg->message.size() == kCloudFrameBytes) {
           cloud_rx.fetch_add(1, std::memory_order_release);
         }
       });
+
+  ASSERT_TRUE(ctrl_reader->SetDeliveryOptions(IsolatedDeliveryOptions(
+      kCtrlCount,
+      kCtrlCount * (kCtrlFrameBytes + kHeaderBudgetPerMessage), ctrl_stats)));
+  ASSERT_TRUE(perc_reader->SetDeliveryOptions(IsolatedDeliveryOptions(
+      kPercCount,
+      kPercCount * (kPercFrameBytes + kHeaderBudgetPerMessage), perc_stats)));
+  ASSERT_TRUE(cloud_reader->SetDeliveryOptions(IsolatedDeliveryOptions(
+      kCloudCount,
+      kCloudCount * (kCloudFrameBytes + kHeaderBudgetPerMessage), cloud_stats)));
 
   ASSERT_TRUE(ctrl_reader->Init());
   ASSERT_TRUE(perc_reader->Init());
   ASSERT_TRUE(cloud_reader->Init());
 
   auto ctrl_writer = std::make_shared<Writer<message::RawMessage>>(
-      MakeAttr("iso_ctrl_pub", "/ctrl/cmd_iso"));
+      MakeReliableFifoAttr("iso_ctrl_pub", "/ctrl/cmd_iso"));
   auto perc_writer = std::make_shared<Writer<message::RawMessage>>(
-      MakeAttr("iso_perc_pub", "/perception/frame_iso"));
+      MakeReliableFifoAttr("iso_perc_pub", "/perception/frame_iso"));
   auto cloud_writer = std::make_shared<Writer<message::RawMessage>>(
-      MakeAttr("iso_cloud_pub", "/cloud/telem_iso"));
+      MakeReliableFifoAttr("iso_cloud_pub", "/cloud/telem_iso"));
 
   ASSERT_TRUE(ctrl_writer->Init());
   ASSERT_TRUE(perc_writer->Init());
   ASSERT_TRUE(cloud_writer->Init());
-
-  constexpr int kCtrlCount = 200;
-  constexpr int kPercCount = 15;
-  constexpr int kCloudCount = 10;
 
   std::atomic<int> ctrl_tx_ok{0};
   std::atomic<int> perc_tx_ok{0};
@@ -150,7 +243,7 @@ TEST_F(MixedWorkloadIsolationTest, ThreeStreamHybridIsolation) {
 
   std::thread t_ctrl([&]() {
     for (int i = 0; i < kCtrlCount; ++i) {
-      auto buf = ctrl_writer->LoanRaw(1024);
+      auto buf = ctrl_writer->LoanRaw(kCtrlFrameBytes);
       if (buf.valid()) {
         int64_t ts = NowNs();
         std::memcpy(buf.data(), &ts, sizeof(int64_t));
@@ -163,12 +256,11 @@ TEST_F(MixedWorkloadIsolationTest, ThreeStreamHybridIsolation) {
   });
 
   std::thread t_perc([&]() {
-    constexpr size_t k4MiB = 4ULL * 1024ULL * 1024ULL;
     for (int i = 0; i < kPercCount; ++i) {
-      auto buf = perc_writer->LoanRaw(k4MiB);
+      auto buf = perc_writer->LoanRaw(kPercFrameBytes);
       if (buf.valid()) {
         buf.data()[0] = static_cast<uint8_t>(i);
-        buf.data()[k4MiB - 1] = 0xAA;
+        buf.data()[kPercFrameBytes - 1] = 0xAA;
         if (perc_writer->WriteLoaned(std::move(buf))) {
           perc_tx_ok.fetch_add(1, std::memory_order_relaxed);
         }
@@ -178,7 +270,8 @@ TEST_F(MixedWorkloadIsolationTest, ThreeStreamHybridIsolation) {
   });
 
   std::thread t_cloud([&]() {
-    auto msg = std::make_shared<message::RawMessage>(std::string(65536, 'Z'));
+    auto msg = std::make_shared<message::RawMessage>(
+        std::string(kCloudFrameBytes, 'Z'));
     for (int i = 0; i < kCloudCount; ++i) {
       if (cloud_writer->Write(msg)) {
         cloud_tx_ok.fetch_add(1, std::memory_order_relaxed);
@@ -191,12 +284,25 @@ TEST_F(MixedWorkloadIsolationTest, ThreeStreamHybridIsolation) {
   t_perc.join();
   t_cloud.join();
 
-  for (int i = 0;
-       i < 300 && (ctrl_rx.load() < kCtrlCount || perc_rx.load() < kPercCount ||
-                   cloud_rx.load() < kCloudCount);
-       ++i) {
+  auto delivery_complete = [&]() {
+    return ctrl_rx.load(std::memory_order_acquire) >= kCtrlCount &&
+           perc_rx.load(std::memory_order_acquire) >= kPercCount &&
+           cloud_rx.load(std::memory_order_acquire) >= kCloudCount &&
+           ctrl_stats->delivered.load(std::memory_order_acquire) >=
+               static_cast<uint64_t>(kCtrlCount) &&
+           perc_stats->delivered.load(std::memory_order_acquire) >=
+               static_cast<uint64_t>(kPercCount) &&
+           cloud_stats->delivered.load(std::memory_order_acquire) >=
+               static_cast<uint64_t>(kCloudCount);
+  };
+  for (int i = 0; i < 300 && !delivery_complete(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
+
+  ExpectCleanDelivery("ctrl", static_cast<uint64_t>(kCtrlCount), ctrl_stats);
+  ExpectCleanDelivery("perception", static_cast<uint64_t>(kPercCount),
+                      perc_stats);
+  ExpectCleanDelivery("cloud", static_cast<uint64_t>(kCloudCount), cloud_stats);
 
   EXPECT_EQ(ctrl_tx_ok.load(), kCtrlCount);
   EXPECT_EQ(perc_tx_ok.load(), kPercCount);

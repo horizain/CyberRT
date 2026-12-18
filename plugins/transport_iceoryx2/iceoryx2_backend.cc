@@ -513,10 +513,6 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       if (!pubsub_svc.has_value()) {
         return false;
       }
-      auto sub = pubsub_svc->subscriber_builder().create();
-      if (!sub.has_value()) {
-        return false;
-      }
 
       auto evt_svc = OpenOrCreateEventService(key);
       if (!evt_svc.has_value()) {
@@ -525,6 +521,14 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       auto listener = evt_svc->listener_builder().create();
       auto wake_notifier = evt_svc->notifier_builder().create();
       if (!listener.has_value() || !wake_notifier.has_value()) {
+        return false;
+      }
+
+      // The subscriber becomes visible to active publishers immediately, so
+      // set up the event endpoints first to avoid accumulating payloads while
+      // iceoryx2 syncs event metadata on disk.
+      auto sub = pubsub_svc->subscriber_builder().create();
+      if (!sub.has_value()) {
         return false;
       }
 
