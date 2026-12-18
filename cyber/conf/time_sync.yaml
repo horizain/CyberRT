@@ -1,0 +1,17 @@
+# One service per host. For a master replace master with bind and allow.
+# Use plain, unquoted scalars. A local master provides relative time, not UTC.
+time_sync:
+  enabled: false
+  backend: chrony
+  mode: virtual
+  # In system mode the default is read-only. Opt in to cyber only on
+  # machines where no other service will discipline CLOCK_REALTIME.
+  # system_owner: external
+  role: client
+  # Opt in to lan only for a private wired client with RTT below 4 ms.
+  profile: standard
+  master: 192.168.11.1
+  port: 123
+  max_uncertainty_ms: 5
+  sync_timeout_ms: 10000
+  step_on_start: false

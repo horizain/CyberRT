@@ -306,6 +306,13 @@ TEST(V11MetricsExporterTest, HttpTopologyReturnsSortedEscapedJson) {
   exporter.Stop();
 }
 
+TEST(V11MetricsExporterTest, PhysicalClockStatusHasDedicatedMetric) {
+  V11MetricsExporter exporter;
+  const auto metrics = exporter.RenderMetrics();
+  EXPECT_NE(metrics.find("cyber_v11_time_sync_locked{mode=\""), std::string::npos);
+  EXPECT_NE(metrics.find("\",state=\""), std::string::npos);
+}
+
 TEST(V11MetricsExporterTest, HttpStrictValidationReentrancyAndErrorCodes) {
   V11MetricsExporter exporter;
   // Re-entrant callback registering another gauge must not deadlock.

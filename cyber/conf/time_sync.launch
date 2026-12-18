@@ -1,0 +1,7 @@
+<cyber>
+  <module>
+    <name>time_sync</name>
+    <type>binary</type>
+    <process_name>cyber_timesync</process_name>
+  </module>
+</cyber>

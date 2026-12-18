@@ -16,6 +16,8 @@
 
 #include "cyber/tools/cyber_monitor/v11_monitor_tui.h"
 
+#include "cyber/time/time_sync.h"
+
 #include <ncurses.h>  // NOLINT
 #ifdef OK
 #undef OK
@@ -269,8 +271,15 @@ void V11MonitorTui::RenderFrame(const MonitorOverview& ov) {
 
 void V11MonitorTui::RenderHeader(const MonitorOverview& ov, int width) {
   std::ostringstream oss;
-  oss << " CyberRT V11 Monitor | " << opts_.discovery_mode_label
-      << " | Nodes:" << ov.total_nodes << " | Ch:" << ov.channels.size() << "/"
+  oss << " CyberRT V11 Monitor | " << opts_.discovery_mode_label;
+  const auto sync = TimeSync::GetStatus();
+  if (sync.state != TimeSyncState::kUnsynced) {
+    oss << " | " << sync.ModeName() << "/" << sync.StateName();
+    if (sync.state == TimeSyncState::kLocked && width >= 120) {
+      oss << " +/-" << sync.uncertainty_ns / 1000 << "us";
+    }
+  }
+  oss << " | Nodes:" << ov.total_nodes << " | Ch:" << ov.channels.size() << "/"
       << ov.total_channels << " | Subs:" << ov.active_subs << " (Pin:"
       << ov.pinned_subs << "/" << ov.max_active_subs << ")"
       << " | Sort:" << SortModeLabel(sort_mode_)

@@ -47,6 +47,10 @@ class Time {
    */
   static Time Now();
 
+  // Distributed time, or Time::MIN when the sync service has no valid lock.
+  // Use TimeSync::TrySyncedNow to retrieve quality and time atomically.
+  static Time SyncedNow();
+
   /**
    * @brief get monotonic time (CLOCK_MONOTONIC), immune to NTP/PTP jumps.
    */
