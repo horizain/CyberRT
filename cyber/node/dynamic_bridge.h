@@ -38,8 +38,9 @@ namespace cyber {
 
 // Opt-in one-way bridge from a local zero-copy dynamic channel to a plain
 // serialized protobuf Zenoh outbound channel. One DynamicBridge owns one exact
-// channel; Start() is rejected until Stop(). Local subscription exists only
-// while the Zenoh publisher reports matching subscribers.
+// channel. In kOnDemand mode the local subscription exists only while the
+// Zenoh publisher reports matching subscribers; in kPrewarm mode it is
+// attached in Start() and retained until Stop().
 //
 // Local callbacks only convert and enqueue into a bounded queue; a dedicated
 // sender thread performs the blocking Zenoh publish without holding queue
@@ -47,6 +48,8 @@ namespace cyber {
 template <typename D>
 class DynamicBridge {
  public:
+  enum class LocalSubscription { kOnDemand, kPrewarm };
+
   static constexpr size_t kMaxQueuedMessages = 64;
   static constexpr size_t kMaxQueuedBytes = 64u * 1024u * 1024u;
 
@@ -60,7 +63,8 @@ class DynamicBridge {
 
   bool Start(const transport::TransportBackendPtr& local,
              const transport::TransportBackendPtr& zenoh,
-             const std::string& channel) {
+             const std::string& channel,
+             LocalSubscription mode = LocalSubscription::kOnDemand) {
     if (!local || !zenoh) return false;
     if (local.get() == zenoh.get()) return false;
     if (!dynamic_channel_detail::IsCanonicalChannel(channel)) return false;
@@ -71,7 +75,7 @@ class DynamicBridge {
 
     std::lock_guard<std::mutex> api_lk(api_mtx_);
     if (running_) return false;
-    active_.store(false, std::memory_order_release);
+    counters_->active.store(false, std::memory_order_release);
 
     auto state = std::make_shared<SharedState>();
     state->local = local;
@@ -79,26 +83,37 @@ class DynamicBridge {
     state->matching = matching;
     state->channel = channel;
     state->counters = counters_;
+    state->prewarm = mode == LocalSubscription::kPrewarm;
+
+    if (state->prewarm && !SubscribeLocal(state)) {
+      return false;
+    }
 
     try {
       poll_thread_ = std::thread([this, state]() { PollLoop(state); });
     } catch (...) {
-      poll_thread_ = std::thread();
-      active_.store(false, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(state->q_mtx);
+        DeactivateLocked(*state);
+        state->stopping = true;
+      }
+      state->q_cv.notify_all();
+      StopReader(state);
       return false;
     }
     try {
-      send_thread_ = std::thread([state]() { SendLoop(state); });
+      send_thread_ = std::thread([this, state]() { SendLoop(state); });
     } catch (...) {
       {
         std::lock_guard<std::mutex> lk(state->q_mtx);
+        DeactivateLocked(*state);
         state->stopping = true;
       }
       state->q_cv.notify_all();
       state->poll_cv.notify_all();
       if (poll_thread_.joinable()) poll_thread_.join();
       poll_thread_ = std::thread();
-      active_.store(false, std::memory_order_release);
+      StopReader(state);
       return false;
     }
 
@@ -109,13 +124,12 @@ class DynamicBridge {
 
   void Stop() {
     std::lock_guard<std::mutex> api_lk(api_mtx_);
-    active_.store(false, std::memory_order_release);
     auto state = std::move(state_);
     if (state) {
       {
         std::lock_guard<std::mutex> lk(state->q_mtx);
+        DeactivateLocked(*state);
         state->stopping = true;
-        ++state->subscription_generation;
       }
       state->q_cv.notify_all();
       state->poll_cv.notify_all();
@@ -125,39 +139,18 @@ class DynamicBridge {
     poll_thread_ = std::thread();
     send_thread_ = std::thread();
 
-    if (state) {
-      if (state->reader) {
-        try {
-          state->reader->Stop();
-        } catch (...) {
-          state->counters->errors.fetch_add(1, std::memory_order_relaxed);
-        }
-        state->reader.reset();
-      }
-      state->subscribed = false;
-      {
-        std::lock_guard<std::mutex> lk(state->q_mtx);
-        const size_t pending = state->queue.size();
-        state->queue.clear();
-        state->queue_bytes = 0;
-        if (pending != 0) {
-          state->counters->dropped.fetch_add(pending,
-                                             std::memory_order_relaxed);
-        }
-      }
-    }
+    if (state) StopReader(state);
     running_ = false;
-    active_.store(false, std::memory_order_release);
   }
 
   bool active() const noexcept {
-    return active_.load(std::memory_order_acquire);
+    return counters_->active.load(std::memory_order_acquire);
   }
   uint64_t converted() const noexcept {
     return counters_->converted.load(std::memory_order_relaxed);
   }
   uint64_t sent() const noexcept {
-    return counters_->sent.load(std::memory_order_relaxed);
+    return counters_->sent.load(std::memory_order_acquire);
   }
   uint64_t errors() const noexcept {
     return counters_->errors.load(std::memory_order_relaxed);
@@ -165,13 +158,22 @@ class DynamicBridge {
   uint64_t dropped() const noexcept {
     return counters_->dropped.load(std::memory_order_relaxed);
   }
+  uint64_t cancelled() const noexcept {
+    return counters_->cancelled.load(std::memory_order_relaxed);
+  }
+  uint64_t last_sent_seq() const noexcept {
+    return counters_->last_sent_seq.load(std::memory_order_relaxed);
+  }
 
  private:
   struct Counters {
+    std::atomic<bool> active{false};
     std::atomic<uint64_t> converted{0};
     std::atomic<uint64_t> sent{0};
     std::atomic<uint64_t> errors{0};
     std::atomic<uint64_t> dropped{0};
+    std::atomic<uint64_t> cancelled{0};
+    std::atomic<uint64_t> last_sent_seq{0};
   };
 
   struct QueuedMessage {
@@ -185,6 +187,7 @@ class DynamicBridge {
     transport::IZenohMatchingBackend* matching = nullptr;
     std::string channel;
     std::shared_ptr<Counters> counters;
+    bool prewarm = false;
 
     std::mutex q_mtx;
     std::condition_variable q_cv;
@@ -192,19 +195,27 @@ class DynamicBridge {
     std::deque<QueuedMessage> queue;
     size_t queue_bytes = 0;
     bool stopping = false;
-    uint64_t subscription_generation = 0;
+    bool accepting = false;
+    uint64_t generation = 0;
+    uint64_t next_reader_id = 1;
 
+    // The poll thread owns reader; Start/Stop touch it only before/after join.
     std::unique_ptr<DynamicReader<D>> reader;
-    bool subscribed = false;
+    // Monotonically increasing IDs make stale callbacks harmless; written only
+    // under q_mtx.
+    uint64_t reader_id = 0;
     std::chrono::steady_clock::time_point retry_after{};
 
     void ConvertAndEnqueue(const typename D::View& view,
                            const transport::MessageInfo& info,
-                           uint64_t generation) noexcept {
+                           uint64_t id) noexcept {
+      if (!counters->active.load(std::memory_order_acquire)) return;
       try {
+        uint64_t gen = 0;
         {
           std::lock_guard<std::mutex> lk(q_mtx);
-          if (stopping || generation != subscription_generation) return;
+          if (!accepting || stopping || id != reader_id) return;
+          gen = generation;
         }
         typename D::Proto proto;
         if (!D::ToProto(view, &proto)) {
@@ -218,7 +229,9 @@ class DynamicBridge {
         }
         const size_t bytes = wire.size();
         std::lock_guard<std::mutex> lk(q_mtx);
-        if (stopping || generation != subscription_generation) return;
+        if (!accepting || stopping || id != reader_id || gen != generation) {
+          return;
+        }
         counters->converted.fetch_add(1, std::memory_order_relaxed);
         if (bytes > kMaxQueuedBytes) {
           counters->dropped.fetch_add(1, std::memory_order_relaxed);
@@ -238,34 +251,47 @@ class DynamicBridge {
         counters->errors.fetch_add(1, std::memory_order_relaxed);
       }
     }
-
-    void ClearQueue() noexcept {
-      try {
-        std::lock_guard<std::mutex> lk(q_mtx);
-        const size_t pending = queue.size();
-        queue.clear();
-        queue_bytes = 0;
-        if (pending != 0) {
-          counters->dropped.fetch_add(pending, std::memory_order_relaxed);
-        }
-      } catch (...) {
-      }
-    }
   };
 
-  void PollLoop(std::shared_ptr<SharedState> state) {
+  static void DeactivateLocked(SharedState& state) noexcept {
+    if (state.accepting) {
+      state.accepting = false;
+      ++state.generation;
+      state.counters->active.store(false, std::memory_order_release);
+    }
+    const size_t pending = state.queue.size();
+    state.queue.clear();
+    state.queue_bytes = 0;
+    if (pending != 0) {
+      state.counters->cancelled.fetch_add(pending, std::memory_order_relaxed);
+    }
+  }
+
+  static void StopReader(const std::shared_ptr<SharedState>& state) noexcept {
+    if (!state->reader) return;
+    try {
+      state->reader->Stop();
+    } catch (...) {
+      state->counters->errors.fetch_add(1, std::memory_order_relaxed);
+    }
+    state->reader.reset();
+  }
+
+  void PollLoop(const std::shared_ptr<SharedState>& state) {
     std::unique_lock<std::mutex> lk(state->q_mtx);
     while (true) {
-      state->poll_cv.wait_for(lk, std::chrono::milliseconds(10),
+      state->poll_cv.wait_for(lk, std::chrono::milliseconds(5),
                               [&state]() { return state->stopping; });
       if (state->stopping) break;
+      const uint64_t generation = state->generation;
       lk.unlock();
-      PollOnce(state);
+      PollOnce(state, generation);
       lk.lock();
     }
   }
 
-  void PollOnce(const std::shared_ptr<SharedState>& state) noexcept {
+  static bool QueryMatching(
+      const std::shared_ptr<SharedState>& state) noexcept {
     bool matching = false;
     bool queried = false;
     try {
@@ -278,113 +304,126 @@ class DynamicBridge {
       matching = false;
       state->counters->errors.fetch_add(1, std::memory_order_relaxed);
     }
+    return matching;
+  }
+
+  void PollOnce(const std::shared_ptr<SharedState>& state,
+                uint64_t generation) noexcept {
+    bool matching = QueryMatching(state);
+    bool retry = false;
+
+    if (matching && !state->reader) {
+      if (!state->prewarm &&
+          std::chrono::steady_clock::now() < state->retry_after) {
+        return;
+      }
+      if (SubscribeLocal(state)) {
+        state->retry_after = {};
+        matching = QueryMatching(state);
+      } else {
+        matching = false;
+        retry = !state->prewarm;
+      }
+    }
 
     if (!matching) {
-      if (state->subscribed) {
-        UnsubscribeLocal(state);
-        state->ClearQueue();
+      {
+        std::lock_guard<std::mutex> lk(state->q_mtx);
+        if (state->stopping) return;
+        DeactivateLocked(*state);
       }
-      state->subscribed = false;
-      active_.store(false, std::memory_order_release);
+      if (!state->prewarm && state->reader) StopReader(state);
+      if (retry) {
+        state->retry_after = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(500);
+        state->counters->errors.fetch_add(1, std::memory_order_relaxed);
+      }
       return;
     }
 
-    if (!state->subscribed) {
-      const auto now = std::chrono::steady_clock::now();
-      if (now < state->retry_after) return;
-      if (!SubscribeLocal(state)) {
-        state->retry_after = now + std::chrono::milliseconds(500);
-        state->counters->errors.fetch_add(1, std::memory_order_relaxed);
-        active_.store(false, std::memory_order_release);
-        return;
-      }
-      state->retry_after = {};
+    std::lock_guard<std::mutex> lk(state->q_mtx);
+    if (!state->stopping && state->reader && generation == state->generation) {
+      state->accepting = true;
+      state->counters->active.store(true, std::memory_order_release);
     }
-    state->subscribed = true;
-    active_.store(true, std::memory_order_release);
   }
 
   bool SubscribeLocal(const std::shared_ptr<SharedState>& state) noexcept {
-    uint64_t generation = 0;
+    uint64_t id = 0;
     {
       std::lock_guard<std::mutex> lk(state->q_mtx);
       if (state->stopping) return false;
-      generation = ++state->subscription_generation;
+      id = state->next_reader_id++;
     }
-    auto invalidate = [&]() noexcept {
-      std::lock_guard<std::mutex> lk(state->q_mtx);
-      if (state->subscription_generation == generation) {
-        ++state->subscription_generation;
-      }
-    };
     try {
       auto reader = std::make_unique<DynamicReader<D>>();
       std::weak_ptr<SharedState> weak = state;
       const bool started = reader->Start(
           state->local, state->channel,
-          [weak, generation](const typename D::View& view,
-                             const transport::MessageInfo& info) {
+          [weak, id](const typename D::View& view,
+                     const transport::MessageInfo& info) {
             if (auto locked = weak.lock()) {
-              locked->ConvertAndEnqueue(view, info, generation);
+              locked->ConvertAndEnqueue(view, info, id);
             }
           });
-      if (!started) {
-        invalidate();
-        try {
-          reader->Stop();
-        } catch (...) {
-        }
-        return false;
-      }
+      if (!started) return false;
+      std::lock_guard<std::mutex> lk(state->q_mtx);
+      if (state->stopping) return false;
       state->reader = std::move(reader);
+      state->reader_id = id;
       return true;
     } catch (...) {
-      invalidate();
       return false;
     }
   }
 
-  void UnsubscribeLocal(const std::shared_ptr<SharedState>& state) noexcept {
-    {
-      std::lock_guard<std::mutex> lk(state->q_mtx);
-      ++state->subscription_generation;
-    }
-    if (state->reader) {
-      try {
-        state->reader->Stop();
-      } catch (...) {
-        state->counters->errors.fetch_add(1, std::memory_order_relaxed);
-      }
-      state->reader.reset();
-    }
-    state->subscribed = false;
-  }
-
-  static void SendLoop(const std::shared_ptr<SharedState>& state) noexcept {
+  void SendLoop(const std::shared_ptr<SharedState>& state) noexcept {
     while (true) {
       QueuedMessage msg;
+      uint64_t generation = 0;
       {
         std::unique_lock<std::mutex> lk(state->q_mtx);
-        state->q_cv.wait(
-            lk, [&state]() { return state->stopping || !state->queue.empty(); });
+        state->q_cv.wait(lk, [&state]() {
+          return state->stopping || !state->queue.empty();
+        });
         if (state->stopping) break;
         msg = std::move(state->queue.front());
         state->queue.pop_front();
         state->queue_bytes -= msg.payload.size();
+        generation = state->generation;
       }
+      bool matched = false;
       bool ok = false;
       try {
-        auto* router = transport::HybridTransportRouter::Global();
-        if (router != nullptr) {
-          ok = router->PublishOnBackend(state->zenoh, state->channel,
-                                        msg.payload.data(), msg.payload.size(),
-                                        msg.info);
+        if (state->counters->active.load(std::memory_order_acquire)) {
+          matched = QueryMatching(state);
+        }
+        {
+          std::lock_guard<std::mutex> lk(state->q_mtx);
+          if (!state->accepting || state->stopping ||
+              generation != state->generation) {
+            matched = false;
+          } else if (!matched) {
+            DeactivateLocked(*state);
+          }
+        }
+        if (matched) {
+          auto* router = transport::HybridTransportRouter::Global();
+          if (router != nullptr) {
+            ok = router->PublishOnBackend(state->zenoh, state->channel,
+                                          msg.payload.data(), msg.payload.size(),
+                                          msg.info);
+          }
         }
       } catch (...) {
         ok = false;
       }
       if (ok) {
-        state->counters->sent.fetch_add(1, std::memory_order_relaxed);
+        state->counters->last_sent_seq.store(msg.info.seq_num(),
+                                             std::memory_order_release);
+        state->counters->sent.fetch_add(1, std::memory_order_release);
+      } else if (!matched) {
+        state->counters->cancelled.fetch_add(1, std::memory_order_relaxed);
       } else {
         state->counters->errors.fetch_add(1, std::memory_order_relaxed);
       }
@@ -397,7 +436,6 @@ class DynamicBridge {
   std::thread send_thread_;
   std::shared_ptr<SharedState> state_;
   std::shared_ptr<Counters> counters_;
-  std::atomic<bool> active_{false};
 };
 
 }  // namespace cyber

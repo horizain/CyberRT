@@ -85,14 +85,18 @@ cyber_add_dynamic_bridge(
 
 ```
 cyber_bridge --iox <iceoryx2-plugin.so> --zenoh <zenoh-plugin.so> \
-             [--config <zenoh-config>] --channel /exact [--channel /exact2 ...]
+             [--config <zenoh-config>] [--lazy-local] --channel /exact [--channel /exact2 ...]
 ```
 
 - `--iox` 与 `--zenoh` 必填，插件注册名须分别为 `iceoryx2` 与 `zenoh`。加载插件即完成注册，随后 `Init`。前者须支持零拷贝 loan，后者须实现原生匹配接口，否则退出。
 - `--channel` 至少一个，可重复，精确白名单，禁止通配符与重复，还需通过发布和订阅授权。
-- 仅单向外发。本地零拷贝 POD 经 `ToProto` 与 `SerializeToString` 变成 Zenoh 上的普通序列化 protobuf，无反向 ingress。端点匹配约每 10 ms 轮询，仅在有匹配订阅者时订阅本地，订阅失败约 500 ms 后重试。
-- 每通道一个实例，运行中再次 `Start()` 被拒。队列上限 64 条或 64 MiB，满时丢最旧，单帧超过 64 MiB 直接丢弃。
-- `SIGINT` 与 `SIGTERM` 停止并打印每通道 `converted`、`sent`、`errors`、`dropped` 及总计。解析错误返回 2，错误计数非零或清理失败返回 1。
+- 仅单向外发。本地零拷贝 POD 经 `ToProto` 与 `SerializeToString` 变成 Zenoh 上的普通序列化 protobuf，无反向 ingress。
+- 库接口 `Start` 的第四个参数可选，类型为 `LocalSubscription`，省略时沿用 `kOnDemand`。独立 CLI 默认传 `kPrewarm`，`--lazy-local` 切回 `kOnDemand`。`--lazy-local` 不接受值，重复出现按解析错误处理。
+- 预热模式在启动时为每个白名单通道建立一个本地读端，占用一个本地读端槽位。即使没有远端，回调仍会进入并做有效性检查，匹配前不做 POD 到 PB 的转换。iceoryx2 的元数据文件同步因此放在启动时完成，避免远端加入后首次创建本地读端时触发同步，也让本地通道配置问题在启动阶段暴露。
+- 按需模式只在 Zenoh 端报告匹配订阅者时订阅本地，远端离开后释放本地 reader，订阅失败约 500 ms 后重试。匹配状态每 5 ms 轮询一次，发送线程在真正发布前会再次检查匹配状态。
+- 每通道一个实例，运行中再次 `Start()` 被拒。队列上限 64 条或 64 MiB，满时丢最旧，单帧超过 64 MiB 直接丢弃。`cancelled` 单独统计因取消匹配或停止而失效的队列项，包括出队后被判定失效的项，与队列满或超限造成的 `dropped` 分开计数。
+- `sent` 只统计后端成功接收的写入，不代表远端订阅者已确认。远端运行中退订时可能仍有在途尾部帧到达。
+- `SIGINT` 与 `SIGTERM` 停止并打印每通道 `converted`、`sent`、`errors`、`dropped`、`cancelled` 及总计。解析错误返回 2，错误计数非零或清理失败返回 1。
 
 本机回环联调用 `dynamic_bench` 的 `writer`/`bridge`/`remote` 三个角色分别在三个终端运行。stdin 每行是 `<id> <cmd>`（下例 id 用 `1`，返回 `DYN_REPLY`）；`remote` 在 `DYN_READY remote` 后必须输入 `1 join` 才会真正订阅，随后用 `1 status` 看统计、`1 quit` 退出。数据校验要求配对 benchmark writer 发送确定性序列（`--bytes 256 --hz 100`，remote 同用 `--bytes 256`）；第 6 节 `RunDynamicDemo` 只发一条手写数据，不能混用。Zenoh 对端须编译同一个 `scan.proto`，也就是 `dynexample::Scan` 的 PB，才能解析载荷。Zenoh key 表达式会去掉 channel 的前导 `/`，所以 `/dyn/scan` 在 Zenoh 上是 `dyn/scan`，发布端与订阅端用同名 channel 即可对齐。
 
@@ -194,6 +198,7 @@ bool RunDynamicDemo(const std::string& iox_so) {
 ## 7. 测试与 bench
 
 - `ctest -R dynamic` 覆盖 `dynamic_pod_test`（编解码往返、字段校验、越界或损坏输入）、`dynamic_channel_test`（loan 与 reader 语义，伪后端）、`dynamic_ipc`（需 zenohc 与 iceoryx2-cxx，驱动 `dynamic_bench` 的多进程集成）。
+- 原生 IPC 测试默认使用预热模式。测试逐轮核对订阅期间的序号连续性，单独统计退订边界上已发布但未收到的尾帧。所有远端离开并通过静默检查后，测试停止本地写入，等待读端收到最后一帧，再核对本地收发总数。
 - `dynamic_bench --role writer|reader|bridge|remote --channel /x [--iox so] [--zenoh so] [--listen ep] [--connect ep] [--bytes N] [--hz N]`。`writer` 与 `reader` 用 `--iox`，`bridge` 用 `--listen`、`remote` 用 `--connect` 指定 Zenoh 端点，两者另需 `--zenoh`。启动打印 `DYN_READY`，随后从 stdin 收 `<id> <cmd>`；`remote` 必须 `join` 后才订阅，`status` 输出统计，`quit` 退出。
 - `tests/dynamic_ipc.py` 用独立进程跑无需求、加入、离开、重新加入的完整场景。`ctest -R dynamic_ipc` 走其中 `--quick` 短流程。加 `--cold` 则只跑冷启动烟测，让新的 remote 进程在 IPC 启动后连接、退出、确认桥转为 inactive，再重新连接。
 

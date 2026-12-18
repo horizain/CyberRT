@@ -36,16 +36,26 @@ bool InstallSignalHandlers() {
   return ::sigaction(SIGINT, &action, nullptr) == 0 &&
          ::sigaction(SIGTERM, &action, nullptr) == 0;
 }
-struct Options { std::string iox, zenoh, config; std::vector<std::string> channels; };
+struct Options {
+  std::string iox, zenoh, config;
+  std::vector<std::string> channels;
+  bool lazy_local = false;
+};
 struct ParseResult { bool ok = false, help = false; std::string error; Options options; };
-struct ChannelSnapshot { std::string channel; bool active; uint64_t converted, sent, errors, dropped; };
+struct ChannelSnapshot {
+  std::string channel;
+  bool active;
+  uint64_t converted, sent, errors, dropped, cancelled;
+};
 void PrintUsage(std::ostream& out) {
   out << "Usage: cyber_bridge --iox <plugin.so> --zenoh <plugin.so> "
-         "[--config <spec>] --channel <exact-channel> [--channel ...]\n"
+         "[--config <spec>] [--lazy-local] --channel <exact-channel> "
+         "[--channel ...]\n"
       << "One-way outbound bridge for " << DynamicType::kTypeName << ".\n"
       << "  --iox, --zenoh  Transport plugin paths\n"
       << "  --config        Zenoh backend configuration\n"
       << "  --channel       Exact channel, repeatable\n"
+      << "  --lazy-local    Subscribe locally only while a remote matches\n"
       << "  -h, --help      Show this help\n";
 }
 bool HasWildcard(std::string_view value) {
@@ -90,6 +100,18 @@ ParseResult ParseOptions(int argc, char** argv) {
     };
     std::string* target = nullptr;
     bool* seen = nullptr;
+    if (name == "--lazy-local") {
+      if (has_inline) {
+        r.error = "--lazy-local takes no value";
+        return r;
+      }
+      if (r.options.lazy_local) {
+        r.error = "duplicate option --lazy-local";
+        return r;
+      }
+      r.options.lazy_local = true;
+      continue;
+    }
     if (name == "--iox") { target = &r.options.iox; seen = &seen_i; }
     else if (name == "--zenoh") { target = &r.options.zenoh; seen = &seen_z; }
     else if (name == "--config") { target = &r.options.config; seen = &seen_c; }
@@ -182,11 +204,16 @@ int RunBridge(const Options& options) {
   }
   std::vector<std::unique_ptr<Bridge>> bridges;
   bridges.reserve(options.channels.size());
+  const auto local_subscription = options.lazy_local
+                                      ? Bridge::LocalSubscription::kOnDemand
+                                      : Bridge::LocalSubscription::kPrewarm;
   for (size_t i = 0; i < options.channels.size(); ++i) {
     auto bridge = std::make_unique<Bridge>();
     bool started = false;
-    try { started = bridge->Start(local, zenoh, options.channels[i]); }
-    catch (...) { started = false; }
+    try {
+      started = bridge->Start(local, zenoh, options.channels[i],
+                              local_subscription);
+    } catch (...) { started = false; }
     if (!started) return Fail("failed to start bridge for channel " + options.channels[i]);
     bridges.push_back(std::move(bridge));
   }
@@ -196,29 +223,34 @@ int RunBridge(const Options& options) {
   std::vector<ChannelSnapshot> snapshots;
   snapshots.reserve(bridges.size());
   for (size_t i = 0; i < bridges.size(); ++i)
-    snapshots.push_back({options.channels[i], bridges[i]->active(), 0, 0, 0, 0});
+    snapshots.push_back({options.channels[i], bridges[i]->active(), 0, 0, 0, 0, 0});
   bool cleanup_failed = false;
   for (auto& bridge : bridges)
     try { bridge->Stop(); } catch (...) { cleanup_failed = true; }
-  uint64_t total_converted = 0, total_sent = 0, total_errors = 0, total_dropped = 0;
+  uint64_t total_converted = 0, total_sent = 0, total_errors = 0;
+  uint64_t total_dropped = 0, total_cancelled = 0;
   for (size_t i = 0; i < bridges.size(); ++i) {
     ChannelSnapshot& s = snapshots[i];
     s.converted = bridges[i]->converted();
     s.sent = bridges[i]->sent();
     s.errors = bridges[i]->errors();
     s.dropped = bridges[i]->dropped();
+    s.cancelled = bridges[i]->cancelled();
     total_converted += s.converted;
     total_sent += s.sent;
     total_errors += s.errors;
     total_dropped += s.dropped;
+    total_cancelled += s.cancelled;
     std::cout << "cyber_bridge: channel=" << s.channel
               << " active=" << (s.active ? 1 : 0)
               << " converted=" << s.converted << " sent=" << s.sent
-              << " errors=" << s.errors << " dropped=" << s.dropped << '\n';
+              << " errors=" << s.errors << " dropped=" << s.dropped
+              << " cancelled=" << s.cancelled << '\n';
   }
   std::cout << "cyber_bridge: total converted=" << total_converted
             << " sent=" << total_sent << " errors=" << total_errors
-            << " dropped=" << total_dropped << std::endl;
+            << " dropped=" << total_dropped
+            << " cancelled=" << total_cancelled << std::endl;
   return cleanup_failed || total_errors != 0 ? 1 : 0;
 }
 }  // namespace

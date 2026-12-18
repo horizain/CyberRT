@@ -199,6 +199,39 @@ def wait_until(procs, predicate, timeout, what, poll_s=0.05):
         time.sleep(poll_s)
 
 
+def final_snapshot(procs):
+    """Stop the writer, drain the local reader, then verify exact accounting."""
+    sent = procs["writer"].command("stop")["sent"]
+    snap = wait_until(
+        procs,
+        lambda s: s["reader"]["last_seq"] >= sent,
+        4.0,
+        "local reader drain to final writer sent",
+    )
+    w, r = snap["writer"], snap["reader"]
+    if not (r["received"] == r["last_seq"] == w["last_seq"] == w["sent"] == sent):
+        raise BenchError(
+            f"local final drain mismatch: sent={sent} writer={w} reader={r}"
+        )
+    return snap
+
+
+def check_bridge_quiet(snap, label):
+    if snap.get("active", 1) != 0:
+        raise BenchError(f"bridge active in quiet phase ({label}): {snap}")
+    if snap.get("dropped", 1) != 0:
+        raise BenchError(f"bridge drops in quiet phase ({label}): {snap}")
+    if snap.get("errors", 1) != 0:
+        raise BenchError(f"bridge errors in quiet phase ({label}): {snap}")
+    if snap.get("converted", 0) != snap.get("sent", 0) + snap.get(
+        "cancelled", 0
+    ):
+        raise BenchError(
+            "bridge converted != sent + cancelled in quiet phase "
+            f"({label}): {snap}"
+        )
+
+
 def quiet_check(procs, settle_s, window_s, reader_live):
     """Verify the bridge is inactive and frozen, with zero drops."""
     time.sleep(settle_s)
@@ -213,16 +246,13 @@ def quiet_check(procs, settle_s, window_s, reader_live):
     r1 = reader.status()
     rem1 = remote.status() if remote else None
     for label, snap in (("start", b0), ("end", b1)):
-        if snap.get("active", 1) != 0:
-            raise BenchError(f"bridge active in quiet phase ({label}): {snap}")
-        if snap.get("dropped", 1) != 0:
-            raise BenchError(f"bridge drops in quiet phase ({label}): {snap}")
-    if b1["converted"] != b0["converted"] or b1["sent"] != b0["sent"]:
-        raise BenchError(
-            "bridge counters grew in quiet phase: "
-            f"before converted={b0['converted']} sent={b0['sent']} "
-            f"after converted={b1['converted']} sent={b1['sent']}"
-        )
+        check_bridge_quiet(snap, label)
+    for field in ("converted", "sent", "cancelled", "last_sent_seq"):
+        if b1[field] != b0[field]:
+            raise BenchError(
+                f"bridge {field} changed in quiet phase: "
+                f"before={b0[field]} after={b1[field]}"
+            )
     if remote and rem1["received"] != rem0["received"]:
         raise BenchError(
             f"remote received frames in quiet phase: {rem0['received']} -> "
@@ -236,12 +266,69 @@ def quiet_check(procs, settle_s, window_s, reader_live):
     return {
         "bridge_converted": b1["converted"],
         "bridge_sent": b1["sent"],
+        "bridge_cancelled": b1["cancelled"],
+        "bridge_last_sent_seq": b1["last_sent_seq"],
         "bridge_active": b1["active"],
         "bridge_dropped": b1["dropped"],
         "bridge_errors": b1["errors"],
         "remote_received": rem1["received"] if rem1 else None,
         "local_delta": r1["received"] - r0["received"],
         "reader": r1,
+    }
+
+
+def check_session_accounting(rem, bridge_snap, sent_before, last_sent_before,
+                             label):
+    """Verify one joined session after its live leave, with no hidden gaps."""
+    received = rem["session_received"]
+    first = rem["session_first_seq"]
+    last = rem["session_last_seq"]
+    sent_delta = bridge_snap["sent"] - sent_before
+    last_sent_seq = bridge_snap["last_sent_seq"]
+    tail = last_sent_seq - last
+    if rem.get("session_invalid", 1) != 0 or rem.get("seq_mismatch", 1) != 0:
+        raise BenchError(f"{label}: remote invalid/seq-mismatch frames: {rem}")
+    if rem.get("session_lost", 1) != 0:
+        raise BenchError(f"{label}: remote session sequence gap: {rem}")
+    if rem.get("session_duplicates", 1) != 0:
+        raise BenchError(f"{label}: remote session duplicates: {rem}")
+    if received <= 0 or first <= 0 or last < first:
+        raise BenchError(f"{label}: missing session prefix/first seq: {rem}")
+    if first <= last_sent_before:
+        raise BenchError(
+            f"{label}: stale session first seq {first} <= "
+            f"last_sent_before {last_sent_before}: {rem}"
+        )
+    if received != last - first + 1:
+        raise BenchError(
+            f"{label}: session received={received} does not match "
+            f"seq range {first}..{last}"
+        )
+    if sent_delta <= 0 or last_sent_seq <= last_sent_before or tail < 0:
+        raise BenchError(
+            f"{label}: bridge seq snapshot sent_delta={sent_delta} "
+            f"last_sent_seq={last_sent_seq} (before={last_sent_before}) "
+            f"tail={tail}"
+        )
+    if sent_delta != received + tail:
+        raise BenchError(
+            f"{label}: sent_delta={sent_delta} != received={received} + "
+            f"tail={tail} (last_sent_seq={last_sent_seq}, "
+            f"session_last_seq={last})"
+        )
+    return {
+        "label": label,
+        "session_received": received,
+        "session_first_seq": first,
+        "session_last_seq": last,
+        "session_lost": rem["session_lost"],
+        "session_invalid": rem["session_invalid"],
+        "session_duplicates": rem["session_duplicates"],
+        "seq_mismatch": rem["seq_mismatch"],
+        "bridge_sent_delta": sent_delta,
+        "bridge_cancelled": bridge_snap["cancelled"],
+        "bridge_last_sent_seq": last_sent_seq,
+        "tail": tail,
     }
 
 
@@ -339,19 +426,27 @@ def run_scenario(args, scenario_index, bytes_target, hz):
         no_demand = quiet_check(
             procs, 0.35 if quick else 0.5, quiet_s, reader_live=True
         )
-        if no_demand["bridge_converted"] != 0 or no_demand["bridge_sent"] != 0:
+        if (
+            no_demand["bridge_converted"] != 0
+            or no_demand["bridge_sent"] != 0
+            or no_demand["bridge_cancelled"] != 0
+            or no_demand["bridge_last_sent_seq"] != 0
+        ):
             raise BenchError(
-                f"bridge converted/sent before first join: {no_demand}"
+                f"bridge conversions/sends before first join: {no_demand}"
             )
         b_pre = bridge.status()
         if (
             b_pre["converted"] != 0
             or b_pre["sent"] != 0
+            or b_pre["cancelled"] != 0
+            or b_pre["last_sent_seq"] != 0
             or b_pre["active"] != 0
             or b_pre["dropped"] != 0
+            or b_pre["errors"] != 0
         ):
             raise BenchError(
-                f"bridge must be inactive with zero conversions before join: "
+                "bridge must be inactive with zero conversions before join: "
                 f"{b_pre}"
             )
 
@@ -431,9 +526,12 @@ def run_scenario(args, scenario_index, bytes_target, hz):
         idle_reader = quiet1["reader"]
         if idle_reader["idle_samples"] <= 0:
             raise BenchError(f"no idle latency samples: {idle_reader}")
+        join_session = check_session_accounting(
+            remote.status(), bridge.status(), 0, 0, "join"
+        )
 
         # Phase 3: rejoin.
-        bridge_before_rejoin = bridge.status()["sent"]
+        sent_before_rejoin = bridge.status()["sent"]
         join2 = remote.command("join")
         if not join2.get("ok"):
             raise BenchError(f"remote rejoin failed: {join2}")
@@ -442,7 +540,7 @@ def run_scenario(args, scenario_index, bytes_target, hz):
             lambda s: (
                 s["remote"]["session_received"] > 0
                 and s["remote"]["join_count"] >= 2
-                and s["bridge"]["sent"] > bridge_before_rejoin
+                and s["bridge"]["sent"] > sent_before_rejoin
                 and s["bridge"]["active"] == 1
             ),
             join_timeout,
@@ -491,8 +589,13 @@ def run_scenario(args, scenario_index, bytes_target, hz):
         time.sleep(phase_settle_s)
         reader.command("clear_latency")
         quiet2 = quiet_check(procs, settle_s, quiet_s, reader_live=True)
+        rejoin_session = check_session_accounting(
+            remote.status(), bridge.status(), sent_before_rejoin,
+            quiet1["bridge_last_sent_seq"], "rejoin"
+        )
+        sessions = [join_session, rejoin_session]
 
-        final = {name: p.status() for name, p in procs.items()}
+        final = final_snapshot(procs)
         w = final["writer"]
         r = final["reader"]
         b = final["bridge"]
@@ -505,8 +608,12 @@ def run_scenario(args, scenario_index, bytes_target, hz):
             raise BenchError(f"loaned writes failed: {w}")
         if w.get("sent", 0) <= 0:
             raise BenchError(f"writer sent no frames: {w}")
+        if w.get("first_seq", 0) != 1:
+            raise BenchError(f"writer seq must start at 1: {w}")
         if r.get("invalid", 1) != 0:
             raise BenchError(f"local reader invalid frames: {r}")
+        if r.get("first_seq", 0) != 1:
+            raise BenchError(f"local reader missing first frame (seq 1): {r}")
         if r.get("lost", 1) != 0:
             raise BenchError(f"local reader lost frames: {r}")
         if r.get("duplicates", 1) != 0:
@@ -521,6 +628,8 @@ def run_scenario(args, scenario_index, bytes_target, hz):
             raise BenchError(f"remote lost PB frames: {rem}")
         if rem.get("duplicates", 1) != 0:
             raise BenchError(f"remote duplicate PB frames: {rem}")
+        if rem.get("seq_mismatch", 1) != 0:
+            raise BenchError(f"remote info.seq_num != PB seq: {rem}")
         if rem.get("join_count", 0) != 2:
             raise BenchError(f"expected exactly two joins: {rem}")
         if rem.get("payload_max_bytes", 0) <= 0:
@@ -533,6 +642,8 @@ def run_scenario(args, scenario_index, bytes_target, hz):
             raise BenchError(f"bridge did not convert/send: {b}")
         if b.get("sent", 0) > b.get("converted", 0):
             raise BenchError(f"bridge sent exceeds converted: {b}")
+        if b.get("converted", 0) != b.get("sent", 0) + b.get("cancelled", 0):
+            raise BenchError(f"bridge converted != sent + cancelled: {b}")
         if quiet1["bridge_active"] != 0 or quiet2["bridge_active"] != 0:
             raise BenchError("bridge active in a quiet snapshot")
         if quiet1["bridge_dropped"] != 0 or quiet2["bridge_dropped"] != 0:
@@ -589,14 +700,34 @@ def run_scenario(args, scenario_index, bytes_target, hz):
             )
         )
         print(
+            "  join/rejoin sessions: "
+            + "; ".join(
+                "{label}: sent_delta={bridge_sent_delta} received="
+                "{session_received} first_seq={session_first_seq} "
+                "last_seq={session_last_seq} tail={tail} "
+                "last_sent_seq={bridge_last_sent_seq} "
+                "cancelled_cumulative={bridge_cancelled}".format(**s)
+                for s in sessions
+            )
+        )
+        print(
             "  throughput active: local={:.1f}msg/s remote={:.1f}msg/s "
             "remote_payload={:.2f}MB/s".format(local_rate, remote_rate, mbps)
         )
         print(
             "  messages: writer_sent={} reader_recv={} bridge_converted={} "
-            "bridge_sent={} bridge_dropped={} remote_recv={}".format(
+            "bridge_sent={} bridge_cancelled={} bridge_last_sent_seq={} "
+            "bridge_dropped={} remote_recv={}".format(
                 w["sent"], r["received"], b["converted"], b["sent"],
-                b["dropped"], rem["received"],
+                b["cancelled"], b["last_sent_seq"], b["dropped"],
+                rem["received"],
+            )
+        )
+        print(
+            "  bridge cancellation: no_demand={} disconnect1={} "
+            "disconnect2={} final={}".format(
+                no_demand["bridge_cancelled"], quiet1["bridge_cancelled"],
+                quiet2["bridge_cancelled"], b["cancelled"],
             )
         )
         print(
@@ -649,6 +780,7 @@ def run_scenario(args, scenario_index, bytes_target, hz):
             "remote_payload_max_bytes": rem["payload_max_bytes"],
             "first_frame_join_us": join_first_delay_us,
             "first_frame_rejoin_us": rejoin_first_delay_us,
+            "sessions": sessions,
             "local_msg_per_s": local_rate,
             "remote_msg_per_s": remote_rate,
             "remote_mb_per_s": mbps,
@@ -657,6 +789,8 @@ def run_scenario(args, scenario_index, bytes_target, hz):
                 "reader_received": r["received"],
                 "bridge_converted": b["converted"],
                 "bridge_sent": b["sent"],
+                "bridge_cancelled": b["cancelled"],
+                "bridge_last_sent_seq": b["last_sent_seq"],
                 "bridge_dropped": b["dropped"],
                 "remote_received": rem["received"],
             },
@@ -716,18 +850,30 @@ def run_cold_smoke(args, bytes_target, hz):
         init_quiet = quiet_check(
             procs, 0.35 if quick else 0.5, quiet_s, reader_live=True
         )
-        if init_quiet["bridge_converted"] != 0 or init_quiet["bridge_sent"] != 0:
+        if (
+            init_quiet["bridge_converted"] != 0
+            or init_quiet["bridge_sent"] != 0
+            or init_quiet["bridge_cancelled"] != 0
+            or init_quiet["bridge_last_sent_seq"] != 0
+        ):
             raise BenchError(
-                f"bridge converted/sent before any remote process: {init_quiet}"
+                "bridge conversions/sends before any remote process: "
+                f"{init_quiet}"
             )
         b_pre = bridge.status()
         if (
             b_pre["converted"] != 0
             or b_pre["sent"] != 0
+            or b_pre["cancelled"] != 0
+            or b_pre["last_sent_seq"] != 0
             or b_pre["active"] != 0
             or b_pre["dropped"] != 0
+            or b_pre["errors"] != 0
         ):
-            raise BenchError(f"bridge not idle before cold sessions: {b_pre}")
+            raise BenchError(
+                "bridge not idle with zero conversions before cold sessions: "
+                f"{b_pre}"
+            )
 
         def launch_cold_session(index, prior_sent):
             launch_ns = time.monotonic_ns()
@@ -762,10 +908,20 @@ def run_cold_smoke(args, bytes_target, hz):
                 )
             require_active(st["bridge"], f"cold session {index}")
             rem = remote.status()
-            if rem["session_invalid"] != 0 or rem["session_lost"] != 0 or rem[
-                "duplicates"
-            ] != 0:
+            if (
+                rem["session_invalid"] != 0
+                or rem["seq_mismatch"] != 0
+                or rem["session_lost"] != 0
+                or rem["session_duplicates"] != 0
+                or rem["duplicates"] != 0
+            ):
                 raise BenchError(f"cold session {index} remote errors: {rem}")
+            if (
+                rem["session_first_seq"] <= 0
+                or rem["session_received"]
+                != rem["session_last_seq"] - rem["session_first_seq"] + 1
+            ):
+                raise BenchError(f"cold session {index} seq gap: {rem}")
             if rem["payload_max_bytes"] <= 0:
                 raise BenchError(f"cold session {index} saw no payload: {rem}")
             if st["reader"]["invalid"] != 0 or st["reader"]["lost"] != 0:
@@ -807,7 +963,7 @@ def run_cold_smoke(args, bytes_target, hz):
                 f"bridge did not convert after reconnect: {quiet1} -> {quiet2}"
             )
 
-        final = {name: p.status() for name, p in procs.items()}
+        final = final_snapshot(procs)
         w = final["writer"]
         r = final["reader"]
         b = final["bridge"]
@@ -819,8 +975,12 @@ def run_cold_smoke(args, bytes_target, hz):
             raise BenchError(f"cold loaned writes failed: {w}")
         if w.get("sent", 0) <= 0:
             raise BenchError(f"cold writer sent no frames: {w}")
+        if w.get("first_seq", 0) != 1:
+            raise BenchError(f"cold writer seq must start at 1: {w}")
         if r.get("invalid", 1) != 0 or r.get("lost", 1) != 0:
             raise BenchError(f"cold local reader errors: {r}")
+        if r.get("first_seq", 0) != 1:
+            raise BenchError(f"cold local reader missing first frame (seq 1): {r}")
         if r.get("duplicates", 1) != 0:
             raise BenchError(f"cold local reader duplicates: {r}")
         if b.get("errors", 1) != 0:
@@ -831,6 +991,8 @@ def run_cold_smoke(args, bytes_target, hz):
             raise BenchError(f"cold bridge did not convert/send: {b}")
         if b.get("sent", 0) > b.get("converted", 0):
             raise BenchError(f"cold bridge sent exceeds converted: {b}")
+        if b.get("converted", 0) != b.get("sent", 0) + b.get("cancelled", 0):
+            raise BenchError(f"cold bridge converted != sent + cancelled: {b}")
         if quiet1["bridge_active"] != 0 or quiet2["bridge_active"] != 0:
             raise BenchError("bridge active in a cold quiet snapshot")
 
@@ -864,6 +1026,14 @@ def run_cold_smoke(args, bytes_target, hz):
             )
         )
         print(
+            "  cold cancellation: before={} after1={} after2={} final={} "
+            "last_sent_seq={}".format(
+                init_quiet["bridge_cancelled"], quiet1["bridge_cancelled"],
+                quiet2["bridge_cancelled"], b["cancelled"],
+                b["last_sent_seq"],
+            )
+        )
+        print(
             "  loss/invalid/errors: reader_lost={} reader_invalid={} "
             "reader_duplicates={} bridge_errors={} bridge_dropped={} "
             "writer_loan_fail={} write_fail={} nonzero_loans={}".format(
@@ -888,6 +1058,8 @@ def run_cold_smoke(args, bytes_target, hz):
                 "reader_received": r["received"],
                 "bridge_converted": b["converted"],
                 "bridge_sent": b["sent"],
+                "bridge_cancelled": b["cancelled"],
+                "bridge_last_sent_seq": b["last_sent_seq"],
                 "bridge_dropped": b["dropped"],
             },
             "loss": {

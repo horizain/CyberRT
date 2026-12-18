@@ -340,6 +340,7 @@ int RunWriter(const Options& opt) {
   std::atomic<uint64_t> loan_fail{0};
   std::atomic<uint64_t> nonzero_loans{0};
   std::atomic<uint64_t> write_fail{0};
+  std::atomic<uint64_t> first_seq{0};
   std::atomic<uint64_t> last_seq{0};
   std::atomic<uint64_t> start_ns{NowNs()};
   std::thread publisher([&]() {
@@ -380,8 +381,10 @@ int RunWriter(const Options& opt) {
           if (!writer.WriteLoaned(std::move(loan))) {
             write_fail.fetch_add(1, std::memory_order_relaxed);
           } else {
+            if (sent.fetch_add(1, std::memory_order_relaxed) == 0) {
+              first_seq.store(seq, std::memory_order_relaxed);
+            }
             last_seq.store(seq, std::memory_order_relaxed);
-            sent.fetch_add(1, std::memory_order_relaxed);
           }
         }
       }
@@ -412,18 +415,19 @@ int RunWriter(const Options& opt) {
          << ",\"nonzero_loans\":"
          << nonzero_loans.load(std::memory_order_relaxed)
          << ",\"write_fail\":" << write_fail.load(std::memory_order_relaxed)
+         << ",\"first_seq\":" << first_seq.load(std::memory_order_relaxed)
          << ",\"last_seq\":" << last_seq.load(std::memory_order_relaxed)
          << ",\"elapsed_ms\":"
          << (NowNs() - start_ns.load(std::memory_order_relaxed)) / 1000000ull
          << "}";
       EmitReply(id, os.str());
-    } else if (cmd == "quit") {
+    } else if (cmd == "stop" || cmd == "quit") {
       stop.store(true, std::memory_order_release);
       if (publisher.joinable()) publisher.join();
       std::ostringstream os;
       os << "{\"sent\":" << sent.load() << "}";
       EmitReply(id, os.str());
-      return 0;
+      if (cmd == "quit") return 0;
     } else {
       EmitReply(id, "{\"error\":\"unknown_command\"}");
     }
@@ -575,7 +579,8 @@ int RunBridge(const Options& opt) {
     return 2;
   }
   DynamicBridge<D> bridge;
-  if (!bridge.Start(local, zenoh, opt.channel)) {
+  if (!bridge.Start(local, zenoh, opt.channel,
+                    DynamicBridge<D>::LocalSubscription::kPrewarm)) {
     EmitFatal("DynamicBridge::Start failed");
     return 3;
   }
@@ -589,7 +594,10 @@ int RunBridge(const Options& opt) {
       std::ostringstream os;
       os << "{\"role\":\"bridge\",\"active\":" << (bridge.active() ? 1 : 0)
          << ",\"converted\":" << bridge.converted()
-         << ",\"sent\":" << bridge.sent() << ",\"errors\":" << bridge.errors()
+         << ",\"sent\":" << bridge.sent()
+         << ",\"cancelled\":" << bridge.cancelled()
+         << ",\"last_sent_seq\":" << bridge.last_sent_seq()
+         << ",\"errors\":" << bridge.errors()
          << ",\"dropped\":" << bridge.dropped() << "}";
       EmitReply(id, os.str());
     } else if (cmd == "stop") {
@@ -614,9 +622,13 @@ struct RemoteState {
   uint64_t join_start_ns = 0;
   uint64_t join_count = 0;
   uint64_t session_received = 0;
+  uint64_t session_first_seq = 0;
   uint64_t session_last_seq = 0;
   uint64_t session_lost = 0;
   uint64_t session_invalid = 0;
+  uint64_t session_duplicates = 0;
+  uint64_t session_seq_mismatch = 0;
+  uint64_t seq_mismatch = 0;
   uint64_t session_payload_bytes = 0;
   uint64_t first_callback_ns = 0;
   uint64_t first_frame_delay_ns = 0;
@@ -659,9 +671,12 @@ int RunRemote(const Options& opt) {
         state->join_start_ns = NowNs();
         ++state->join_count;
         state->session_received = 0;
+        state->session_first_seq = 0;
         state->session_last_seq = 0;
         state->session_lost = 0;
         state->session_invalid = 0;
+        state->session_duplicates = 0;
+        state->session_seq_mismatch = 0;
         state->session_payload_bytes = 0;
         state->first_callback_ns = 0;
         state->first_frame_delay_ns = 0;
@@ -669,22 +684,26 @@ int RunRemote(const Options& opt) {
       }
       auto cb = [state, my_gen](const void* data, size_t size,
                                 const MessageInfo& info) {
-        (void)info;
         const uint64_t now = NowNs();
         Proto msg;
         const bool parse_ok =
             data != nullptr && size > 0 &&
             msg.ParseFromArray(data, static_cast<int>(size));
+        const bool seq_match = parse_ok && info.seq_num() == msg.seq();
         uint64_t send_ns = 0;
         uint64_t seq = 0;
         const bool valid =
-            parse_ok &&
+            parse_ok && seq_match &&
             ValidateProto(msg, now, state->target_bytes, &send_ns, &seq);
         const uint64_t payload = static_cast<uint64_t>(size);
         std::lock_guard<std::mutex> lk(state->mtx);
         if (!state->subscribed || my_gen != state->generation) return;
         ++state->session_received;
         ++state->total_received;
+        if (parse_ok && !seq_match) {
+          ++state->session_seq_mismatch;
+          ++state->seq_mismatch;
+        }
         state->session_payload_bytes += payload;
         state->total_payload_bytes += payload;
         if (payload < state->payload_min) state->payload_min = payload;
@@ -709,6 +728,9 @@ int RunRemote(const Options& opt) {
             state->steady_latencies.push_back(lat);
           }
         }
+        if (state->session_first_seq == 0) {
+          state->session_first_seq = seq;
+        }
         if (state->session_last_seq == 0) {
           state->session_last_seq = seq;
         } else if (seq > state->session_last_seq) {
@@ -719,6 +741,7 @@ int RunRemote(const Options& opt) {
           }
           state->session_last_seq = seq;
         } else {
+          ++state->session_duplicates;
           ++state->total_duplicates;
         }
       };
@@ -730,12 +753,12 @@ int RunRemote(const Options& opt) {
       }
       EmitReply(id, "{\"ok\":true}");
     } else if (cmd == "leave") {
+      zenoh->Unsubscribe(opt.channel);
       {
         std::lock_guard<std::mutex> lk(state->mtx);
         state->subscribed = false;
         ++state->generation;
       }
-      zenoh->Unsubscribe(opt.channel);
       EmitReply(id, "{\"ok\":true}");
     } else if (cmd == "status") {
       std::lock_guard<std::mutex> lk(state->mtx);
@@ -745,12 +768,17 @@ int RunRemote(const Options& opt) {
       os << "{\"role\":\"remote\",\"subscribed\":"
          << (state->subscribed ? 1 : 0) << ",\"join_count\":"
          << state->join_count << ",\"session_received\":"
-         << state->session_received << ",\"received\":"
+         << state->session_received << ",\"session_first_seq\":"
+         << state->session_first_seq << ",\"session_last_seq\":"
+         << state->session_last_seq << ",\"received\":"
          << state->total_received << ",\"invalid\":" << state->total_invalid
          << ",\"session_invalid\":" << state->session_invalid
+         << ",\"seq_mismatch\":" << state->seq_mismatch
+         << ",\"session_seq_mismatch\":" << state->session_seq_mismatch
          << ",\"lost\":" << state->total_lost
          << ",\"session_lost\":" << state->session_lost
          << ",\"duplicates\":" << state->total_duplicates
+         << ",\"session_duplicates\":" << state->session_duplicates
          << ",\"payload_bytes\":" << state->total_payload_bytes
          << ",\"session_payload_bytes\":"
          << state->session_payload_bytes << ",\"payload_avg_bytes\":"
@@ -777,24 +805,24 @@ int RunRemote(const Options& opt) {
          << "}";
       EmitReply(id, os.str());
     } else if (cmd == "quit") {
+      zenoh->Unsubscribe(opt.channel);
       {
         std::lock_guard<std::mutex> lk(state->mtx);
         state->subscribed = false;
         ++state->generation;
       }
-      zenoh->Unsubscribe(opt.channel);
       EmitReply(id, "{\"ok\":true}");
       return 0;
     } else {
       EmitReply(id, "{\"error\":\"unknown_command\"}");
     }
   }
+  zenoh->Unsubscribe(opt.channel);
   {
     std::lock_guard<std::mutex> lk(state->mtx);
     state->subscribed = false;
     ++state->generation;
   }
-  zenoh->Unsubscribe(opt.channel);
   return 0;
 }
 
