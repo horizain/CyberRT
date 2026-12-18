@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package dynexample;
+
+message Point {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
+message Scan {
+  uint64 seq = 1;
+  uint64 send_ns = 2;
+  repeated float ranges = 3;
+  repeated Point points = 4;
+  string frame_id = 5;
+  bytes data = 6;
+}
