@@ -14,14 +14,18 @@
  * limitations under the License.
  *****************************************************************************/
 
-#ifndef CYBER_TOOLS_CYBER_MONITOR_V11_MONITOR_TUI_H_
-#define CYBER_TOOLS_CYBER_MONITOR_V11_MONITOR_TUI_H_
+#ifndef CYBER_TOOLS_CYBER_MONITOR_MONITOR_TUI_H_
+#define CYBER_TOOLS_CYBER_MONITOR_MONITOR_TUI_H_
 
 #include <csignal>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
-#include "cyber/tools/cyber_monitor/v11_monitor_engine.h"
+#include "cyber/message/pod_decoder.h"
+#include "cyber/tools/cyber_monitor/monitor_engine.h"
 
 namespace apollo {
 namespace cyber {
@@ -68,8 +72,11 @@ class V11MonitorTui {
 
   bool HandleKey(int ch, const MonitorOverview& ov);
   void HandleFilterKey(int ch);
+  void HandleFieldFilterKey(int ch);
   void EnterChannel(const std::string& channel_name);
   void LeaveChannel();
+  void ResetPodViewState();
+  void ToggleSelectedPodRow();
   void SetStatusMessage(const std::string& msg);
 
   V11MonitorEngine* engine_;
@@ -91,6 +98,20 @@ class V11MonitorTui {
   std::string active_channel_;
   int detail_scroll_ = 0;
 
+  // Interactive POD inspection state (Detail View -> Payload tab).
+  bool detail_hex_mode_ = false;
+  bool pod_view_active_ = false;
+  int pod_selected_row_ = 0;
+  std::string pod_field_filter_;
+  bool editing_field_filter_ = false;
+  bool pod_expand_all_ = false;
+  std::unordered_set<std::string> pod_expanded_paths_;
+  std::unordered_set<std::string> pod_collapsed_paths_;
+  std::vector<apollo::cyber::message::DecodedPodRow> last_pod_rows_;
+  uint64_t pod_last_sampled_msgs_ = 0;
+  std::unordered_map<std::string, std::string> pod_prev_values_;
+  std::unordered_map<std::string, std::string> pod_curr_values_;
+
   std::string status_msg_;
   uint64_t status_expire_ns_ = 0;
 };
@@ -99,4 +120,4 @@ class V11MonitorTui {
 }  // namespace cyber
 }  // namespace apollo
 
-#endif  // CYBER_TOOLS_CYBER_MONITOR_V11_MONITOR_TUI_H_
+#endif  // CYBER_TOOLS_CYBER_MONITOR_MONITOR_TUI_H_

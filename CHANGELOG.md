@@ -19,7 +19,7 @@ CyberRT V11 (`v11.0.0-rc1`) completes the 4-stage core modernization plus full P
   - `LifecycleNode` / `LifecycleClient` state machine and `V11Watchdog` / `HeartbeatEmitter` (`kHealthy` / `kSuspect` / `kDegraded` / `kDead` + restart backoff).
   - `SecurityPolicy` wildcard ACL engine (Topic / RPC / Parameter) with atomic denial counters, plus Zenoh TLS/mTLS (`tls=1`/`mtls=1`/`ca`/`cert`/`key`).
 - **Industrial P1 (PR #38–#41)**:
-  - `ClockPublisher` / `ClockSubscriber` (`cyber/time/v11_clock_sync.h`, `ZCK1` binary clock frames) and `cyber_recorder play --clock` simulation clock driving.
+  - `ClockPublisher` / `ClockSubscriber` (`cyber/time/clock_sync.h`, `ZCK1` binary clock frames) and `cyber_recorder play --clock` simulation clock driving.
   - `V11MetricsExporter` HTTP server (`/metrics` Prometheus, `/healthz` 200/503 probe, `/topology` JSON).
   - C++20 `ExactTimeSynchronizer` & `ApproximateTimeSynchronizer` multi-sensor time alignment (`cyber/data/message_synchronizer.h`).
   - `cyber_v11_ctl` control-plane upgrade (`lifecycle get/set`, `health watch`, fail-closed offline `security check`).

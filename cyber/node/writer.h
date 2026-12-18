@@ -27,6 +27,7 @@
 
 #include "cyber/common/log.h"
 #include "cyber/message/message_traits.h"
+#include "cyber/message/pod_schema.h"
 #include "cyber/message/pod_traits.h"
 #include "cyber/node/writer_base.h"
 #include "cyber/service_discovery/topology_manager.h"
@@ -118,17 +119,24 @@ bool Writer<MessageT>::Init() {
             << "' but MessageT has no serializer; falling back to CyberRT "
                "default transport";
     } else {
-      std::lock_guard<std::mutex> g(lock_);
-      if (init_) {
-        return true;
+      transport::TransportBackendPtr schema_backend;
+      {
+        std::lock_guard<std::mutex> g(lock_);
+        if (init_) {
+          return true;
+        }
+        plugin_backend_ = std::move(routed_backend);
+        this->role_attr_.set_id(plugin_sender_id_.HashValue());
+        auto qos = transport::TransportQosFromProto(role_attr_.qos_profile());
+        plugin_pub_configured_ =
+            transport::HybridTransportRouter::Global()->ConfigurePublisher(
+                role_attr_.channel_name(), qos, plugin_backend_);
+        schema_backend = plugin_backend_;
+        init_ = true;
       }
-      plugin_backend_ = std::move(routed_backend);
-      this->role_attr_.set_id(plugin_sender_id_.HashValue());
-      auto qos = transport::TransportQosFromProto(role_attr_.qos_profile());
-      plugin_pub_configured_ =
-          transport::HybridTransportRouter::Global()->ConfigurePublisher(
-              role_attr_.channel_name(), qos, plugin_backend_);
-      init_ = true;
+      if constexpr (message::IsPodMessageV<MessageT>) {
+        message::RegisterPodTypeSchema<MessageT>(schema_backend);
+      }
       return true;
     }
   }
@@ -148,6 +156,9 @@ bool Writer<MessageT>::Init() {
     channel_manager_ =
         service_discovery::TopologyManager::Instance()->channel_manager();
     init_ = true;
+  }
+  if constexpr (message::IsPodMessageV<MessageT>) {
+    message::RegisterPodTypeSchema<MessageT>(nullptr);
   }
   JoinTheTopology();
   return true;

@@ -7,7 +7,7 @@ file(RELATIVE_PATH _cyber_tools_rel_libdir "${CMAKE_INSTALL_FULL_BINDIR}" "${CMA
 
 # cyber monitor (V11 zero-DDS lazy-subscribing TUI)
 add_executable(cyber_monitor
-  cyber_monitor/v11_monitor_tui.cc
+  cyber_monitor/monitor_tui.cc
   cyber_monitor/main.cc
 )
 target_include_directories(cyber_monitor PRIVATE ${CURSES_INCLUDE_DIRS})

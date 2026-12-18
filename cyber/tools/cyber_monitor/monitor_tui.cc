@@ -14,7 +14,7 @@
  * limitations under the License.
  *****************************************************************************/
 
-#include "cyber/tools/cyber_monitor/v11_monitor_tui.h"
+#include "cyber/tools/cyber_monitor/monitor_tui.h"
 
 #include "cyber/time/time_sync.h"
 
@@ -167,6 +167,53 @@ void V11MonitorTui::SetStatusMessage(const std::string& msg) {
   status_expire_ns_ = detail::NowMonoNs() + 3000000000ULL;
 }
 
+void V11MonitorTui::ResetPodViewState() {
+  detail_hex_mode_ = false;
+  pod_view_active_ = false;
+  pod_selected_row_ = 0;
+  pod_field_filter_.clear();
+  editing_field_filter_ = false;
+  pod_expand_all_ = false;
+  pod_expanded_paths_.clear();
+  pod_collapsed_paths_.clear();
+  last_pod_rows_.clear();
+  pod_last_sampled_msgs_ = 0;
+  pod_prev_values_.clear();
+  pod_curr_values_.clear();
+}
+
+void V11MonitorTui::ToggleSelectedPodRow() {
+  if (!pod_view_active_ || last_pod_rows_.empty()) return;
+  const int idx = std::clamp(pod_selected_row_, 0,
+                             static_cast<int>(last_pod_rows_.size()) - 1);
+  const auto& row = last_pod_rows_[static_cast<size_t>(idx)];
+  if (!row.expandable || row.path.empty()) return;
+
+  if (pod_expand_all_) {
+    // Preserve expansion state of sibling arrays before exiting expand-all mode.
+    for (const auto& r : last_pod_rows_) {
+      if (r.kind == apollo::cyber::message::PodRowKind::kArrayHeader &&
+          r.expanded && !r.path.empty()) {
+        pod_expanded_paths_.insert(r.path);
+      }
+    }
+    pod_expand_all_ = false;
+  }
+  if (row.kind == apollo::cyber::message::PodRowKind::kArrayHeader) {
+    if (row.expanded) {
+      pod_expanded_paths_.erase(row.path);
+    } else {
+      pod_expanded_paths_.insert(row.path);
+    }
+  } else if (row.kind == apollo::cyber::message::PodRowKind::kStructHeader) {
+    if (row.expanded) {
+      pod_collapsed_paths_.insert(row.path);
+    } else {
+      pod_collapsed_paths_.erase(row.path);
+    }
+  }
+}
+
 void V11MonitorTui::EnterChannel(const std::string& channel_name) {
   if (channel_name.empty()) return;
   std::string err;
@@ -178,6 +225,7 @@ void V11MonitorTui::EnterChannel(const std::string& channel_name) {
   }
   active_channel_ = channel_name;
   detail_scroll_ = 0;
+  ResetPodViewState();
   detail_tab_ = DetailTab::kPayload;
   view_mode_ = ViewMode::kDetail;
 }
@@ -189,6 +237,7 @@ void V11MonitorTui::LeaveChannel() {
     active_channel_.clear();
   }
   detail_scroll_ = 0;
+  ResetPodViewState();
   view_mode_ = ViewMode::kOverview;
 }
 
@@ -307,15 +356,27 @@ void V11MonitorTui::RenderFooter(int width, int height) {
                 " Filter mode: type text, Enter to apply, Esc to clear");
     return;
   }
+  if (editing_field_filter_) {
+    DrawFullRow(height - 1, width, kPairHeader,
+                " Field search (/" + pod_field_filter_ +
+                    "_): Enter to apply, Esc to clear");
+    return;
+  }
 
   if (view_mode_ == ViewMode::kOverview) {
     DrawFullRow(height - 1, width, kPairHeader,
                 " j/k:Move  Enter:Inspect  Space:Pin/Unpin  /:Filter  o:Sort  "
                 "r:Refresh  c:Clear  h:Help  q:Quit");
   } else if (view_mode_ == ViewMode::kDetail) {
-    DrawFullRow(height - 1, width, kPairHeader,
-                " Esc/Left:Back(Auto-Detach)  b:Payload  i:Topology  p:Pause  "
-                "Space:Pin  j/k/PgUp/PgDn:Scroll  q:Quit");
+    if (pod_view_active_) {
+      DrawFullRow(height - 1, width, kPairHeader,
+                  " Esc/Left:Back  j/k:Field  Enter/e:Expand  E:All  /:Search  "
+                  "x:Hex  p:Pause  Space:Pin  i:Topo  q:Quit");
+    } else {
+      DrawFullRow(height - 1, width, kPairHeader,
+                  " Esc/Left:Back(Auto-Detach)  b:Payload  i:Topology  x:Hex  "
+                  "p:Pause  Space:Pin  j/k/PgUp/PgDn:Scroll  q:Quit");
+    }
   } else {
     DrawFullRow(height - 1, width, kPairHeader,
                 " Press Esc, Backspace, or h to close help | q:Quit");
@@ -457,13 +518,219 @@ void V11MonitorTui::RenderDetail(int width, int height) {
         << "   Readers: " << snap.readers.size()
         << "   Tab: "
         << (detail_tab_ == DetailTab::kPayload ? "[Payload]" : "[Topology]");
+  if (detail_tab_ == DetailTab::kPayload && detail_hex_mode_) {
+    meta3 << " [HEX]";
+  }
+  if (detail_tab_ == DetailTab::kPayload &&
+      (!pod_field_filter_.empty() || editing_field_filter_)) {
+    meta3 << "   FieldFilter:/" << pod_field_filter_
+          << (editing_field_filter_ ? "_" : "");
+  }
   DrawClipped(y++, 0, width, meta3.str());
 
   mvhline(y++, 0, '-', width);
 
+  pod_view_active_ = false;
+  last_pod_rows_.clear();
+
+  // Interactive structured POD renderer (with expand/collapse, array stats,
+  // changed-field highlight, field search, layout conflict banner, hex toggle).
+  if (detail_tab_ == DetailTab::kPayload && snap.subscribed &&
+      snap.total_msgs > 0 && !snap.preview_bytes.empty() && !detail_hex_mode_) {
+    const auto ext_preview = DecodeExternalMemoryPreview(
+        snap.preview_bytes, ResolvePreviewOriginalSize(snap),
+        snap.preview_truncated);
+    const bool is_ext_mem = ext_preview.decoded;
+
+    if (!is_ext_mem) {
+      apollo::cyber::message::PodDecodeOptions pod_opts;
+      pod_opts.expanded_paths = &pod_expanded_paths_;
+      pod_opts.collapsed_paths = &pod_collapsed_paths_;
+      pod_opts.expand_all = pod_expand_all_;
+      pod_opts.field_filter = pod_field_filter_;
+      pod_opts.prev_values = &pod_prev_values_;
+
+      apollo::cyber::message::DecodedPodMessage decoded;
+      engine_->DecodePodDetail(snap, pod_opts, &decoded);
+
+      if (decoded.status == apollo::cyber::message::PodDecodeStatus::kOk) {
+        if (snap.sampled_msgs != pod_last_sampled_msgs_) {
+          if (pod_last_sampled_msgs_ != 0) {
+            pod_prev_values_ = std::move(pod_curr_values_);
+            // Re-decode once against the newly rotated previous snapshot so
+            // changed flags reflect the exact transition into this new sample.
+            pod_opts.prev_values = &pod_prev_values_;
+            engine_->DecodePodDetail(snap, pod_opts, &decoded);
+          }
+          pod_curr_values_ = decoded.current_values;
+          pod_last_sampled_msgs_ = snap.sampled_msgs;
+        }
+
+        pod_view_active_ = true;
+        last_pod_rows_ = decoded.rows;
+
+        std::ostringstream pod_meta;
+        pod_meta << "POD: " << decoded.type_name << "   Format: POD v"
+                 << decoded.version
+                 << (decoded.wire_little_endian ? " (LE)" : " (BE)")
+                 << "   Payload: " << FormatByteSize(decoded.header.payload_size)
+                 << " (" << decoded.header.payload_size << " B)";
+        if (decoded.payload_truncated) {
+          pod_meta << " [captured " << decoded.available_payload_bytes << " B]";
+        }
+        pod_meta << (decoded.layout_verified ? "   Layout: OK"
+                                             : "   Layout: legacy");
+        if (y < height - 1) {
+          attron(COLOR_PAIR(kPairGreen));
+          DrawClipped(y++, 0, width, pod_meta.str());
+          attroff(COLOR_PAIR(kPairGreen));
+        }
+
+        const int body_rows = height - y - 1;
+        if (body_rows <= 0) return;
+        const int total_rows = static_cast<int>(last_pod_rows_.size());
+        if (total_rows == 0) {
+          pod_selected_row_ = 0;
+          detail_scroll_ = 0;
+          attron(COLOR_PAIR(kPairYellow));
+          DrawClipped(y, 2, width,
+                      pod_field_filter_.empty()
+                          ? "(No POD fields to display)"
+                          : "(No POD fields match '/" + pod_field_filter_ + "')");
+          attroff(COLOR_PAIR(kPairYellow));
+          return;
+        }
+
+        pod_selected_row_ = std::clamp(pod_selected_row_, 0, total_rows - 1);
+        if (pod_selected_row_ < detail_scroll_) {
+          detail_scroll_ = pod_selected_row_;
+        } else if (pod_selected_row_ >= detail_scroll_ + body_rows) {
+          detail_scroll_ = pod_selected_row_ - body_rows + 1;
+        }
+
+        for (int i = 0; i < body_rows && (detail_scroll_ + i) < total_rows;
+             ++i) {
+          const int idx = detail_scroll_ + i;
+          const auto& row = last_pod_rows_[static_cast<size_t>(idx)];
+          const bool is_sel = (idx == pod_selected_row_);
+          std::string line = apollo::cyber::message::FormatDecodedPodRow(row);
+          if (row.changed && !row.truncated) {
+            line += "  *";
+          }
+
+          if (is_sel) {
+            DrawFullRow(y + i, width, kPairHighlight, line);
+          } else if (row.truncated) {
+            attron(COLOR_PAIR(kPairDim));
+            DrawClipped(y + i, 0, width, line);
+            attroff(COLOR_PAIR(kPairDim));
+          } else if (row.changed) {
+            attron(A_BOLD | COLOR_PAIR(kPairYellow));
+            DrawClipped(y + i, 0, width, line);
+            attroff(A_BOLD | COLOR_PAIR(kPairYellow));
+          } else if (row.kind ==
+                         apollo::cyber::message::PodRowKind::kArrayHeader ||
+                     row.kind ==
+                         apollo::cyber::message::PodRowKind::kStructHeader) {
+            attron(A_BOLD | COLOR_PAIR(kPairCyan));
+            DrawClipped(y + i, 0, width, line);
+            attroff(A_BOLD | COLOR_PAIR(kPairCyan));
+          } else if (row.kind ==
+                     apollo::cyber::message::PodRowKind::kArrayStat) {
+            attron(COLOR_PAIR(kPairGreen));
+            DrawClipped(y + i, 0, width, line);
+            attroff(COLOR_PAIR(kPairGreen));
+          } else {
+            DrawClipped(y + i, 0, width, line);
+          }
+        }
+        return;
+      }
+
+      if (decoded.status ==
+          apollo::cyber::message::PodDecodeStatus::kLayoutConflict) {
+        if (y < height - 1) {
+          attron(A_BOLD | COLOR_PAIR(kPairRed));
+          DrawClipped(y++, 0, width,
+                      "[POD LAYOUT CONFLICT] " + decoded.status_detail);
+          attroff(A_BOLD | COLOR_PAIR(kPairRed));
+        }
+        if (y < height - 1) {
+          DrawClipped(y++, 0, width,
+                      "Refusing structured parse; raw hex fallback:");
+        }
+        auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
+        const int body_rows = height - y - 1;
+        if (body_rows <= 0) return;
+        const int max_scroll =
+            std::max(0, static_cast<int>(hex_lines.size()) - body_rows);
+        detail_scroll_ = std::clamp(detail_scroll_, 0, max_scroll);
+        for (int i = 0; i < body_rows &&
+                        (detail_scroll_ + i) < static_cast<int>(hex_lines.size());
+             ++i) {
+          DrawClipped(y + i, 0, width,
+                      hex_lines[static_cast<size_t>(detail_scroll_ + i)]);
+        }
+        return;
+      }
+
+      if (decoded.status ==
+              apollo::cyber::message::PodDecodeStatus::kSchemaPending ||
+          decoded.status ==
+              apollo::cyber::message::PodDecodeStatus::kSchemaNotFound) {
+        std::string banner;
+        if (decoded.status ==
+            apollo::cyber::message::PodDecodeStatus::kSchemaPending) {
+          banner = decoded.status_detail;
+        } else if (decoded.status_detail.find("no usable field") !=
+                       std::string::npos ||
+                   decoded.layout_hash ==
+                       apollo::cyber::message::kPodOpaqueLayoutHash) {
+          banner = decoded.status_detail;
+        } else {
+          banner = "POD v" + std::to_string(decoded.version) +
+                   "  type_hash=0x" +
+                   apollo::cyber::message::FormatPodHexU64(decoded.type_hash) +
+                   "  payload=" + FormatByteSize(decoded.header.payload_size) +
+                   "  [schema unavailable -> hex fallback]";
+        }
+        if (y < height - 1) {
+          attron(COLOR_PAIR(kPairYellow));
+          DrawClipped(y++, 0, width, banner);
+          attroff(COLOR_PAIR(kPairYellow));
+        }
+        auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
+        const int body_rows = height - y - 1;
+        if (body_rows <= 0) return;
+        const int max_scroll =
+            std::max(0, static_cast<int>(hex_lines.size()) - body_rows);
+        detail_scroll_ = std::clamp(detail_scroll_, 0, max_scroll);
+        for (int i = 0; i < body_rows &&
+                        (detail_scroll_ + i) < static_cast<int>(hex_lines.size());
+             ++i) {
+          DrawClipped(y + i, 0, width,
+                      hex_lines[static_cast<size_t>(detail_scroll_ + i)]);
+        }
+        return;
+      }
+    }
+  }
+
   std::vector<std::string> body;
   if (detail_tab_ == DetailTab::kPayload) {
-    body = DecodePayloadPreviewLines(snap);
+    if (detail_hex_mode_ && snap.subscribed && snap.total_msgs > 0 &&
+        !snap.preview_bytes.empty()) {
+      const uint64_t display_size = snap.preview_orig_size > 0
+                                        ? snap.preview_orig_size
+                                        : snap.last_msg_size;
+      body.push_back("Raw Hex View (" + FormatByteSize(display_size) +
+                     (snap.preview_truncated ? ", preview capped" : "") +
+                     " -- press 'x' to return to structured view):");
+      auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 512);
+      body.insert(body.end(), hex_lines.begin(), hex_lines.end());
+    } else {
+      body = DecodePayloadPreviewLines(snap);
+    }
   } else {
     body.push_back("Writers (" + std::to_string(snap.writers.size()) + "):");
     if (snap.writers.empty()) {
@@ -480,7 +747,8 @@ void V11MonitorTui::RenderDetail(int width, int height) {
     }
   }
 
-  const int body_rows = std::max(1, height - y - 1);
+  const int body_rows = height - y - 1;
+  if (body_rows <= 0) return;
   const int max_scroll = std::max(0, static_cast<int>(body.size()) - body_rows);
   detail_scroll_ = std::clamp(detail_scroll_, 0, max_scroll);
 
@@ -516,8 +784,12 @@ void V11MonitorTui::RenderHelp(int width, int height) {
       "",
       "Detail View Keys:",
       "  Left / Backspace / Esc / a  Return to overview (auto-detaches if not pinned)",
-      "  b                           Payload view (ExternalMemoryDescriptor / Protobuf / POD Hex)",
+      "  b                           Payload view (Structured POD / ExternalMemory / Protobuf / Hex)",
       "  i                           Topology view (Writers / Readers / Backend)",
+      "  Enter / Right / e           Expand / collapse selected POD array or nested struct",
+      "  E                           Expand / collapse all POD arrays & nested structs",
+      "  /                           Search POD fields by name, path, or type (Esc to clear)",
+      "  x                           Toggle Raw Hex view vs Structured POD view",
       "  p                           Pause / Resume payload preview (Hz/BW keep updating)",
       "  Space                       Pin / Unpin channel so it stays active after leaving",
   };
@@ -556,9 +828,40 @@ void V11MonitorTui::HandleFilterKey(int ch) {
   }
 }
 
+void V11MonitorTui::HandleFieldFilterKey(int ch) {
+  if (ch == '\n' || ch == '\r') {
+    editing_field_filter_ = false;
+    pod_selected_row_ = 0;
+    detail_scroll_ = 0;
+    return;
+  }
+  if (ch == 27) {  // Esc cancels and clears field search.
+    pod_field_filter_.clear();
+    editing_field_filter_ = false;
+    pod_selected_row_ = 0;
+    detail_scroll_ = 0;
+    return;
+  }
+  if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+    if (!pod_field_filter_.empty()) pod_field_filter_.pop_back();
+    pod_selected_row_ = 0;
+    detail_scroll_ = 0;
+    return;
+  }
+  if (ch >= 0x20 && ch <= 0x7E && pod_field_filter_.size() < 64) {
+    pod_field_filter_.push_back(static_cast<char>(ch));
+    pod_selected_row_ = 0;
+    detail_scroll_ = 0;
+  }
+}
+
 bool V11MonitorTui::HandleKey(int ch, const MonitorOverview& ov) {
   if (editing_filter_) {
     HandleFilterKey(ch);
+    return true;
+  }
+  if (editing_field_filter_) {
+    HandleFieldFilterKey(ch);
     return true;
   }
 
@@ -684,6 +987,14 @@ bool V11MonitorTui::HandleKey(int ch, const MonitorOverview& ov) {
 
   switch (ch) {
     case 27:
+      if (!pod_field_filter_.empty()) {
+        pod_field_filter_.clear();
+        pod_selected_row_ = 0;
+        detail_scroll_ = 0;
+        break;
+      }
+      LeaveChannel();
+      break;
     case KEY_LEFT:
     case KEY_BACKSPACE:
     case 127:
@@ -700,6 +1011,34 @@ bool V11MonitorTui::HandleKey(int ch, const MonitorOverview& ov) {
     case 'I':
       detail_tab_ = DetailTab::kTopology;
       detail_scroll_ = 0;
+      break;
+    case 'x':
+    case 'X':
+      detail_tab_ = DetailTab::kPayload;
+      detail_hex_mode_ = !detail_hex_mode_;
+      detail_scroll_ = 0;
+      SetStatusMessage(detail_hex_mode_ ? "Switched to Raw Hex view"
+                                        : "Switched to Structured view");
+      break;
+    case '/':
+      if (detail_tab_ == DetailTab::kPayload && !detail_hex_mode_) {
+        editing_field_filter_ = true;
+      }
+      break;
+    case '\n':
+    case '\r':
+    case KEY_RIGHT:
+    case 'e':
+      ToggleSelectedPodRow();
+      break;
+    case 'E':
+      if (pod_view_active_) {
+        pod_expand_all_ = !pod_expand_all_;
+        pod_expanded_paths_.clear();
+        pod_collapsed_paths_.clear();
+        SetStatusMessage(pod_expand_all_ ? "Expanded all POD arrays/structs"
+                                         : "Reset POD expand state");
+      }
       break;
     case 'p':
     case 'P': {
@@ -719,29 +1058,67 @@ bool V11MonitorTui::HandleKey(int ch, const MonitorOverview& ov) {
     case 'j':
     case 's':
     case 'S':
-      ++detail_scroll_;
+      if (pod_view_active_) {
+        if (!last_pod_rows_.empty()) {
+          pod_selected_row_ = std::min(
+              static_cast<int>(last_pod_rows_.size()) - 1,
+              pod_selected_row_ + 1);
+        }
+      } else {
+        ++detail_scroll_;
+      }
       break;
     case KEY_UP:
     case 'k':
     case 'w':
     case 'W':
-      detail_scroll_ = std::max(0, detail_scroll_ - 1);
+      if (pod_view_active_) {
+        pod_selected_row_ = std::max(0, pod_selected_row_ - 1);
+      } else {
+        detail_scroll_ = std::max(0, detail_scroll_ - 1);
+      }
       break;
     case KEY_NPAGE:
     case 4:
-      detail_scroll_ += page;
+      if (pod_view_active_) {
+        if (!last_pod_rows_.empty()) {
+          pod_selected_row_ = std::min(
+              static_cast<int>(last_pod_rows_.size()) - 1,
+              pod_selected_row_ + page);
+        }
+      } else {
+        detail_scroll_ += page;
+      }
       break;
     case KEY_PPAGE:
     case 21:
-      detail_scroll_ = std::max(0, detail_scroll_ - page);
+      if (pod_view_active_) {
+        pod_selected_row_ = std::max(0, pod_selected_row_ - page);
+      } else {
+        detail_scroll_ = std::max(0, detail_scroll_ - page);
+      }
       break;
     case KEY_HOME:
     case 'g':
+      pod_selected_row_ = 0;
       detail_scroll_ = 0;
+      break;
+    case KEY_END:
+    case 'G':
+      if (pod_view_active_) {
+        if (!last_pod_rows_.empty()) {
+          pod_selected_row_ = static_cast<int>(last_pod_rows_.size()) - 1;
+        }
+      } else {
+        detail_scroll_ = 1000000;
+      }
       break;
     case 'c':
     case 'C':
       engine_->ClearStats();
+      pod_last_sampled_msgs_ = 0;
+      pod_prev_values_.clear();
+      pod_curr_values_.clear();
       SetStatusMessage("Cleared channel counters");
       break;
     default:

@@ -14,8 +14,8 @@
  * limitations under the License.
  *****************************************************************************/
 
-#ifndef CYBER_TOOLS_CYBER_MONITOR_V11_MONITOR_ENGINE_H_
-#define CYBER_TOOLS_CYBER_MONITOR_V11_MONITOR_ENGINE_H_
+#ifndef CYBER_TOOLS_CYBER_MONITOR_MONITOR_ENGINE_H_
+#define CYBER_TOOLS_CYBER_MONITOR_MONITOR_ENGINE_H_
 
 #include <unistd.h>
 
@@ -24,10 +24,12 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <iomanip>
 #include <locale>
@@ -37,6 +39,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -47,6 +50,8 @@
 
 #include "cyber/cyber.h"
 #include "cyber/message/external_memory_handle.h"
+#include "cyber/message/pod_decoder.h"
+#include "cyber/message/pod_schema.h"
 #include "cyber/message/protobuf_factory.h"
 #include "cyber/message/raw_message.h"
 #include "cyber/node/node.h"
@@ -111,6 +116,7 @@ enum class PayloadKind {
   kProtobuf = 1,
   kExternalMemory = 2,
   kPodOrBinary = 3,
+  kPod = 4,
 };
 
 inline const char* PayloadKindLabel(PayloadKind kind) {
@@ -123,6 +129,8 @@ inline const char* PayloadKindLabel(PayloadKind kind) {
       return "EXT_MEM(DMA-BUF/CUDA)";
     case PayloadKind::kPodOrBinary:
       return "POD/BINARY";
+    case PayloadKind::kPod:
+      return "POD";
   }
   return "NONE";
 }
@@ -149,6 +157,9 @@ struct ChannelSnapshot {
   uint64_t last_msg_ns = 0;
 
   PayloadKind payload_kind = PayloadKind::kNone;
+  uint64_t pod_type_hash = 0;
+  uint64_t pod_layout_hash = 0;
+  uint32_t pod_version = 0;
   std::string preview_bytes;
   uint64_t preview_orig_size = 0;
   bool preview_truncated = false;
@@ -299,19 +310,146 @@ inline std::string FormatBytesPerSec(double bps) {
   return oss.str();
 }
 
-inline bool TryDecodeExternalMemoryDescriptor(
-    const std::string& raw,
-    apollo::cyber::message::ExternalMemoryDescriptor* out) {
-  if (out == nullptr ||
-      raw.size() != sizeof(apollo::cyber::message::ExternalMemoryDescriptor)) {
-    return false;
+enum class ExternalMemoryHeaderMatch : uint8_t {
+  kNotExternalMemory = 0,
+  kMatched = 1,
+  kLayoutConflict = 2,
+};
+
+struct ExternalMemoryHeaderCheck {
+  ExternalMemoryHeaderMatch match = ExternalMemoryHeaderMatch::kNotExternalMemory;
+  std::string detail;
+};
+
+// Allocation-free classification used by hot paths and decode callers.
+inline ExternalMemoryHeaderMatch ClassifyExternalMemoryDescriptorHeader(
+    const apollo::cyber::message::PodWireHeader& hdr) noexcept {
+  using ExtDesc = apollo::cyber::message::ExternalMemoryDescriptor;
+  if (apollo::cyber::message::PodHeaderMatches<ExtDesc>(hdr)) {
+    return ExternalMemoryHeaderMatch::kMatched;
   }
+  const uint64_t expected_layout =
+      apollo::cyber::message::PodMessageTraits<ExtDesc>::kLayoutHash;
+  const bool same_type_identity =
+      hdr.magic == apollo::cyber::message::kPodWireMagic &&
+      hdr.version ==
+          apollo::cyber::message::PodMessageTraits<ExtDesc>::kVersion &&
+      hdr.type_hash ==
+          apollo::cyber::message::PodMessageTraits<ExtDesc>::kTypeHash &&
+      hdr.payload_size == sizeof(ExtDesc) &&
+      hdr.payload_offset >= sizeof(apollo::cyber::message::PodWireHeader);
+  if (same_type_identity && hdr.reserved != 0 &&
+      hdr.reserved != expected_layout) {
+    return ExternalMemoryHeaderMatch::kLayoutConflict;
+  }
+  return ExternalMemoryHeaderMatch::kNotExternalMemory;
+}
+
+inline std::string FormatExternalMemoryHeaderConflictDetail(
+    const apollo::cyber::message::PodWireHeader& hdr) {
+  using ExtDesc = apollo::cyber::message::ExternalMemoryDescriptor;
+  const uint64_t expected_layout =
+      apollo::cyber::message::PodMessageTraits<ExtDesc>::kLayoutHash;
+  return "ExternalMemoryDescriptor layout hash mismatch (wire 0x" +
+         apollo::cyber::message::FormatPodHexU64(hdr.reserved) +
+         " vs expected 0x" +
+         apollo::cyber::message::FormatPodHexU64(expected_layout) +
+         ") -- refusing special decode";
+}
+
+// Single entry point for POD1 ExternalMemoryDescriptor header classification.
+// Uses message::PodHeaderMatches<ExtDesc> for the fast-path identity check and
+// explicitly reports a nonzero mismatched layout hash so callers can refuse
+// structured/special decoding instead of falling through to schema pending.
+inline ExternalMemoryHeaderCheck CheckExternalMemoryDescriptorHeader(
+    const apollo::cyber::message::PodWireHeader& hdr) {
+  ExternalMemoryHeaderCheck check;
+  check.match = ClassifyExternalMemoryDescriptorHeader(hdr);
+  if (check.match == ExternalMemoryHeaderMatch::kLayoutConflict) {
+    check.detail = FormatExternalMemoryHeaderConflictDetail(hdr);
+  }
+  return check;
+}
+
+struct ExternalMemoryPreviewDecode {
+  ExternalMemoryHeaderMatch match = ExternalMemoryHeaderMatch::kNotExternalMemory;
+  bool decoded = false;
+  uint64_t original_size = 0;
   apollo::cyber::message::ExternalMemoryDescriptor desc{};
-  std::memcpy(&desc, raw.data(), sizeof(desc));
-  if (!apollo::cyber::message::ValidateExternalMemoryDescriptor(desc)) {
-    return false;
+};
+
+inline uint64_t ResolvePreviewOriginalSize(const ChannelSnapshot& snap) {
+  if (snap.preview_orig_size > 0) return snap.preview_orig_size;
+  if (snap.last_msg_size > 0) return snap.last_msg_size;
+  return static_cast<uint64_t>(snap.preview_bytes.size());
+}
+
+// Unified preview/full-frame decision for ExternalMemoryDescriptor.
+// POD1-framed descriptors only need payload_offset + payload_size captured;
+// trailing alignment padding may be absent from a truncated preview. The
+// captured/original lengths must still be coherent, and header endianness,
+// layout fingerprint and descriptor field safety are all validated.
+// Legacy headerless 192-byte descriptors still require the complete frame.
+inline ExternalMemoryPreviewDecode DecodeExternalMemoryPreview(
+    std::string_view raw, uint64_t original_size, bool preview_truncated) {
+  using ExtDesc = apollo::cyber::message::ExternalMemoryDescriptor;
+  ExternalMemoryPreviewDecode result;
+  result.original_size =
+      original_size > 0 ? original_size : static_cast<uint64_t>(raw.size());
+  if (raw.empty() ||
+      static_cast<uint64_t>(raw.size()) > result.original_size) {
+    return result;
   }
-  *out = desc;
+
+  apollo::cyber::message::PodWireHeader hdr{};
+  size_t avail = 0;
+  bool trunc = false;
+  if (apollo::cyber::message::TryParsePodWireHeader(
+          raw.data(), raw.size(), &hdr, &avail, &trunc)) {
+    result.match = ClassifyExternalMemoryDescriptorHeader(hdr);
+    if (result.match != ExternalMemoryHeaderMatch::kMatched) return result;
+    if (hdr.payload_size != sizeof(ExtDesc) ||
+        hdr.payload_offset < sizeof(apollo::cyber::message::PodWireHeader)) {
+      return result;
+    }
+    const uint64_t payload_offset = hdr.payload_offset;
+    const uint64_t payload_size = hdr.payload_size;
+    if (payload_size > UINT64_MAX - payload_offset) return result;
+    const uint64_t payload_end = payload_offset + payload_size;
+    if (payload_end > result.original_size ||
+        payload_end > static_cast<uint64_t>(raw.size())) {
+      return result;
+    }
+    ExtDesc desc{};
+    std::memcpy(&desc, raw.data() + payload_offset, sizeof(desc));
+    if (apollo::cyber::message::ValidateExternalMemoryDescriptor(desc)) {
+      result.decoded = true;
+      result.desc = desc;
+    }
+    return result;
+  }
+
+  // Legacy headerless raw descriptor requires the complete original frame.
+  if (raw.size() == sizeof(ExtDesc) &&
+      result.original_size == sizeof(ExtDesc) && !preview_truncated) {
+    ExtDesc desc{};
+    std::memcpy(&desc, raw.data(), sizeof(desc));
+    if (apollo::cyber::message::ValidateExternalMemoryDescriptor(desc)) {
+      result.match = ExternalMemoryHeaderMatch::kMatched;
+      result.decoded = true;
+      result.desc = desc;
+    }
+  }
+  return result;
+}
+
+inline bool TryDecodeExternalMemoryDescriptor(
+    std::string_view raw,
+    apollo::cyber::message::ExternalMemoryDescriptor* out) {
+  if (out == nullptr) return false;
+  const auto result = DecodeExternalMemoryPreview(raw, raw.size(), false);
+  if (!result.decoded) return false;
+  *out = result.desc;
   return true;
 }
 
@@ -420,8 +558,99 @@ inline std::vector<std::string> DecodePayloadPreviewLines(
     return lines;
   }
 
-  // Prefer known Protobuf schema when message_type is declared and payload is
-  // complete; fall through to ExternalMemoryDescriptor or POD hex otherwise.
+  // 1. Specialized zero-copy ExternalMemoryDescriptor (raw 192B or POD1-framed).
+  const auto ext_preview = DecodeExternalMemoryPreview(
+      snap.preview_bytes, ResolvePreviewOriginalSize(snap),
+      snap.preview_truncated);
+  if (ext_preview.decoded) {
+    auto ext_lines = FormatExternalMemoryLines(ext_preview.desc);
+    if (!ext_lines.empty() && snap.preview_sampled) {
+      ext_lines[0] += sampled_note;
+    }
+    clamp_lines(&ext_lines);
+    return ext_lines;
+  }
+
+  // 2. Structured POD message decoding via PodSchemaRegistry (works for both
+  // complete payloads and truncated Zenoh preview prefixes).
+  apollo::cyber::message::PodWireHeader pod_hdr{};
+  if (apollo::cyber::message::TryParsePodWireHeader(
+          snap.preview_bytes.data(), snap.preview_bytes.size(), &pod_hdr)) {
+    if (pod_hdr.reserved == apollo::cyber::message::kPodOpaqueLayoutHash) {
+      lines.push_back(
+          "[POD OPAQUE] POD v" + std::to_string(pod_hdr.version) +
+          " payload (" + FormatByteSize(pod_hdr.payload_size) +
+          ", type_hash=0x" +
+          apollo::cyber::message::FormatPodHexU64(pod_hdr.type_hash) +
+          ", layout=opaque 0x" +
+          apollo::cyber::message::FormatPodHexU64(pod_hdr.reserved) +
+          "): non-reflectable frame -> raw hex preview:" + sampled_note);
+      auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
+      lines.insert(lines.end(), hex_lines.begin(), hex_lines.end());
+      clamp_lines(&lines);
+      return lines;
+    }
+    const auto ext_hdr_check = CheckExternalMemoryDescriptorHeader(pod_hdr);
+    if (ext_hdr_check.match == ExternalMemoryHeaderMatch::kLayoutConflict) {
+      lines.push_back("[POD LAYOUT CONFLICT] " + ext_hdr_check.detail +
+                      sampled_note);
+      lines.push_back("Refusing structured decode; showing raw hex fallback:");
+      auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
+      lines.insert(lines.end(), hex_lines.begin(), hex_lines.end());
+      clamp_lines(&lines);
+      return lines;
+    }
+    auto lookup = apollo::cyber::message::PodSchemaRegistry::Instance()->Lookup(
+        pod_hdr.type_hash, pod_hdr.reserved, pod_hdr.version,
+        pod_hdr.payload_size, /*check_local_cache=*/true);
+    apollo::cyber::message::DecodedPodMessage decoded;
+    apollo::cyber::message::PodDecodeOptions opts;
+    if (lookup.status == apollo::cyber::message::PodSchemaLookupStatus::kFound) {
+      if (lookup.schema.fields.empty()) {
+        lines.push_back(
+            "POD v" + std::to_string(pod_hdr.version) + " payload (" +
+            FormatByteSize(pod_hdr.payload_size) + ", type_hash=0x" +
+            apollo::cyber::message::FormatPodHexU64(pod_hdr.type_hash) +
+            ", schema has no usable field descriptions -> hex fallback):" +
+            sampled_note);
+        auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
+        lines.insert(lines.end(), hex_lines.begin(), hex_lines.end());
+        clamp_lines(&lines);
+        return lines;
+      }
+      apollo::cyber::message::DecodePodPayload(
+          snap.preview_bytes.data(), snap.preview_bytes.size(), &lookup.schema,
+          opts, &decoded);
+      auto pod_lines = apollo::cyber::message::FormatDecodedPodLines(decoded);
+      if (snap.preview_sampled && !pod_lines.empty()) {
+        pod_lines[0] += sampled_note;
+      }
+      clamp_lines(&pod_lines);
+      return pod_lines;
+    }
+    if (lookup.status ==
+        apollo::cyber::message::PodSchemaLookupStatus::kConflict) {
+      lines.push_back("[POD LAYOUT CONFLICT] " + lookup.conflict_detail +
+                      sampled_note);
+      lines.push_back("Refusing structured decode; showing raw hex fallback:");
+      auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
+      lines.insert(lines.end(), hex_lines.begin(), hex_lines.end());
+      clamp_lines(&lines);
+      return lines;
+    }
+    // Schema not found -> fall through to hex preview with POD header note.
+    lines.push_back(
+        "POD v" + std::to_string(pod_hdr.version) + " payload (" +
+        FormatByteSize(pod_hdr.payload_size) + ", type_hash=0x" +
+        apollo::cyber::message::FormatPodHexU64(pod_hdr.type_hash) +
+        ", schema unavailable -> hex fallback):" + sampled_note);
+    auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
+    lines.insert(lines.end(), hex_lines.begin(), hex_lines.end());
+    clamp_lines(&lines);
+    return lines;
+  }
+
+  // 3. Protobuf reflection when message_type is declared and payload is complete.
   if (!snap.preview_truncated && !snap.message_type.empty()) {
     auto* factory = apollo::cyber::message::ProtobufFactory::Instance();
     std::unique_ptr<google::protobuf::Message> msg(
@@ -460,17 +689,6 @@ inline std::vector<std::string> DecodePayloadPreviewLines(
       clamp_lines(&lines);
       return lines;
     }
-  }
-
-  apollo::cyber::message::ExternalMemoryDescriptor ext_desc{};
-  if (!snap.preview_truncated &&
-      TryDecodeExternalMemoryDescriptor(snap.preview_bytes, &ext_desc)) {
-    auto ext_lines = FormatExternalMemoryLines(ext_desc);
-    if (!ext_lines.empty() && snap.preview_sampled) {
-      ext_lines[0] += sampled_note;
-    }
-    clamp_lines(&ext_lines);
-    return ext_lines;
   }
 
   const uint64_t display_size =
@@ -524,6 +742,7 @@ class V11MonitorEngine {
     self_snap.pid = static_cast<int32_t>(getpid());
 
     auto alive = alive_flag_;
+    auto rpc_be = backend;
     const bool ok = beacon_.Start(
         std::move(backend), std::move(self_snap),
         [this, alive](const service_discovery::TopologyNodeSnapshot& snap) {
@@ -531,10 +750,202 @@ class V11MonitorEngine {
           IngestTopologySnapshot(snap);
         });
     if (ok) {
+      {
+        std::lock_guard<std::mutex> slk(schema_mtx_);
+        schema_rpc_backend_ = std::move(rpc_be);
+      }
       zenoh_attached_.store(true, std::memory_order_release);
       (void)beacon_.RequestRefresh();
     }
     return ok;
+  }
+
+  // Optionally attaches an RPC-capable backend solely for remote POD schema
+  // discovery (useful when ZenohTopologyBeacon is not started).
+  void SetSchemaRpcBackend(transport::TransportBackendPtr backend) {
+    std::lock_guard<std::mutex> slk(schema_mtx_);
+    if (schema_stop_ || shutting_down_.load(std::memory_order_acquire)) {
+      return;
+    }
+    schema_rpc_backend_ = std::move(backend);
+  }
+
+  // Schedules an asynchronous (non-blocking) POD schema lookup across Tier 2
+  // (/dev/shm local cache) and Tier 3 (Zenoh RPC `/cyber/pod_schema/v1/<hash>`).
+  // Safe to call from TUI thread; never blocks on disk/network I/O.
+  bool RequestPodSchemaAsync(uint64_t type_hash, uint64_t layout_hash,
+                             uint32_t version = 0, uint32_t payload_size = 0) {
+    const SchemaQueryKey key =
+        MakeSchemaQueryKey(type_hash, layout_hash, version, payload_size);
+    AsyncSchemaSnapshot snap_state;
+    const bool pending = RequestPodSchemaAsyncInternal(key, &snap_state);
+    return pending || snap_state.state == AsyncSchemaState::kPending;
+  }
+
+  bool IsPodSchemaPending(uint64_t type_hash, uint64_t layout_hash) const {
+    if (type_hash == 0) return false;
+    std::lock_guard<std::mutex> slk(schema_mtx_);
+    for (const auto& key : schema_inflight_) {
+      if (key.type_hash == type_hash && key.layout_hash == layout_hash) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool IsPodSchemaPending(uint64_t type_hash, uint64_t layout_hash,
+                          uint32_t version) const {
+    return IsPodSchemaPending(type_hash, layout_hash, version, 0);
+  }
+
+  bool IsPodSchemaPending(uint64_t type_hash, uint64_t layout_hash,
+                          uint32_t version, uint32_t payload_size) const {
+    if (type_hash == 0) return false;
+    const SchemaQueryKey key =
+        MakeSchemaQueryKey(type_hash, layout_hash, version, payload_size);
+    std::lock_guard<std::mutex> slk(schema_mtx_);
+    return schema_inflight_.count(key) != 0;
+  }
+
+  // Non-blocking structured POD decode for TUI Detail View. Checks Tier 1
+  // in-memory registry immediately; if absent, triggers async Tier 2/3 fetch
+  // on the background worker and returns kSchemaPending / kSchemaNotFound.
+  void DecodePodDetail(const ChannelSnapshot& snap,
+                       const message::PodDecodeOptions& opts,
+                       message::DecodedPodMessage* out) {
+    if (out == nullptr) return;
+    *out = message::DecodedPodMessage{};
+    if (snap.preview_bytes.empty()) return;
+
+    message::PodWireHeader hdr{};
+    size_t avail = 0;
+    bool trunc = false;
+    if (!message::TryParsePodWireHeader(snap.preview_bytes.data(),
+                                        snap.preview_bytes.size(), &hdr, &avail,
+                                        &trunc)) {
+      out->status = message::PodDecodeStatus::kNotPod;
+      return;
+    }
+
+    if (hdr.reserved == message::kPodOpaqueLayoutHash) {
+      message::DecodePodPayload(snap.preview_bytes.data(),
+                                snap.preview_bytes.size(), nullptr, opts, out);
+      out->status = message::PodDecodeStatus::kSchemaNotFound;
+      out->status_detail =
+          "POD OPAQUE layout 0x" +
+          message::FormatPodHexU64(hdr.reserved) + " (type 0x" +
+          message::FormatPodHexU64(hdr.type_hash) + " v" +
+          std::to_string(hdr.version) +
+          "): non-reflectable frame -> raw hex fallback";
+      out->rows.clear();
+      out->current_values.clear();
+      return;
+    }
+
+    const auto ext_hdr_check = CheckExternalMemoryDescriptorHeader(hdr);
+    if (ext_hdr_check.match == ExternalMemoryHeaderMatch::kLayoutConflict) {
+      message::DecodePodPayload(snap.preview_bytes.data(),
+                                snap.preview_bytes.size(), nullptr, opts, out);
+      out->status = message::PodDecodeStatus::kLayoutConflict;
+      out->status_detail = ext_hdr_check.detail;
+      out->rows.clear();
+      return;
+    }
+
+    const SchemaQueryKey key = MakeSchemaQueryKey(
+        hdr.type_hash, hdr.reserved, hdr.version, hdr.payload_size);
+    auto* reg = message::PodSchemaRegistry::Instance();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      auto mem = reg->LookupInMemory(hdr.type_hash, hdr.reserved, hdr.version,
+                                     hdr.payload_size);
+      if (mem.status == message::PodSchemaLookupStatus::kFound) {
+        if (mem.schema.fields.empty()) {
+          message::DecodePodPayload(snap.preview_bytes.data(),
+                                    snap.preview_bytes.size(), &mem.schema,
+                                    opts, out);
+          out->status = message::PodDecodeStatus::kSchemaNotFound;
+          out->status_detail = "POD schema '" + mem.schema.name +
+                               "' has no usable field descriptions -> hex "
+                               "fallback";
+          out->rows.clear();
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> slk(schema_mtx_);
+          schema_results_.erase(key);
+        }
+        message::DecodePodPayload(snap.preview_bytes.data(),
+                                  snap.preview_bytes.size(), &mem.schema, opts,
+                                  out);
+        return;
+      }
+      if (mem.status == message::PodSchemaLookupStatus::kConflict) {
+        // If a publisher restarted with a newer layout_hash for the same
+        // type_hash, try once (subject to cooldown) to fetch the exact
+        // (type_hash, layout_hash) from Tier 2/3 before staying in conflict.
+        AsyncSchemaSnapshot async_state;
+        (void)RequestPodSchemaAsyncInternal(key, &async_state);
+        std::string detail = mem.conflict_detail;
+        if (async_state.state == AsyncSchemaState::kConflict &&
+            !async_state.detail.empty()) {
+          detail = async_state.detail;
+        }
+        message::DecodePodPayload(snap.preview_bytes.data(),
+                                  snap.preview_bytes.size(), nullptr, opts,
+                                  out);
+        out->status = message::PodDecodeStatus::kLayoutConflict;
+        out->rows.clear();
+        out->current_values.clear();
+        if (!detail.empty()) {
+          out->status_detail = detail;
+        } else {
+          out->status_detail =
+              "POD layout conflict for type 0x" +
+              message::FormatPodHexU64(hdr.type_hash) + " layout 0x" +
+              message::FormatPodHexU64(hdr.reserved);
+        }
+        return;
+      }
+
+      AsyncSchemaSnapshot async_state;
+      const bool pending = RequestPodSchemaAsyncInternal(key, &async_state);
+      if (async_state.state == AsyncSchemaState::kConflict) {
+        message::DecodePodPayload(snap.preview_bytes.data(),
+                                  snap.preview_bytes.size(), nullptr, opts,
+                                  out);
+        out->status = message::PodDecodeStatus::kLayoutConflict;
+        out->rows.clear();
+        out->status_detail =
+            !async_state.detail.empty()
+                ? async_state.detail
+                : ("POD layout conflict for type 0x" +
+                   message::FormatPodHexU64(hdr.type_hash) + " layout 0x" +
+                   message::FormatPodHexU64(hdr.reserved));
+        return;
+      }
+      if (async_state.state == AsyncSchemaState::kNotFound) {
+        message::DecodePodPayload(snap.preview_bytes.data(),
+                                  snap.preview_bytes.size(), nullptr, opts,
+                                  out);
+        if (!async_state.detail.empty()) {
+          out->status_detail = async_state.detail;
+        }
+        return;
+      }
+      if (pending || async_state.state == AsyncSchemaState::kPending) {
+        message::DecodePodPayload(snap.preview_bytes.data(),
+                                  snap.preview_bytes.size(), nullptr, opts,
+                                  out);
+        out->status = message::PodDecodeStatus::kSchemaPending;
+        out->status_detail = "Discovering POD schema for 0x" +
+                             message::FormatPodHexU64(hdr.type_hash) + "...";
+        return;
+      }
+      // No queued/cooldown state: the worker may have just cached a matching
+      // schema, so re-check the registry once before reporting missing.
+    }
+    message::DecodePodPayload(snap.preview_bytes.data(),
+                              snap.preview_bytes.size(), nullptr, opts, out);
   }
 
   bool RequestTopologyRefresh() const {
@@ -739,6 +1150,10 @@ class V11MonitorEngine {
         rt->last_msg_ns.store(0, std::memory_order_release);
         rt->last_sample_ns.store(0, std::memory_order_relaxed);
         rt->last_is_ext_mem.store(false, std::memory_order_relaxed);
+        rt->last_is_pod.store(false, std::memory_order_relaxed);
+        rt->last_pod_type_hash.store(0, std::memory_order_relaxed);
+        rt->last_pod_layout_hash.store(0, std::memory_order_relaxed);
+        rt->last_pod_version.store(0, std::memory_order_relaxed);
         kv.second->cached_hz = 0.0;
         kv.second->cached_bps = 0.0;
         kv.second->last_rate_calc_ns = now;
@@ -798,34 +1213,51 @@ class V11MonitorEngine {
     MonitorOverview ov;
     ov.max_active_subs = config_.max_active_subs;
 
-    std::lock_guard<std::mutex> lk(mtx_);
-    // Union of Zenoh and legacy DDS nodes avoids double-counting hybrid nodes.
-    std::unordered_set<std::string> unique_nodes;
-    unique_nodes.reserve(zenoh_nodes_.size() + dds_node_refs_.size());
-    for (const auto& kv : zenoh_nodes_) unique_nodes.insert(kv.first);
-    for (const auto& kv : dds_node_refs_) unique_nodes.insert(kv.first);
-    ov.total_nodes = unique_nodes.size();
-    ov.total_channels = channels_.size();
+    std::vector<SchemaQueryTask> pending_schemas;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      // Union of Zenoh and legacy DDS nodes avoids double-counting hybrid nodes.
+      std::unordered_set<std::string> unique_nodes;
+      unique_nodes.reserve(zenoh_nodes_.size() + dds_node_refs_.size());
+      for (const auto& kv : zenoh_nodes_) unique_nodes.insert(kv.first);
+      for (const auto& kv : dds_node_refs_) unique_nodes.insert(kv.first);
+      ov.total_nodes = unique_nodes.size();
+      ov.total_channels = channels_.size();
 
-    for (auto& kv : channels_) {
-      const auto& entry = kv.second;
-      if (entry->reader != nullptr) {
-        ++ov.active_subs;
-        if (entry->pinned) ++ov.pinned_subs;
+      for (auto& kv : channels_) {
+        const auto& entry = kv.second;
+        if (entry->reader != nullptr) {
+          ++ov.active_subs;
+          if (entry->pinned) ++ov.pinned_subs;
+        }
+
+        auto snap = BuildChannelSnapshotLocked(*entry, now_ns);
+        if (snap.payload_kind == PayloadKind::kPod &&
+            snap.message_type.empty() && snap.pod_type_hash != 0 &&
+            snap.pod_layout_hash != message::kPodOpaqueLayoutHash) {
+          pending_schemas.push_back(SchemaQueryTask{
+              snap.pod_type_hash, snap.pod_layout_hash, snap.pod_version, 0,
+              MakeSchemaQueryKey(snap.pod_type_hash, snap.pod_layout_hash,
+                                 snap.pod_version, 0)});
+        }
+
+        if (!filter_lower.empty()) {
+          const bool match =
+              detail::ToLowerAscii(snap.channel_name).find(filter_lower) !=
+                  std::string::npos ||
+              detail::ToLowerAscii(snap.backend).find(filter_lower) !=
+                  std::string::npos ||
+              detail::ToLowerAscii(snap.message_type).find(filter_lower) !=
+                  std::string::npos;
+          if (!match) continue;
+        }
+
+        ov.channels.push_back(std::move(snap));
       }
-
-      if (!filter_lower.empty()) {
-        const bool match =
-            detail::ToLowerAscii(entry->channel_name).find(filter_lower) !=
-                std::string::npos ||
-            detail::ToLowerAscii(entry->backend).find(filter_lower) !=
-                std::string::npos ||
-            detail::ToLowerAscii(entry->message_type).find(filter_lower) !=
-                std::string::npos;
-        if (!match) continue;
-      }
-
-      ov.channels.push_back(BuildChannelSnapshotLocked(*entry, now_ns));
+    }
+    for (const auto& task : pending_schemas) {
+      (void)RequestPodSchemaAsync(task.type_hash, task.layout_hash,
+                                  task.version, task.payload_size);
     }
 
     std::sort(ov.channels.begin(), ov.channels.end(),
@@ -883,6 +1315,24 @@ class V11MonitorEngine {
     shutting_down_.store(true, std::memory_order_release);
     alive_flag_->store(false, std::memory_order_release);
     zenoh_attached_.store(false, std::memory_order_release);
+    // Stop async POD schema resolver before releasing backend references.
+    std::thread schema_worker_to_join;
+    {
+      std::lock_guard<std::mutex> slk(schema_mtx_);
+      schema_stop_ = true;
+      schema_queue_.clear();
+      schema_inflight_.clear();
+      schema_results_.clear();
+      schema_rpc_backend_.reset();
+      if (schema_worker_.joinable()) {
+        schema_worker_to_join = std::move(schema_worker_);
+      }
+    }
+    schema_cv_.notify_all();
+    if (schema_worker_to_join.joinable() &&
+        schema_worker_to_join.get_id() != std::this_thread::get_id()) {
+      schema_worker_to_join.join();
+    }
     // Stop unconditionally so any partially-started beacon callback is drained.
     beacon_.Stop();
 
@@ -934,6 +1384,10 @@ class V11MonitorEngine {
     std::atomic<uint64_t> last_sample_ns{0};
     std::atomic<bool> paused{false};
     std::atomic<bool> last_is_ext_mem{false};
+    std::atomic<bool> last_is_pod{false};
+    std::atomic<uint64_t> last_pod_type_hash{0};
+    std::atomic<uint64_t> last_pod_layout_hash{0};
+    std::atomic<uint32_t> last_pod_version{0};
 
     mutable std::mutex preview_mtx;
     std::string preview_bytes;
@@ -1152,6 +1606,20 @@ class V11MonitorEngine {
     return true;
   }
 
+  // Helper used by both hot-path callbacks to classify an ExternalMemory-
+  // Descriptor frame with the unified preview/full-frame decision.
+  static bool TryClassifyExternalMemoryPayload(
+      const char* data, size_t captured_size, uint64_t original_size,
+      apollo::cyber::message::ExternalMemoryDescriptor* out) {
+    if (out == nullptr || data == nullptr) return false;
+    const auto result = DecodeExternalMemoryPreview(
+        std::string_view(data, captured_size), original_size,
+        static_cast<uint64_t>(captured_size) < original_size);
+    if (!result.decoded) return false;
+    *out = result.desc;
+    return true;
+  }
+
   // Decodes a sampled Zenoh preview envelope and folds its delta counters
   // into the channel runtime. Malformed envelopes are rejected untouched.
   static void OnPreviewMessageHotPath(const std::shared_ptr<ChannelRuntime>& rt,
@@ -1174,14 +1642,36 @@ class V11MonitorEngine {
     rt->last_msg_size.store(orig_size, std::memory_order_relaxed);
 
     bool is_ext_mem = false;
-    if (prefix.size() == orig_size &&
-        orig_size == sizeof(apollo::cyber::message::ExternalMemoryDescriptor)) {
+    bool is_pod = false;
+    uint64_t pod_type_hash = 0;
+    uint64_t pod_layout_hash = 0;
+    uint32_t pod_version = 0;
+    apollo::cyber::message::PodWireHeader pod_hdr{};
+    size_t pod_avail = 0;
+    bool pod_trunc = false;
+    if (apollo::cyber::message::TryParsePodWireHeader(
+            prefix.data(), prefix.size(), &pod_hdr, &pod_avail, &pod_trunc)) {
       apollo::cyber::message::ExternalMemoryDescriptor desc{};
-      if (TryDecodeExternalMemoryDescriptor(std::string(prefix), &desc)) {
-        is_ext_mem = true;
+      is_ext_mem = TryClassifyExternalMemoryPayload(
+          prefix.data(), prefix.size(), orig_size, &desc);
+      if (!is_ext_mem) {
+        is_pod = true;
+        pod_type_hash = pod_hdr.type_hash;
+        pod_layout_hash = pod_hdr.reserved;
+        pod_version = pod_hdr.version;
       }
+    } else {
+      apollo::cyber::message::ExternalMemoryDescriptor desc{};
+      is_ext_mem = TryClassifyExternalMemoryPayload(
+          prefix.data(), prefix.size(), orig_size, &desc);
     }
     rt->last_is_ext_mem.store(is_ext_mem, std::memory_order_relaxed);
+    rt->last_is_pod.store(is_pod, std::memory_order_relaxed);
+    if (is_pod) {
+      rt->last_pod_type_hash.store(pod_type_hash, std::memory_order_relaxed);
+      rt->last_pod_layout_hash.store(pod_layout_hash, std::memory_order_relaxed);
+      rt->last_pod_version.store(pod_version, std::memory_order_relaxed);
+    }
     rt->last_msg_ns.store(now_ns, std::memory_order_release);
 
     if (!TryBeginSample(rt, now_ns, sample_interval_ns) ||
@@ -1213,12 +1703,36 @@ class V11MonitorEngine {
     rt->last_msg_size.store(sz, std::memory_order_relaxed);
 
     bool is_ext_mem = false;
-    if (payload.size() ==
-        sizeof(apollo::cyber::message::ExternalMemoryDescriptor)) {
+    bool is_pod = false;
+    uint64_t pod_type_hash = 0;
+    uint64_t pod_layout_hash = 0;
+    uint32_t pod_version = 0;
+    apollo::cyber::message::PodWireHeader pod_hdr{};
+    size_t pod_avail = 0;
+    bool pod_trunc = false;
+    if (apollo::cyber::message::TryParsePodWireHeader(
+            payload.data(), payload.size(), &pod_hdr, &pod_avail, &pod_trunc)) {
       apollo::cyber::message::ExternalMemoryDescriptor desc{};
-      is_ext_mem = TryDecodeExternalMemoryDescriptor(payload, &desc);
+      is_ext_mem = TryClassifyExternalMemoryPayload(
+          payload.data(), payload.size(), sz, &desc);
+      if (!is_ext_mem) {
+        is_pod = true;
+        pod_type_hash = pod_hdr.type_hash;
+        pod_layout_hash = pod_hdr.reserved;
+        pod_version = pod_hdr.version;
+      }
+    } else {
+      apollo::cyber::message::ExternalMemoryDescriptor desc{};
+      is_ext_mem = TryClassifyExternalMemoryPayload(
+          payload.data(), payload.size(), sz, &desc);
     }
     rt->last_is_ext_mem.store(is_ext_mem, std::memory_order_relaxed);
+    rt->last_is_pod.store(is_pod, std::memory_order_relaxed);
+    if (is_pod) {
+      rt->last_pod_type_hash.store(pod_type_hash, std::memory_order_relaxed);
+      rt->last_pod_layout_hash.store(pod_layout_hash, std::memory_order_relaxed);
+      rt->last_pod_version.store(pod_version, std::memory_order_relaxed);
+    }
     rt->last_msg_ns.store(now_ns, std::memory_order_release);
 
     if (!TryBeginSample(rt, now_ns, sample_interval_ns) ||
@@ -1252,6 +1766,23 @@ class V11MonitorEngine {
     snap.throttled_msgs = rt->throttled_msgs.load(std::memory_order_relaxed);
     snap.last_msg_size = rt->last_msg_size.load(std::memory_order_relaxed);
     const bool is_ext_mem = rt->last_is_ext_mem.load(std::memory_order_relaxed);
+    const bool is_pod = rt->last_is_pod.load(std::memory_order_relaxed);
+    if (is_pod) {
+      snap.pod_type_hash =
+          rt->last_pod_type_hash.load(std::memory_order_relaxed);
+      snap.pod_layout_hash =
+          rt->last_pod_layout_hash.load(std::memory_order_relaxed);
+      snap.pod_version = rt->last_pod_version.load(std::memory_order_relaxed);
+      if (snap.message_type.empty() && snap.pod_type_hash != 0 &&
+          snap.pod_layout_hash != message::kPodOpaqueLayoutHash) {
+        const auto mem = message::PodSchemaRegistry::Instance()->LookupInMemory(
+            snap.pod_type_hash, snap.pod_layout_hash, snap.pod_version, 0);
+        if (mem.status == message::PodSchemaLookupStatus::kFound ||
+            mem.status == message::PodSchemaLookupStatus::kConflict) {
+          snap.message_type = mem.schema.name;
+        }
+      }
+    }
 
     // Update windowed Hz & bandwidth every >= 500 ms (safe against dt == 0).
     if (now_ns > entry.last_rate_calc_ns) {
@@ -1284,15 +1815,250 @@ class V11MonitorEngine {
 
     if (snap.total_msgs == 0) {
       snap.payload_kind = PayloadKind::kNone;
-    } else if (!snap.message_type.empty()) {
-      snap.payload_kind = PayloadKind::kProtobuf;
     } else if (is_ext_mem) {
       snap.payload_kind = PayloadKind::kExternalMemory;
+    } else if (is_pod) {
+      snap.payload_kind = PayloadKind::kPod;
+    } else if (!snap.message_type.empty()) {
+      snap.payload_kind = PayloadKind::kProtobuf;
     } else {
       snap.payload_kind = PayloadKind::kPodOrBinary;
     }
 
     return snap;
+  }
+
+  struct SchemaQueryKey {
+    uint64_t type_hash = 0;
+    uint64_t layout_hash = 0;
+    uint32_t version = 0;
+    uint32_t payload_size = 0;
+    bool operator==(const SchemaQueryKey& o) const noexcept {
+      return type_hash == o.type_hash && layout_hash == o.layout_hash &&
+             version == o.version && payload_size == o.payload_size;
+    }
+  };
+
+  struct SchemaQueryKeyHash {
+    size_t operator()(const SchemaQueryKey& k) const noexcept {
+      auto mix = [](uint64_t x) {
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return x;
+      };
+      uint64_t h = mix(k.type_hash);
+      h ^= mix(k.layout_hash + 0x9e3779b97f4a7c15ULL);
+      h ^= mix((static_cast<uint64_t>(k.version) << 32) | k.payload_size);
+      return static_cast<size_t>(h);
+    }
+  };
+
+  enum class AsyncSchemaState : uint8_t {
+    kNone = 0,
+    kPending = 1,
+    kConflict = 2,
+    kNotFound = 3,
+  };
+
+  struct AsyncSchemaSnapshot {
+    AsyncSchemaState state = AsyncSchemaState::kNone;
+    std::string detail;
+  };
+
+  struct SchemaAsyncResult {
+    message::PodSchemaLookupStatus status =
+        message::PodSchemaLookupStatus::kNotFound;
+    std::string conflict_detail;
+    uint64_t expires_ns = 0;
+  };
+
+  struct SchemaQueryTask {
+    uint64_t type_hash = 0;
+    uint64_t layout_hash = 0;
+    uint32_t version = 0;
+    uint32_t payload_size = 0;
+    SchemaQueryKey key;
+  };
+
+  static SchemaQueryKey MakeSchemaQueryKey(uint64_t type_hash,
+                                           uint64_t layout_hash,
+                                           uint32_t version,
+                                           uint32_t payload_size) noexcept {
+    return SchemaQueryKey{type_hash, layout_hash, version, payload_size};
+  }
+
+  void PruneSchemaResultsLocked(uint64_t now_ns) {
+    for (auto it = schema_results_.begin(); it != schema_results_.end();) {
+      if (now_ns >= it->second.expires_ns) {
+        it = schema_results_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (schema_results_.size() >= 1024) {
+      auto oldest = schema_results_.begin();
+      for (auto it = schema_results_.begin(); it != schema_results_.end();
+           ++it) {
+        if (it->second.expires_ns < oldest->second.expires_ns) oldest = it;
+      }
+      if (oldest == schema_results_.end()) break;
+      schema_results_.erase(oldest);
+    }
+  }
+
+  // Single lock-protected decision point for memoized conflict/notfound
+  // results, in-flight dedup and queue admission (exact key includes layout,
+  // version and payload size so overview size-0 tasks cannot block detail).
+  bool RequestPodSchemaAsyncInternal(const SchemaQueryKey& key,
+                                     AsyncSchemaSnapshot* out) {
+    if (out != nullptr) *out = AsyncSchemaSnapshot{};
+    if (key.type_hash == 0 ||
+        key.layout_hash == message::kPodOpaqueLayoutHash ||
+        shutting_down_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto* reg = message::PodSchemaRegistry::Instance();
+    const auto mem = reg->LookupInMemory(key.type_hash, key.layout_hash,
+                                         key.version, key.payload_size);
+    if (mem.status == message::PodSchemaLookupStatus::kFound) {
+      std::lock_guard<std::mutex> slk(schema_mtx_);
+      schema_results_.erase(key);
+      return false;
+    }
+
+    const uint64_t now_ns = detail::NowMonoNs();
+    std::lock_guard<std::mutex> slk(schema_mtx_);
+    if (schema_stop_ || shutting_down_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto rit = schema_results_.find(key);
+    if (rit != schema_results_.end()) {
+      if (now_ns < rit->second.expires_ns) {
+        if (out != nullptr) {
+          out->detail = rit->second.conflict_detail;
+          if (rit->second.status == message::PodSchemaLookupStatus::kConflict) {
+            out->state = AsyncSchemaState::kConflict;
+          } else if (rit->second.status ==
+                     message::PodSchemaLookupStatus::kNotFound) {
+            out->state = AsyncSchemaState::kNotFound;
+          }
+        }
+        return false;
+      }
+      schema_results_.erase(rit);
+    }
+    if (schema_inflight_.count(key) != 0) {
+      if (out != nullptr) out->state = AsyncSchemaState::kPending;
+      return true;
+    }
+    if (schema_queue_.size() >= 128) {
+      if (key.payload_size == 0) return false;
+      bool evicted_overview = false;
+      for (auto it = schema_queue_.begin(); it != schema_queue_.end(); ++it) {
+        if (it->key.payload_size == 0) {
+          schema_inflight_.erase(it->key);
+          schema_queue_.erase(it);
+          evicted_overview = true;
+          break;
+        }
+      }
+      if (!evicted_overview) return false;
+    }
+    if (schema_results_.size() >= 1024) PruneSchemaResultsLocked(now_ns);
+    schema_inflight_.insert(key);
+    SchemaQueryTask task{key.type_hash,         key.layout_hash,
+                         key.version,           key.payload_size,
+                         key};
+    if (key.payload_size != 0) {
+      schema_queue_.push_front(std::move(task));
+    } else {
+      schema_queue_.push_back(std::move(task));
+    }
+    if (!schema_worker_.joinable()) {
+      schema_worker_ = std::thread([this]() { SchemaWorkerLoop(); });
+    }
+    schema_cv_.notify_one();
+    if (out != nullptr) out->state = AsyncSchemaState::kPending;
+    return true;
+  }
+
+  void SchemaWorkerLoop() {
+    while (true) {
+      SchemaQueryTask task;
+      transport::TransportBackendPtr rpc_be;
+      {
+        std::unique_lock<std::mutex> lk(schema_mtx_);
+        schema_cv_.wait(
+            lk, [this]() { return schema_stop_ || !schema_queue_.empty(); });
+        if (schema_stop_) return;
+        task = schema_queue_.front();
+        schema_queue_.pop_front();
+        rpc_be = schema_rpc_backend_;
+      }
+
+      auto* reg = message::PodSchemaRegistry::Instance();
+      auto res = reg->LookupLocalFile(task.type_hash, task.layout_hash,
+                                      task.version, task.payload_size);
+      if (res.status != message::PodSchemaLookupStatus::kFound) {
+        if (rpc_be != nullptr && rpc_be->SupportsRpc()) {
+          auto remote_res = reg->QueryRemote(
+              rpc_be, task.type_hash, task.layout_hash, task.version,
+              task.payload_size, /*timeout_ms=*/500);
+          if (remote_res.status != message::PodSchemaLookupStatus::kNotFound) {
+            res = std::move(remote_res);
+          }
+        }
+        if (res.status != message::PodSchemaLookupStatus::kFound) {
+          auto* tr = transport::TransportRegistry::Instance();
+          if (tr != nullptr) {
+            for (const auto& name : tr->ListBackends()) {
+              auto be = tr->GetBackend(name);
+              if (be != nullptr && be->SupportsRpc() &&
+                  (rpc_be == nullptr ||
+                   be->backend_id() != rpc_be->backend_id())) {
+                auto remote_res = reg->QueryRemote(
+                    be, task.type_hash, task.layout_hash, task.version,
+                    task.payload_size, /*timeout_ms=*/500);
+                if (remote_res.status !=
+                    message::PodSchemaLookupStatus::kNotFound) {
+                  res = std::move(remote_res);
+                }
+                if (res.status == message::PodSchemaLookupStatus::kFound) {
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      std::lock_guard<std::mutex> lk(schema_mtx_);
+      schema_inflight_.erase(task.key);
+      if (res.status == message::PodSchemaLookupStatus::kFound) {
+        schema_results_.erase(task.key);
+      } else {
+        // Preserve unresolved conflict detail (disk/RPC) or not-found status
+        // under the exact request key until retry/expiry; never cache another
+        // layout as a valid schema. Bounded to 1024 entries.
+        const uint64_t now_ns = detail::NowMonoNs();
+        PruneSchemaResultsLocked(now_ns);
+        SchemaAsyncResult memo;
+        memo.status = res.status;
+        memo.conflict_detail = std::move(res.conflict_detail);
+        if (memo.conflict_detail.empty() &&
+            res.status == message::PodSchemaLookupStatus::kConflict) {
+          memo.conflict_detail = "POD layout conflict for type 0x" +
+                                 message::FormatPodHexU64(task.type_hash) +
+                                 " layout 0x" +
+                                 message::FormatPodHexU64(task.layout_hash);
+        }
+        memo.expires_ns = now_ns + 2000000000ULL;
+        schema_results_[task.key] = std::move(memo);
+      }
+    }
   }
 
   MonitorConfig config_;
@@ -1310,6 +2076,17 @@ class V11MonitorEngine {
       zenoh_nodes_;
   std::unordered_map<std::string, size_t> dds_node_refs_;
 
+  mutable std::mutex schema_mtx_;
+  std::condition_variable schema_cv_;
+  bool schema_stop_ = false;
+  std::deque<SchemaQueryTask> schema_queue_;
+  std::unordered_set<SchemaQueryKey, SchemaQueryKeyHash> schema_inflight_;
+  mutable std::unordered_map<SchemaQueryKey, SchemaAsyncResult,
+                             SchemaQueryKeyHash>
+      schema_results_;
+  transport::TransportBackendPtr schema_rpc_backend_;
+  std::thread schema_worker_;
+
   // Declared LAST so its destructor runs FIRST, stopping callbacks before any
   // mutex or container is destroyed.
   service_discovery::ZenohTopologyBeacon beacon_;
@@ -1319,4 +2096,4 @@ class V11MonitorEngine {
 }  // namespace cyber
 }  // namespace apollo
 
-#endif  // CYBER_TOOLS_CYBER_MONITOR_V11_MONITOR_ENGINE_H_
+#endif  // CYBER_TOOLS_CYBER_MONITOR_MONITOR_ENGINE_H_

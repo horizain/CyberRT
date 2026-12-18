@@ -66,6 +66,9 @@ bool IntraWriter<MessageT>::Init() {
         BlockerAttr(this->role_attr_.channel_name()));
     this->init_ = true;
   }
+  if constexpr (message::IsPodMessageV<MessageT>) {
+    message::RegisterPodTypeSchema<MessageT>(nullptr);
+  }
   return true;
 }
 

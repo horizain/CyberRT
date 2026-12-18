@@ -14,8 +14,8 @@
  * limitations under the License.
  *****************************************************************************/
 
-#ifndef CYBER_STATISTICS_V11_METRICS_EXPORTER_H_
-#define CYBER_STATISTICS_V11_METRICS_EXPORTER_H_
+#ifndef CYBER_STATISTICS_METRICS_EXPORTER_H_
+#define CYBER_STATISTICS_METRICS_EXPORTER_H_
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -48,9 +48,9 @@
 
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/statistics/metrics.h"
-#include "cyber/sysmo/v11_watchdog.h"
+#include "cyber/sysmo/watchdog.h"
 #include "cyber/time/time_sync.h"
-#include "cyber/time/v11_clock_sync.h"
+#include "cyber/time/clock_sync.h"
 #include "cyber/transport/security/security_policy.h"
 
 namespace apollo {
@@ -1191,4 +1191,4 @@ class V11MetricsExporter {
 }  // namespace cyber
 }  // namespace apollo
 
-#endif  // CYBER_STATISTICS_V11_METRICS_EXPORTER_H_
+#endif  // CYBER_STATISTICS_METRICS_EXPORTER_H_

@@ -36,7 +36,7 @@ CyberRT v11 基于 Apollo CyberRT v10.0.0 演进，在保持核心 API 兼容的
   - **QoS 契约（ABI v4）**：`QosReliability`、`QosDurability`（`kTransientLocal` 锁存）、`depth` 与 `deadline_ms`/`liveliness_lease_ms` 透传；
   - **生命周期与看门狗**：`LifecycleNode` 状态机、`V11Watchdog` 故障检测/退避重启与 `cyber_v11_ctl`（`lifecycle` / `health watch` / `security check`）；
   - **安全与可观测性**：`SecurityPolicy`（Topic/RPC/Parameter ACL + Zenoh TLS/mTLS）与 `V11MetricsExporter`（`/metrics`、`/healthz`、`/topology`）；
-  - **时钟与多传感器融合**：`ClockPublisher` / `ClockSubscriber`（`cyber/time/v11_clock_sync.h` + `cyber_recorder play --clock`）与 C++20 `ExactTimeSynchronizer` / `ApproximateTimeSynchronizer`；
+  - **时钟与多传感器融合**：`ClockPublisher` / `ClockSubscriber`（`cyber/time/clock_sync.h` + `cyber_recorder play --clock`）与 C++20 `ExactTimeSynchronizer` / `ApproximateTimeSynchronizer`；
   - **标准安装与互操作**：完整 `cmake --install` + `find_package(CyberRT)` 下游消费验证，以及 Foxglove 兼容递归 `FileDescriptorSet` 导出（详见 [V11 运维手册](docs/V11_OPERATIONS_GUIDE.md) 与 [CHANGELOG](CHANGELOG.md)）。
 
 ---

@@ -40,7 +40,7 @@
 #include "cyber/proto/unit_test.pb.h"
 #include "cyber/record/mcap_writer.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
-#include "cyber/tools/cyber_recorder/v11_mcap_engine.h"
+#include "cyber/tools/cyber_recorder/mcap_engine.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {

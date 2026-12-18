@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -42,9 +43,22 @@
 #include "cyber/node/node.h"
 #include "cyber/proto/topology_change.pb.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
-#include "cyber/tools/cyber_monitor/v11_monitor_engine.h"
+#include "cyber/tools/cyber_monitor/monitor_engine.h"
 #include "cyber/transport/backend/monitor_preview.h"
 #include "cyber/transport/backend/transport_backend.h"
+
+namespace apollo {
+namespace cyber {
+namespace tools {
+struct MonitorOpaquePod {
+  uint32_t tag;
+  uint32_t value;
+};
+}  // namespace tools
+}  // namespace cyber
+}  // namespace apollo
+CYBER_DISABLE_POD_AUTO_REFLECT(apollo::cyber::tools::MonitorOpaquePod)
+CYBER_DEFINE_POD_MESSAGE(apollo::cyber::tools::MonitorOpaquePod, 1)
 
 namespace apollo {
 namespace cyber {
@@ -1091,6 +1105,362 @@ TEST(CyberV11MonitorTest, SampledPreviewUiLabelsAndTruncation) {
   EXPECT_NE(full_joined.find("Sampled Zenoh preview"), std::string::npos)
       << full_joined;
   EXPECT_NE(full_joined.find("approximate"), std::string::npos) << full_joined;
+}
+
+class CountingRpcBackendForMonitor : public transport::ITransportBackend {
+ public:
+  std::string Name() const override { return "counting_rpc_monitor"; }
+  bool Init(const std::string&) override { return true; }
+  void Shutdown() override {}
+  bool Publish(const std::string&, const void*, size_t,
+               const transport::MessageInfo&) override {
+    return true;
+  }
+  bool Subscribe(const std::string&, transport::RawMessageCallback) override {
+    return true;
+  }
+  void Unsubscribe(const std::string&) override {}
+  bool SupportsRpc() const override { return true; }
+  bool CallService(const std::string&, const void*, size_t, uint64_t,
+                   std::string*) override {
+    call_count_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  size_t CallCount() const {
+    return call_count_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<size_t> call_count_{0};
+};
+
+std::string MonitorPodWireMagicHexBytes() {
+  message::PodWireHeader hdr{};
+  hdr.magic = message::kPodWireMagic;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(&hdr);
+  std::string out;
+  char hex[4];
+  for (size_t i = 0; i < sizeof(hdr.magic); ++i) {
+    if (i != 0) out += ' ';
+    std::snprintf(hex, sizeof(hex), "%02x", static_cast<unsigned>(bytes[i]));
+    out += hex;
+  }
+  return out;
+}
+
+TEST(CyberV11MonitorTest, ExternalMemoryPreviewPaddingTruncationUnified) {
+  namespace mp = transport::monitor_preview;
+  auto* reg = message::PodSchemaRegistry::Instance();
+  reg->ClearForTest();
+
+  message::ExternalMemoryDescriptor d{};
+  d.kind = static_cast<uint32_t>(message::ExternalMemoryKind::kDmaBufFd);
+  d.format = static_cast<uint32_t>(message::PixelOrTensorFormat::kNv12);
+  d.width = 1920;
+  d.height = 1080;
+  d.num_planes = 1;
+  d.byte_size = 3110400;
+  d.fd_token = 999;
+  d.producer_pid = 123;
+  d.plane_offsets[0] = 0;
+  d.plane_strides[0] = 1920;
+
+  alignas(64) uint8_t wire_buf[message::PodWireAllocSize<
+      message::ExternalMemoryDescriptor>()] = {};
+  ASSERT_EQ(sizeof(wire_buf), 287u);
+  ASSERT_TRUE(message::WritePodInBuffer<message::ExternalMemoryDescriptor>(
+      wire_buf, sizeof(wire_buf), d));
+  std::string wire(reinterpret_cast<const char*>(wire_buf), sizeof(wire_buf));
+  message::PodWireHeader hdr{};
+  std::memcpy(&hdr, wire.data(), sizeof(hdr));
+  EXPECT_EQ(hdr.payload_offset, 64u);
+  EXPECT_EQ(hdr.payload_size, 192u);
+  ASSERT_EQ(hdr.payload_offset + hdr.payload_size, 256u);
+
+  MonitorConfig cfg;
+  cfg.zenoh_preview = true;
+  cfg.sample_interval_ms = 10;
+  V11MonitorEngine engine(cfg);
+  ChannelSnapshot snap;
+
+  // 287-byte frame truncated to 256 bytes still contains the full 192-byte
+  // descriptor payload; only trailing alignment padding is missing.
+  const std::string prefix256 = wire.substr(0, 256);
+  const std::string prefix255 = wire.substr(0, 255);
+  engine.InjectPreviewEnvelopeForTest(
+      "/ext/pad256", mp::Encode(wire.size(), 1ULL, wire.size(), prefix256));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/pad256", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kExternalMemory);
+  EXPECT_TRUE(snap.preview_truncated);
+  EXPECT_EQ(snap.preview_orig_size, wire.size());
+  EXPECT_EQ(snap.preview_bytes.size(), 256u);
+  snap.subscribed = true;
+  auto lines = DecodePayloadPreviewLines(snap);
+  std::string joined;
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_NE(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+  EXPECT_NE(joined.find("DMA_BUF_FD"), std::string::npos) << joined;
+  EXPECT_NE(joined.find("1920 x 1080"), std::string::npos) << joined;
+  EXPECT_NE(joined.find("truncated"), std::string::npos) << joined;
+
+  message::ExternalMemoryDescriptor decoded_desc{};
+  EXPECT_TRUE(
+      TryDecodeExternalMemoryDescriptor(prefix256, &decoded_desc));
+  EXPECT_EQ(decoded_desc.width, 1920u);
+  decoded_desc = message::ExternalMemoryDescriptor{};
+  EXPECT_FALSE(
+      TryDecodeExternalMemoryDescriptor(prefix255, &decoded_desc));
+
+  // 255 bytes cuts into the descriptor payload -> must fail special decode.
+  engine.InjectPreviewEnvelopeForTest(
+      "/ext/pad255", mp::Encode(wire.size(), 1ULL, wire.size(), prefix255));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/pad255", &snap));
+  EXPECT_NE(snap.payload_kind, PayloadKind::kExternalMemory);
+  EXPECT_TRUE(snap.preview_truncated);
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_EQ(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+
+  // With the descriptor schema registered, 256 still uses the specialized
+  // summary while 255 stays on the normal (truncated) POD path.
+  const auto ext_schema =
+      message::BuildPodSchemaDesc<message::ExternalMemoryDescriptor>();
+  ASSERT_TRUE(reg->Register(ext_schema, false));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/pad256", &snap));
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_NE(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/pad255", &snap));
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_EQ(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+
+  // Bad nonzero layout fingerprint must be refused as a conflict.
+  std::string bad_wire = wire;
+  message::PodWireHeader bad_hdr = hdr;
+  bad_hdr.reserved ^= 0x55ULL;
+  ASSERT_NE(bad_hdr.reserved, 0u);
+  ASSERT_NE(bad_hdr.reserved, hdr.reserved);
+  std::memcpy(bad_wire.data(), &bad_hdr, sizeof(bad_hdr));
+  engine.InjectPreviewEnvelopeForTest(
+      "/ext/badfp",
+      mp::Encode(bad_wire.size(), 1ULL, bad_wire.size(),
+                 bad_wire.substr(0, 256)));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/badfp", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kPod);
+  EXPECT_EQ(snap.pod_layout_hash, bad_hdr.reserved);
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_NE(joined.find("POD LAYOUT CONFLICT"), std::string::npos) << joined;
+  EXPECT_EQ(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+
+  // Full framed frame decodes without a truncation marker.
+  engine.InjectPreviewEnvelopeForTest(
+      "/ext/full", mp::Encode(wire.size(), 1ULL, wire.size(), wire));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/full", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kExternalMemory);
+  EXPECT_FALSE(snap.preview_truncated);
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_NE(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+  EXPECT_EQ(joined.find("truncated"), std::string::npos) << joined;
+
+  // Headerless raw descriptor requires the complete 192-byte frame: a larger
+  // raw frame or a 192-byte capped preview must not masquerade as a descriptor.
+  const std::string raw_desc(reinterpret_cast<const char*>(&d), sizeof(d));
+  const std::string raw_trailing = raw_desc + std::string(64, 'X');
+  engine.InjectPreviewEnvelopeForTest(
+      "/ext/raw_trailing",
+      mp::Encode(raw_trailing.size(), 1ULL, raw_trailing.size(),
+                 raw_trailing));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/raw_trailing", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kPodOrBinary);
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_EQ(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+
+  const std::string raw_long = raw_desc + std::string(108, 'Y');
+  engine.InjectPreviewEnvelopeForTest(
+      "/ext/raw_capped",
+      mp::Encode(raw_long.size(), 1ULL, raw_long.size(), raw_desc));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/raw_capped", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kPodOrBinary);
+  EXPECT_TRUE(snap.preview_truncated);
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_EQ(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+
+  engine.InjectPreviewEnvelopeForTest(
+      "/ext/raw_full",
+      mp::Encode(raw_desc.size(), 1ULL, raw_desc.size(), raw_desc));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ext/raw_full", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kExternalMemory);
+  EXPECT_FALSE(snap.preview_truncated);
+  snap.subscribed = true;
+  lines = DecodePayloadPreviewLines(snap);
+  joined.clear();
+  for (const auto& l : lines) joined += l + "\n";
+  EXPECT_NE(joined.find("ExternalMemoryDescriptor (192 B zero-copy handle):"),
+            std::string::npos)
+      << joined;
+
+  engine.Shutdown();
+  reg->ClearForTest();
+}
+
+TEST(CyberV11MonitorTest, OpaquePodSkipsOldSchemaAndRpcButKeepsLegacyZero) {
+  auto* reg = message::PodSchemaRegistry::Instance();
+  reg->ClearForTest();
+
+  using OpaqueTraits = message::PodMessageTraits<
+      apollo::cyber::tools::MonitorOpaquePod>;
+  ASSERT_EQ(OpaqueTraits::kLayoutHash, 0u);
+
+  // Simulate an old reflected schema already registered for the same
+  // type_hash/version/size (legacy reserved == 0 frames previously matched it).
+  message::PodSchemaDesc old_schema;
+  old_schema.name = "LegacyOpaqueView";
+  old_schema.version = OpaqueTraits::kVersion;
+  old_schema.type_hash = OpaqueTraits::kTypeHash;
+  old_schema.size = sizeof(apollo::cyber::tools::MonitorOpaquePod);
+  old_schema.align = alignof(apollo::cyber::tools::MonitorOpaquePod);
+  message::PodFieldDesc tag_field;
+  tag_field.name = "legacy_tag";
+  tag_field.type = message::PodFieldType::kUInt32;
+  tag_field.type_name = "uint32";
+  tag_field.offset = 0;
+  tag_field.size = 4;
+  tag_field.elem_size = 4;
+  tag_field.align = 4;
+  message::PodFieldDesc value_field = tag_field;
+  value_field.name = "legacy_value";
+  value_field.offset = 4;
+  old_schema.fields = {tag_field, value_field};
+  old_schema.layout_hash = message::ComputePodSchemaLayoutHash(old_schema);
+  ASSERT_NE(old_schema.layout_hash, 0u);
+  ASSERT_NE(old_schema.layout_hash, message::kPodOpaqueLayoutHash);
+  ASSERT_TRUE(reg->Register(old_schema, false));
+
+  apollo::cyber::tools::MonitorOpaquePod sample{0x11223344u, 0x55667788u};
+  std::string wire(message::PodWireAllocSize<
+                       apollo::cyber::tools::MonitorOpaquePod>(),
+                   '\0');
+  ASSERT_TRUE(message::WritePodInBuffer<
+              apollo::cyber::tools::MonitorOpaquePod>(
+      reinterpret_cast<uint8_t*>(wire.data()), wire.size(), sample));
+  message::PodWireHeader hdr{};
+  std::memcpy(&hdr, wire.data(), sizeof(hdr));
+  ASSERT_EQ(hdr.type_hash, OpaqueTraits::kTypeHash);
+  ASSERT_EQ(hdr.reserved, message::kPodOpaqueLayoutHash);
+
+  auto rpc_be = std::make_shared<CountingRpcBackendForMonitor>();
+  V11MonitorEngine engine;
+  engine.SetSchemaRpcBackend(rpc_be);
+  engine.InjectMessageForTest("/pod/opaque", wire);
+
+  ChannelSnapshot snap;
+  ASSERT_TRUE(engine.BuildChannelDetail("/pod/opaque", &snap));
+  EXPECT_EQ(snap.payload_kind, PayloadKind::kPod);
+  EXPECT_EQ(snap.pod_type_hash, OpaqueTraits::kTypeHash);
+  EXPECT_EQ(snap.pod_layout_hash, message::kPodOpaqueLayoutHash);
+  EXPECT_TRUE(snap.message_type.empty());
+  EXPECT_FALSE(engine.IsPodSchemaPending(OpaqueTraits::kTypeHash,
+                                         message::kPodOpaqueLayoutHash));
+  EXPECT_FALSE(engine.RequestPodSchemaAsync(OpaqueTraits::kTypeHash,
+                                            message::kPodOpaqueLayoutHash, 1,
+                                            sizeof(sample)));
+
+  const auto ov = engine.BuildOverviewSnapshot("", ChannelSortMode::kName);
+  ASSERT_EQ(ov.channels.size(), 1u);
+  EXPECT_TRUE(ov.channels[0].message_type.empty());
+
+  snap.subscribed = true;
+  const auto lines = DecodePayloadPreviewLines(snap);
+  std::string joined;
+  for (const auto& l : lines) joined += l + "\n";
+  std::string lower = joined;
+  for (char& c : lower) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  EXPECT_NE(joined.find("OPAQUE"), std::string::npos) << joined;
+  EXPECT_NE(lower.find("opaque"), std::string::npos) << joined;
+  EXPECT_NE(joined.find(MonitorPodWireMagicHexBytes()), std::string::npos)
+      << joined;
+  EXPECT_NE(joined.find("44 33 22 11"), std::string::npos) << joined;
+  EXPECT_EQ(joined.find("LegacyOpaqueView"), std::string::npos) << joined;
+  EXPECT_EQ(joined.find("legacy_tag"), std::string::npos) << joined;
+
+  message::DecodedPodMessage decoded;
+  engine.DecodePodDetail(snap, message::PodDecodeOptions{}, &decoded);
+  EXPECT_EQ(decoded.status, message::PodDecodeStatus::kSchemaNotFound)
+      << decoded.status_detail;
+  EXPECT_EQ(decoded.layout_hash, message::kPodOpaqueLayoutHash);
+  EXPECT_TRUE(decoded.rows.empty());
+  EXPECT_TRUE(decoded.current_values.empty());
+  EXPECT_NE(decoded.status_detail.find("OPAQUE"), std::string::npos)
+      << decoded.status_detail;
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_EQ(rpc_be->CallCount(), 0u);
+
+  // Legacy reserved == 0 frames keep the previous schema cache behavior.
+  std::string legacy_wire = wire;
+  message::PodWireHeader legacy_hdr = hdr;
+  legacy_hdr.reserved = 0;
+  std::memcpy(legacy_wire.data(), &legacy_hdr, sizeof(legacy_hdr));
+  engine.InjectMessageForTest("/pod/legacy_zero", legacy_wire);
+  ChannelSnapshot legacy_snap;
+  ASSERT_TRUE(engine.BuildChannelDetail("/pod/legacy_zero", &legacy_snap));
+  EXPECT_EQ(legacy_snap.payload_kind, PayloadKind::kPod);
+  EXPECT_EQ(legacy_snap.pod_layout_hash, 0u);
+  EXPECT_EQ(legacy_snap.message_type, "LegacyOpaqueView");
+  legacy_snap.subscribed = true;
+  auto legacy_lines = DecodePayloadPreviewLines(legacy_snap);
+  joined.clear();
+  for (const auto& l : legacy_lines) joined += l + "\n";
+  EXPECT_EQ(joined.find("OPAQUE"), std::string::npos) << joined;
+
+  message::DecodedPodMessage legacy_decoded;
+  engine.DecodePodDetail(legacy_snap, message::PodDecodeOptions{},
+                         &legacy_decoded);
+  EXPECT_EQ(legacy_decoded.status, message::PodDecodeStatus::kOk)
+      << legacy_decoded.status_detail;
+  EXPECT_FALSE(legacy_decoded.layout_verified);
+  EXPECT_EQ(legacy_decoded.current_values.count("legacy_tag"), 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(rpc_be->CallCount(), 0u);
+
+  engine.Shutdown();
+  reg->ClearForTest();
 }
 
 }  // namespace

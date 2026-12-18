@@ -14,8 +14,8 @@
  * limitations under the License.
  *****************************************************************************/
 
-#ifndef CYBER_TIME_V11_CLOCK_SYNC_H_
-#define CYBER_TIME_V11_CLOCK_SYNC_H_
+#ifndef CYBER_TIME_CLOCK_SYNC_H_
+#define CYBER_TIME_CLOCK_SYNC_H_
 
 #include <unistd.h>
 
@@ -899,4 +899,4 @@ class ClockSubscriber {
 }  // namespace cyber
 }  // namespace apollo
 
-#endif  // CYBER_TIME_V11_CLOCK_SYNC_H_
+#endif  // CYBER_TIME_CLOCK_SYNC_H_

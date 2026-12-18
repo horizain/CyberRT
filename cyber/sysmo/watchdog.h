@@ -14,8 +14,8 @@
  * limitations under the License.
  *****************************************************************************/
 
-#ifndef CYBER_SYSMO_V11_WATCHDOG_H_
-#define CYBER_SYSMO_V11_WATCHDOG_H_
+#ifndef CYBER_SYSMO_WATCHDOG_H_
+#define CYBER_SYSMO_WATCHDOG_H_
 
 #include <algorithm>
 #include <atomic>
@@ -893,4 +893,4 @@ class V11Watchdog {
 }  // namespace cyber
 }  // namespace apollo
 
-#endif  // CYBER_SYSMO_V11_WATCHDOG_H_
+#endif  // CYBER_SYSMO_WATCHDOG_H_

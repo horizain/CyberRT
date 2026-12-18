@@ -320,6 +320,22 @@ if(CYBER_BUILD_TESTS)
     set_tests_properties(${TEST_NAME} PROPERTIES ENVIRONMENT "CYBER_PATH=${CMAKE_CURRENT_SOURCE_DIR}/cyber")
   endfunction()
 
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+     AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME cyber_pod_reflection_compile_budget
+      COMMAND bash -c "ulimit -Sv 1048576 && exec \"$@\"" bash
+              "${CMAKE_CXX_COMPILER}"
+              -std=c++20 -O2 -fsyntax-only
+              "-I${CMAKE_CURRENT_SOURCE_DIR}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/pod_reflection_compile_budget.cc"
+    )
+    set_tests_properties(cyber_pod_reflection_compile_budget PROPERTIES
+      TIMEOUT 120
+      LABELS "compile_budget"
+    )
+  endif()
+
   cyber_add_gtest(cyber_base_bounded_queue_test cyber/base/bounded_queue_test.cc)
   cyber_add_gtest(cyber_base_unbounded_queue_test cyber/base/unbounded_queue_test.cc)
   cyber_add_gtest(cyber_base_atomic_hash_map_test cyber/base/atomic_hash_map_test.cc)
@@ -412,6 +428,25 @@ if(CYBER_BUILD_TESTS)
     RESOURCE_LOCK cyber_plugins
     TIMEOUT 120
     LABELS "plugin;chaos"
+  )
+  cyber_add_gtest(cyber_pod_schema_test plugins/pod_schema_test.cc)
+  target_sources(cyber_pod_schema_test PRIVATE
+    plugins/pod_schema_lifecycle_test.cc
+    plugins/pod_decoder_regression_test.cc
+    plugins/pod_large_reflection_test.cc
+  )
+  add_dependencies(cyber_pod_schema_test cyber_transport_zenoh)
+  target_compile_definitions(cyber_pod_schema_test PRIVATE
+    CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
+  )
+  get_target_property(_cyber_pod_schema_zenoh_defs cyber_transport_zenoh COMPILE_DEFINITIONS)
+  if(_cyber_pod_schema_zenoh_defs AND _cyber_pod_schema_zenoh_defs MATCHES "(^|;)CYBER_HAS_ZENOHC(=1)?(;|$)")
+    target_compile_definitions(cyber_pod_schema_test PRIVATE CYBER_TEST_NATIVE_ZENOH=1)
+  endif()
+  set_tests_properties(cyber_pod_schema_test PROPERTIES
+    RESOURCE_LOCK cyber_plugins
+    TIMEOUT 180
+    LABELS "plugin"
   )
   cyber_add_gtest(cyber_pod_zero_deserialize_test plugins/pod_zero_deserialize_test.cc)
   add_dependencies(cyber_pod_zero_deserialize_test cyber_transport_zenoh cyber_transport_iceoryx2)

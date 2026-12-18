@@ -31,9 +31,9 @@
 
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/statistics/metrics.h"
-#include "cyber/statistics/v11_metrics_exporter.h"
-#include "cyber/sysmo/v11_watchdog.h"
-#include "cyber/time/v11_clock_sync.h"
+#include "cyber/statistics/metrics_exporter.h"
+#include "cyber/sysmo/watchdog.h"
+#include "cyber/time/clock_sync.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/security/security_policy.h"
 

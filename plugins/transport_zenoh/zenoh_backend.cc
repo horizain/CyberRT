@@ -84,6 +84,13 @@ std::string NormalizeZenohRpcKeyExpr(const std::string& service_name) {
   return "cyber/rpc/" + norm;
 }
 
+// POD schema RPCs are multi-publisher discovery queries: replicas must remain
+// addressable with target=ALL and must not shadow each other under
+// BEST_MATCHING's nearest-complete selection. Ordinary RPC keeps defaults.
+bool IsPodSchemaRpcKey(const std::string& normalized_rpc_key) {
+  return normalized_rpc_key.rfind("cyber/rpc/cyber/pod_schema/v1/", 0) == 0;
+}
+
 bool IsSplitOptionKey(const std::string& key) {
   return key == "bulk_listen" || key == "bulk_connect" ||
          key == "control_listen" || key == "control_connect" ||
@@ -1378,7 +1385,7 @@ class ZenohTransportBackend final : public ITransportBackend {
 
       z_queryable_options_t q_opts;
       z_queryable_options_default(&q_opts);
-      q_opts.complete = true;
+      q_opts.complete = !IsPodSchemaRpcKey(key);
       if (z_declare_queryable(z_loan(sessions_[kPrimaryLane]), &holder->queryable,
                               z_loan(ke),
                               z_move(closure), &q_opts) != Z_OK) {
@@ -1459,9 +1466,11 @@ class ZenohTransportBackend final : public ITransportBackend {
     z_fifo_channel_reply_new(&reply_cb, &reply_handler.handle, 4);
     reply_handler.valid = true;
 
+    const bool schema_rpc = IsPodSchemaRpcKey(key);
     z_get_options_t get_opts;
     z_get_options_default(&get_opts);
-    get_opts.target = Z_QUERY_TARGET_BEST_MATCHING;
+    get_opts.target = schema_rpc ? Z_QUERY_TARGET_ALL
+                                 : Z_QUERY_TARGET_BEST_MATCHING;
     get_opts.consolidation = z_query_consolidation_none();
     get_opts.is_express = express_;
     get_opts.timeout_ms = (timeout_ms == 0) ? 5000 : timeout_ms;
@@ -1551,7 +1560,7 @@ class ZenohTransportBackend final : public ITransportBackend {
           }
         }
       }
-      if (got_ok) {
+      if (got_ok && !schema_rpc) {
         break;
       }
     }

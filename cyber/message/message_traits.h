@@ -17,6 +17,7 @@
 #ifndef CYBER_MESSAGE_MESSAGE_TRAITS_H_
 #define CYBER_MESSAGE_MESSAGE_TRAITS_H_
 
+#include <cstdint>
 #include <string>
 #include <typeinfo>
 
@@ -76,12 +77,25 @@ std::string MessageType(const T& message) {
   return T::TypeName();
 }
 
+template <typename T>
+struct PodMessageTraits {
+  static constexpr bool enabled = false;
+  static constexpr uint32_t kVersion = 0;
+  static constexpr uint64_t kTypeHash = 0;
+  static constexpr uint64_t kLayoutHash = 0;
+  static constexpr const char* kName = "";
+};
+
 template <typename T,
           typename std::enable_if<
               !HasType<T>::value &&
                   !std::is_base_of<google::protobuf::Message, T>::value,
               bool>::type = 0>
 std::string MessageType(const T& message) {
+  (void)message;
+  if constexpr (PodMessageTraits<T>::enabled) {
+    return PodMessageTraits<T>::kName;
+  }
   return typeid(T).name();
 }
 
@@ -100,6 +114,9 @@ template <typename T,
                   !std::is_base_of<google::protobuf::Message, T>::value,
               bool>::type = 0>
 std::string MessageType() {
+  if constexpr (PodMessageTraits<T>::enabled) {
+    return PodMessageTraits<T>::kName;
+  }
   return typeid(T).name();
 }
 

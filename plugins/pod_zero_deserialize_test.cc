@@ -74,6 +74,23 @@ struct alignas(64) LargeHeapFallbackPod {
   uint8_t payload[8192];
 };
 
+// Same size/alignment/version but different layout: the anonymous union makes
+// OpaqueWiredPod non-reflectable while ReflectiveWiredPod has a layout hash.
+struct alignas(8) ReflectiveWiredPod {
+  uint8_t status;
+  uint8_t speed;
+  uint8_t mode;
+};
+
+struct alignas(8) OpaqueWiredPod {
+  uint8_t status;
+  union {
+    uint8_t speed;
+    uint16_t raw;
+  };
+  uint8_t mode;
+};
+
 namespace ns_a {
 struct SameNamePod {
   uint64_t v;
@@ -90,6 +107,8 @@ CYBER_DEFINE_POD_MESSAGE(TestImuPod, 1)
 CYBER_DEFINE_POD_MESSAGE(TestImuPodV2, 2)
 CYBER_DEFINE_POD_MESSAGE(CacheLineControlPod, 1)
 CYBER_DEFINE_POD_MESSAGE(LargeHeapFallbackPod, 1)
+CYBER_DEFINE_POD_MESSAGE(ReflectiveWiredPod, 1)
+CYBER_DEFINE_POD_MESSAGE(OpaqueWiredPod, 1)
 CYBER_DEFINE_POD_MESSAGE(ns_a::SameNamePod, 1)
 CYBER_DEFINE_POD_MESSAGE(ns_b::SameNamePod, 1)
 
@@ -442,6 +461,219 @@ TEST_F(PodZeroDeserializeTest, WireFormatAlignmentAndSchemaRejection) {
   auto bad_psize = mutate_hdr([](auto& h) { h.payload_size += 1; });
   EXPECT_FALSE(message::DispatchPodView<CacheLineControlPod>(
       bad_psize.data(), bad_psize.size(), noop));
+}
+
+TEST_F(PodZeroDeserializeTest,
+       OpaqueWireMarkerDispatchRejectsCrossLayoutAndKeepsLegacy) {
+  static_assert(message::IsPodMessageV<ReflectiveWiredPod>);
+  static_assert(message::IsPodMessageV<OpaqueWiredPod>);
+  static_assert(sizeof(ReflectiveWiredPod) == sizeof(OpaqueWiredPod));
+  static_assert(alignof(ReflectiveWiredPod) == alignof(OpaqueWiredPod));
+  static_assert(message::PodMessageTraits<ReflectiveWiredPod>::kVersion ==
+                message::PodMessageTraits<OpaqueWiredPod>::kVersion);
+  ASSERT_NE(message::PodMessageTraits<ReflectiveWiredPod>::kLayoutHash, 0u);
+  ASSERT_EQ(message::PodMessageTraits<OpaqueWiredPod>::kLayoutHash, 0u);
+
+  ReflectiveWiredPod known{};
+  known.status = 1;
+  known.speed = 42;
+  known.mode = 7;
+  OpaqueWiredPod opaque{};
+  opaque.status = 1;
+  opaque.speed = 42;
+  opaque.mode = 7;
+
+  std::vector<uint8_t> known_buf(
+      message::PodWireAllocSize<ReflectiveWiredPod>());
+  std::vector<uint8_t> known_init_buf = known_buf;
+  ASSERT_TRUE(message::WritePodInBuffer<ReflectiveWiredPod>(
+      known_buf.data(), known_buf.size(), known));
+  ASSERT_NE(message::InitPodInBuffer<ReflectiveWiredPod>(known_init_buf.data(),
+                                                          known_init_buf.size()),
+            nullptr);
+
+  std::vector<uint8_t> opaque_buf(
+      message::PodWireAllocSize<OpaqueWiredPod>());
+  std::vector<uint8_t> opaque_init_buf = opaque_buf;
+  ASSERT_TRUE(message::WritePodInBuffer<OpaqueWiredPod>(
+      opaque_buf.data(), opaque_buf.size(), opaque));
+  ASSERT_NE(message::InitPodInBuffer<OpaqueWiredPod>(
+                opaque_init_buf.data(), opaque_init_buf.size()),
+            nullptr);
+
+  auto read_header = [](const std::vector<uint8_t>& buf) {
+    message::PodWireHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    return hdr;
+  };
+  EXPECT_EQ(read_header(known_buf).reserved,
+            message::PodMessageTraits<ReflectiveWiredPod>::kLayoutHash);
+  EXPECT_EQ(read_header(known_init_buf).reserved,
+            message::PodMessageTraits<ReflectiveWiredPod>::kLayoutHash);
+  EXPECT_EQ(read_header(opaque_buf).reserved,
+            message::kPodOpaqueLayoutHash);
+  EXPECT_EQ(read_header(opaque_init_buf).reserved,
+            message::kPodOpaqueLayoutHash);
+
+  auto mutate = [](std::vector<uint8_t> buf, auto fn) {
+    message::PodWireHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    fn(hdr);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    return buf;
+  };
+  auto align_type_hash = [&](std::vector<uint8_t> buf, uint64_t type_hash) {
+    return mutate(std::move(buf), [&](auto& h) { h.type_hash = type_hash; });
+  };
+
+  // Positive round-trips for both known-layout and opaque frames.
+  bool invoked = false;
+  ASSERT_TRUE(message::DispatchPodView<ReflectiveWiredPod>(
+      known_buf.data(), known_buf.size(),
+      [&](const ReflectiveWiredPod& v, bool) {
+        invoked = true;
+        EXPECT_EQ(v.speed, 42);
+        EXPECT_EQ(v.mode, 7);
+      }));
+  EXPECT_TRUE(invoked);
+  invoked = false;
+  ASSERT_TRUE(message::DispatchPodView<ReflectiveWiredPod>(
+      known_init_buf.data(), known_init_buf.size(),
+      [&](const ReflectiveWiredPod& v, bool) {
+        invoked = true;
+        EXPECT_EQ(v.speed, 0);
+      }));
+  EXPECT_TRUE(invoked);
+
+  invoked = false;
+  ASSERT_TRUE(message::DispatchPodView<OpaqueWiredPod>(
+      opaque_buf.data(), opaque_buf.size(),
+      [&](const OpaqueWiredPod& v, bool) {
+        invoked = true;
+        EXPECT_EQ(v.speed, 42);
+        EXPECT_EQ(v.mode, 7);
+      }));
+  EXPECT_TRUE(invoked);
+  invoked = false;
+  ASSERT_TRUE(message::DispatchPodView<OpaqueWiredPod>(
+      opaque_init_buf.data(), opaque_init_buf.size(),
+      [&](const OpaqueWiredPod& v, bool) {
+        invoked = true;
+        EXPECT_EQ(v.speed, 0);
+      }));
+  EXPECT_TRUE(invoked);
+
+  // Same type name/size/alignment/version (only type_hash aligned), layout
+  // differs because the anonymous union shifts speed/mode by one byte.
+  auto known_as_opaque = align_type_hash(
+      known_buf, message::PodMessageTraits<OpaqueWiredPod>::kTypeHash);
+  EXPECT_FALSE(message::DispatchPodView<OpaqueWiredPod>(
+      known_as_opaque.data(), known_as_opaque.size(),
+      [](const OpaqueWiredPod&, bool) {
+        FAIL() << "known layout marker must not reach opaque callback";
+      }));
+  auto opaque_as_known = align_type_hash(
+      opaque_buf, message::PodMessageTraits<ReflectiveWiredPod>::kTypeHash);
+  EXPECT_FALSE(message::DispatchPodView<ReflectiveWiredPod>(
+      opaque_as_known.data(), opaque_as_known.size(),
+      [](const ReflectiveWiredPod&, bool) {
+        FAIL() << "opaque marker must not reach known-layout callback";
+      }));
+
+  // Legacy reserved == 0 frames stay accepted by both receiver kinds.
+  auto known_legacy = mutate(known_buf, [](auto& h) { h.reserved = 0; });
+  invoked = false;
+  ASSERT_TRUE(message::DispatchPodView<ReflectiveWiredPod>(
+      known_legacy.data(), known_legacy.size(),
+      [&](const ReflectiveWiredPod& v, bool) {
+        invoked = true;
+        EXPECT_EQ(v.speed, 42);
+        EXPECT_EQ(v.mode, 7);
+      }));
+  EXPECT_TRUE(invoked);
+  auto opaque_legacy = mutate(opaque_buf, [](auto& h) { h.reserved = 0; });
+  invoked = false;
+  ASSERT_TRUE(message::DispatchPodView<OpaqueWiredPod>(
+      opaque_legacy.data(), opaque_legacy.size(),
+      [&](const OpaqueWiredPod& v, bool) {
+        invoked = true;
+        EXPECT_EQ(v.speed, 42);
+        EXPECT_EQ(v.mode, 7);
+      }));
+  EXPECT_TRUE(invoked);
+
+  // Reader callback paths: direct POD view and standard pointer callback.
+  auto* router = transport::HybridTransportRouter::Global();
+  router->AddRoute("/pod/opaque/", "local");
+  auto local = transport::TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local, nullptr);
+
+  std::atomic<int> opaque_count{0};
+  std::atomic<int> opaque_speed{0};
+  const std::string opaque_ch = "/pod/opaque/v2_schema";
+  auto view_reader = std::make_shared<Reader<OpaqueWiredPod>>(
+      MakeAttr("pod_opaque_view_sub", opaque_ch), kPodView,
+      [&](const OpaqueWiredPod& v) {
+        opaque_speed.store(v.speed, std::memory_order_relaxed);
+        opaque_count.fetch_add(1, std::memory_order_release);
+      });
+  ASSERT_TRUE(view_reader->Init());
+
+  auto wait_count = [](const std::atomic<int>& c, int want) {
+    for (int i = 0; i < 100 && c.load(std::memory_order_acquire) < want; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  ASSERT_TRUE(local->Publish(opaque_ch, known_as_opaque.data(),
+                             known_as_opaque.size(),
+                             transport::MessageInfo{}));
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(opaque_count.load(std::memory_order_acquire), 0);
+
+  ASSERT_TRUE(local->Publish(opaque_ch, opaque_legacy.data(),
+                             opaque_legacy.size(),
+                             transport::MessageInfo{}));
+  wait_count(opaque_count, 1);
+  EXPECT_EQ(opaque_count.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(opaque_speed.load(std::memory_order_relaxed), 42);
+
+  ASSERT_TRUE(local->Publish(opaque_ch, opaque_buf.data(), opaque_buf.size(),
+                             transport::MessageInfo{}));
+  wait_count(opaque_count, 2);
+  EXPECT_EQ(opaque_count.load(std::memory_order_acquire), 2);
+
+  std::atomic<int> known_count{0};
+  std::atomic<uint8_t> known_speed{0};
+  const std::string known_ch = "/pod/opaque/v1_schema";
+  auto ptr_reader = std::make_shared<Reader<ReflectiveWiredPod>>(
+      MakeAttr("pod_opaque_ptr_sub", known_ch),
+      [&](const std::shared_ptr<ReflectiveWiredPod>& msg) {
+        ASSERT_NE(msg, nullptr);
+        known_speed.store(msg->speed, std::memory_order_relaxed);
+        known_count.fetch_add(1, std::memory_order_release);
+      });
+  ASSERT_TRUE(ptr_reader->Init());
+
+  ASSERT_TRUE(local->Publish(known_ch, opaque_as_known.data(),
+                             opaque_as_known.size(),
+                             transport::MessageInfo{}));
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(known_count.load(std::memory_order_acquire), 0);
+
+  ASSERT_TRUE(local->Publish(known_ch, known_buf.data(), known_buf.size(),
+                             transport::MessageInfo{}));
+  wait_count(known_count, 1);
+  EXPECT_EQ(known_count.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(known_speed.load(std::memory_order_relaxed), 42);
+
+  ASSERT_TRUE(local->Publish(known_ch, known_legacy.data(),
+                             known_legacy.size(), transport::MessageInfo{}));
+  wait_count(known_count, 2);
+  EXPECT_EQ(known_count.load(std::memory_order_acquire), 2);
+
+  view_reader->Shutdown();
+  ptr_reader->Shutdown();
+  router->ClearRoutes();
 }
 
 #ifdef CYBER_ICEORYX2_PLUGIN_PATH

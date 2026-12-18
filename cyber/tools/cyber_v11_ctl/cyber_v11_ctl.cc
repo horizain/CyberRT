@@ -49,7 +49,7 @@
 #include "cyber/cyber.h"
 #include "cyber/node/lifecycle_node.h"
 #include "cyber/node/node.h"
-#include "cyber/sysmo/v11_watchdog.h"
+#include "cyber/sysmo/watchdog.h"
 #include "cyber/transport/security/security_policy.h"
 #include "cyber/parameter/parameter.h"
 #include "cyber/parameter/parameter_client.h"

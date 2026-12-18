@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include "cyber/message/pod_schema.h"
 #include "cyber/message/pod_traits.h"
 
 namespace apollo {
@@ -1053,5 +1054,29 @@ inline bool FetchExternalMemoryFd(
 }  // namespace apollo
 
 CYBER_DEFINE_POD_MESSAGE(apollo::cyber::message::ExternalMemoryDescriptor, 1)
+
+CYBER_POD_SCHEMA_CUSTOMIZE(apollo::cyber::message::ExternalMemoryDescriptor) {
+  schema->SetFieldEnum("kind", {
+                                   {0, "UNKNOWN"},
+                                   {1, "DMA_BUF_FD"},
+                                   {2, "POSIX_SHM_FD"},
+                                   {3, "CUDA_IPC_MEM_HANDLE"},
+                                   {4, "VULKAN_OPAQUE_FD"},
+                               });
+  schema->SetFieldEnum("format", {
+                                     {0, "RAW_BYTES"},
+                                     {1, "NV12"},
+                                     {2, "RGB888"},
+                                     {3, "BGR888"},
+                                     {4, "RGBA8888"},
+                                     {5, "FP16_TENSOR"},
+                                     {6, "FP32_TENSOR"},
+                                     {7, "INT8_TENSOR"},
+                                 });
+  schema->SetFieldBitflags("flags", {
+                                        {1, "READ_ONLY"},
+                                        {2, "NEEDS_DMA_SYNC"},
+                                    });
+}
 
 #endif  // CYBER_MESSAGE_EXTERNAL_MEMORY_HANDLE_H_

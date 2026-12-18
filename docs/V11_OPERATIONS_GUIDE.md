@@ -162,7 +162,7 @@ cyber_v11_ctl health watch e2e_fusion_node --count 10 --stale-ms 1500  # 仅对�
 
 ## 5. 可观测性与 Prometheus / HTTP 端点 (`V11MetricsExporter`)
 
-`V11MetricsExporter`（`cyber/statistics/v11_metrics_exporter.h`）在独立单线程 POSIX Socket 上暴露以下只读 HTTP 端点（默认绑定 `127.0.0.1:9090`）：
+`V11MetricsExporter`（`cyber/statistics/metrics_exporter.h`）在独立单线程 POSIX Socket 上暴露以下只读 HTTP 端点（默认绑定 `127.0.0.1:9090`）：
 
 | 端点 | HTTP 状态码 | 用途与核心内容 |
 | :--- | :--- | :--- |
@@ -198,7 +198,7 @@ cyber_recorder play -f run.mcap --zero-dds -r 1.0 --clock --clock-hz 100 --clock
   --plugin /opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
 ```
 
-节点侧可通过 `ClockSubscriber`（`cyber/time/v11_clock_sync.h`）驱动 `Clock::Instance()` 进入 `ClockMode::MODE_MOCK`（通过 `GlobalMockClockLease` 管理租约），并与 `ExactTimeSynchronizer` / `ApproximateTimeSynchronizer`（`cyber/data/message_synchronizer.h`）联动完成相机/激光雷达/IMU 帧对齐。
+节点侧可通过 `ClockSubscriber`（`cyber/time/clock_sync.h`）驱动 `Clock::Instance()` 进入 `ClockMode::MODE_MOCK`（通过 `GlobalMockClockLease` 管理租约），并与 `ExactTimeSynchronizer` / `ApproximateTimeSynchronizer`（`cyber/data/message_synchronizer.h`）联动完成相机/激光雷达/IMU 帧对齐。
 
 ---
 
@@ -222,3 +222,22 @@ cyber_recorder play -f run.mcap --zero-dds -r 1.0 --clock --clock-hz 100 --clock
    - 使用 `cyber_v11_ctl --security-policy <path> security check <role> topic pub <topic>` 校验规则匹配，注意显式 `deny` 优先级高于 `allow`，且 `enforce = true` 时默认拒绝未命中规则。
 4. **Tokio / Zenoh 插件进程退出时发生异常**
    - 确保所有 `TransportBackendPtr`、订阅句柄与 `V11Watchdog` / `LifecycleNode` 在调用 `TransportRegistry::Instance()->UnloadAllPlugins()` 之前析构。
+
+---
+
+## 9. `cyber_monitor` 运行与 POD 预览说明
+
+跨进程发现需加载传输插件，按需启用 Zenoh 采样预览
+```shell
+cyber_monitor --plugin /opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
+cyber_monitor --plugin /opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so --zenoh-preview
+```
+
+- POD1 帧头包含 magic `0x504F4431`、声明版本、type_hash、字节序标志、负载大小与偏移及 `reserved` 字段。对可反射类型，`reserved` 携带按版本、结构体大小与对齐及字段名、类型、偏移、尺寸等计算的布局指纹，必须与 Schema 精确一致。
+- 旧帧 `reserved=0` 保留尽力而为的兼容解码。不可反射类型的 `reserved=UINT64_MAX` 表示布局未知，monitor 拒绝套用结构化 Schema 并回退原始十六进制显示。
+- 新旧帧混用时，同类型存在多个布局且收到 `reserved=0` 旧帧会触发歧义冲突，monitor 拒绝结构化解析并显示十六进制回退。
+- 布局变更的升级条件：必须随布局变化提升声明版本，即使两个不可反射类型同名同尺寸，也要靠版本区分不兼容变更；已部署的旧发送端写 `reserved=0`，无法追溯判断其是否为 opaque 类型，建议先升级接收端并随布局变化升版本。
+- Schema 按 type 与 layout 精确注册和查找，并校验版本与负载尺寸。远程查找先尝试精确布局服务，失败后回退旧类型服务，不兼容 Schema 按冲突拒绝。
+- 外部内存预览按捕获长度和原始长度校验有效性。POD1 封装描述符只需 `payload_offset` 加 `payload_size` 范围落在已捕获数据内，尾部对齐填充可被截断。无头旧版 192 字节描述符要求完整原始帧。
+- 数值数组仅在完整捕获且元素数大于 4 时显示 min、max、mean 统计，整型按 64 位值域取值并用 128 位累加求均值以避免溢出。
+- 字段搜索 `/` 匹配路径、字段名和类型文本，命中嵌套结构体类型时会展示其子字段。

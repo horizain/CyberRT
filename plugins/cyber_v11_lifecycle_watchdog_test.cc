@@ -29,7 +29,7 @@
 #include "cyber/cyber.h"
 #include "cyber/message/raw_message.h"
 #include "cyber/node/lifecycle_node.h"
-#include "cyber/sysmo/v11_watchdog.h"
+#include "cyber/sysmo/watchdog.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {

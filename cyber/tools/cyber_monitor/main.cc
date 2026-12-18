@@ -34,8 +34,8 @@
 #ifdef CYBER_ENABLE_DDS
 #include "cyber/service_discovery/topology_manager.h"
 #endif
-#include "cyber/tools/cyber_monitor/v11_monitor_engine.h"
-#include "cyber/tools/cyber_monitor/v11_monitor_tui.h"
+#include "cyber/tools/cyber_monitor/monitor_engine.h"
+#include "cyber/tools/cyber_monitor/monitor_tui.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace {

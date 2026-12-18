@@ -27,8 +27,8 @@
 
 #include "cyber/record/mcap_writer.h"
 #include "cyber/time/clock.h"
-#include "cyber/time/v11_clock_sync.h"
-#include "cyber/tools/cyber_recorder/v11_mcap_engine.h"
+#include "cyber/time/clock_sync.h"
+#include "cyber/tools/cyber_recorder/mcap_engine.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {

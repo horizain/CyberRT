@@ -14,8 +14,8 @@
  * limitations under the License.
  *****************************************************************************/
 
-#ifndef CYBER_TOOLS_CYBER_RECORDER_V11_MCAP_ENGINE_H_
-#define CYBER_TOOLS_CYBER_RECORDER_V11_MCAP_ENGINE_H_
+#ifndef CYBER_TOOLS_CYBER_RECORDER_MCAP_ENGINE_H_
+#define CYBER_TOOLS_CYBER_RECORDER_MCAP_ENGINE_H_
 
 #include <unistd.h>
 
@@ -42,7 +42,7 @@
 #include "cyber/record/mcap_reader.h"
 #include "cyber/record/mcap_writer.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
-#include "cyber/time/v11_clock_sync.h"
+#include "cyber/time/clock_sync.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
@@ -953,4 +953,4 @@ class V11McapPlayer {
 }  // namespace cyber
 }  // namespace apollo
 
-#endif  // CYBER_TOOLS_CYBER_RECORDER_V11_MCAP_ENGINE_H_
+#endif  // CYBER_TOOLS_CYBER_RECORDER_MCAP_ENGINE_H_

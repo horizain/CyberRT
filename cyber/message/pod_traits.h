@@ -29,6 +29,7 @@
 #include <utility>
 
 #include "cyber/message/message_traits.h"
+#include "cyber/message/pod_reflection.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
@@ -38,6 +39,13 @@ namespace message {
 inline constexpr uint32_t kPodWireMagic = 0x504F4431u;  // "POD1"
 inline constexpr uint16_t kPodFlagLittleEndian = 0x0001u;
 inline constexpr uint16_t kPodFlagBigEndian = 0x0002u;
+// Wire `reserved` marker for types whose layout cannot be reflected
+// (kLayoutHash == 0). Distinct from legacy frames that leave reserved == 0, so
+// a known-layout reader will not treat an opaque frame as its own layout.
+// Two opaque types with the same type_hash are indistinguishable on the wire;
+// callers still rely on the version field to reject incompatible ABI changes.
+inline constexpr uint64_t kPodOpaqueLayoutHash =
+    std::numeric_limits<uint64_t>::max();
 inline constexpr size_t kMaxPodAlignment = 4096;
 inline constexpr size_t kMaxStackPodFallbackBytes = 4096;
 
@@ -108,15 +116,10 @@ static_assert(std::is_trivially_copyable_v<PodWireHeader>);
 static_assert(std::is_standard_layout_v<PodWireHeader>);
 
 // Opt-in traits specialization populated by CYBER_DEFINE_POD_MESSAGE(Type, Ver).
+// Primary template PodMessageTraits<T> is declared in message_traits.h so
+// MessageType<T>() resolves POD names without requiring pod_traits.h.
 // Contract: Type MUST NOT contain raw pointers, file descriptors, or process-
 // local handles (C++20 traits cannot generically inspect nested pointer fields).
-template <typename T>
-struct PodMessageTraits {
-  static constexpr bool enabled = false;
-  static constexpr uint32_t kVersion = 0;
-  static constexpr uint64_t kTypeHash = 0;
-  static constexpr const char* kName = "";
-};
 
 template <typename T>
 inline constexpr bool IsPodMessageV =
@@ -166,7 +169,9 @@ inline void WritePodHeader(uint8_t* base, size_t offset) noexcept {
   hdr.payload_size = static_cast<uint32_t>(sizeof(T));
   hdr.payload_offset = static_cast<uint16_t>(offset);
   hdr.flags = NativePodEndianFlag();
-  hdr.reserved = 0;
+  const uint64_t layout_hash = PodMessageTraits<T>::kLayoutHash;
+  hdr.reserved =
+      (layout_hash == 0) ? kPodOpaqueLayoutHash : layout_hash;
   std::memcpy(base, &hdr, sizeof(PodWireHeader));
 }
 
@@ -220,12 +225,38 @@ inline const T* StartLifetimeAsConst(const void* p) noexcept {
 #endif
 }
 
-// Validates PodWireHeader and invokes fn(const T& view, bool zero_copy_view).
-// When the incoming buffer meets alignof(T) (the common case on iceoryx2 SHM),
-// fn receives a direct const T& into shared memory with zero heap allocation,
-// zero memcpy, and zero deserialization. If an unaligned network buffer arrives
-// (e.g., over Zenoh TCP), copies into an aligned buffer (stack for <= 4 KiB,
-// aligned heap allocation for larger PODs to prevent stack overflow).
+// Shared wire-header contract for a registered POD type T: magic, native
+// endian, version, type hash, payload size and minimum payload offset must
+// match T. Legacy frames (reserved == 0) remain compatible with any type.
+// kPodOpaqueLayoutHash is accepted only by opaque types (kLayoutHash == 0), and
+// opaque types reject known layout fingerprints in the opposite direction.
+// For opaque types, wire compatibility still depends on matching kVersion;
+// any layout ABI change must bump the version.
+template <typename T>
+inline bool PodHeaderMatches(const PodWireHeader& hdr) noexcept {
+  if (hdr.magic != kPodWireMagic || hdr.flags != NativePodEndianFlag() ||
+      hdr.version != PodMessageTraits<T>::kVersion ||
+      hdr.type_hash != PodMessageTraits<T>::kTypeHash ||
+      hdr.payload_size != sizeof(T) ||
+      hdr.payload_offset < sizeof(PodWireHeader)) {
+    return false;
+  }
+  if (hdr.reserved == 0) {
+    return true;
+  }
+  const uint64_t expected = PodMessageTraits<T>::kLayoutHash;
+  if (hdr.reserved == kPodOpaqueLayoutHash) {
+    return expected == 0;
+  }
+  if (expected == 0) {
+    return false;
+  }
+  return hdr.reserved == expected;
+}
+
+// Validates the wire header, then invokes fn(const T& view, bool zero_copy).
+// Aligned payloads (common on iceoryx2 SHM) are viewed zero-copy; unaligned
+// payloads copy to an aligned buffer (stack for <= 4 KiB, heap above that).
 template <typename T, typename Fn>
 inline bool DispatchPodView(const void* data, size_t size, Fn&& fn) {
   static_assert(IsPodMessageV<T>, "T must be registered as a POD message");
@@ -234,11 +265,7 @@ inline bool DispatchPodView(const void* data, size_t size, Fn&& fn) {
   }
   PodWireHeader hdr{};
   std::memcpy(&hdr, data, sizeof(PodWireHeader));
-  if (hdr.magic != kPodWireMagic || hdr.flags != NativePodEndianFlag() ||
-      hdr.version != PodMessageTraits<T>::kVersion ||
-      hdr.type_hash != PodMessageTraits<T>::kTypeHash ||
-      hdr.payload_size != sizeof(T) ||
-      hdr.payload_offset < sizeof(PodWireHeader)) {
+  if (!PodHeaderMatches<T>(hdr)) {
     return false;
   }
   if (size < static_cast<size_t>(hdr.payload_offset) ||
@@ -366,6 +393,9 @@ class LoanedPod {
     static constexpr uint64_t kTypeHash = PodSchemaHash(                       \
         CanonicalPodTypeName<Type>(), sizeof(Type), alignof(Type),             \
         static_cast<uint32_t>(Version));                                       \
+    static inline const uint64_t kLayoutHash =                                    \
+        pod_reflect::ComputePodLayoutHash<Type>(                               \
+            static_cast<uint32_t>(Version));                                   \
   };                                                                           \
   }                                                                            \
   }                                                                            \
