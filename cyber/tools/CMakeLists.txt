@@ -87,3 +87,8 @@ install(FILES
   PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
   DESTINATION .
 )
+
+if(CYBER_BUILD_TESTS)
+  enable_testing()
+endif()
+add_subdirectory(cyber_timesync)

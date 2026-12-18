@@ -49,6 +49,7 @@
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/statistics/metrics.h"
 #include "cyber/sysmo/v11_watchdog.h"
+#include "cyber/time/time_sync.h"
 #include "cyber/time/v11_clock_sync.h"
 #include "cyber/transport/security/security_policy.h"
 
@@ -187,7 +188,10 @@ inline uint64_t NowMonoMs() {
 inline bool IsReservedBuiltinMetric(const std::string& name) {
   return name == "cyber_v11_exporter_requests_total" ||
          name == "cyber_v11_exporter_errors_total" ||
-         name == "cyber_v11_exporter_uptime_seconds";
+         name == "cyber_v11_exporter_uptime_seconds" ||
+         name == "cyber_v11_time_sync_locked" ||
+         name == "cyber_v11_time_sync_offset_ns" ||
+         name == "cyber_v11_time_sync_uncertainty_ns";
 }
 
 }  // namespace exporter_detail
@@ -534,6 +538,9 @@ class V11MetricsExporter {
         "cyber_v11_exporter_requests_total",
         "cyber_v11_exporter_errors_total",
         "cyber_v11_exporter_uptime_seconds",
+        "cyber_v11_time_sync_locked",
+        "cyber_v11_time_sync_offset_ns",
+        "cyber_v11_time_sync_uncertainty_ns",
     };
 
     oss << "# HELP cyber_v11_exporter_requests_total Total HTTP requests handled by V11MetricsExporter.\n"
@@ -546,6 +553,18 @@ class V11MetricsExporter {
         << "# TYPE cyber_v11_exporter_uptime_seconds gauge\n"
         << "cyber_v11_exporter_uptime_seconds "
         << exporter_detail::FormatPrometheusDouble(uptime_s) << "\n";
+
+    const auto sync = TimeSync::GetStatus();
+    const bool locked = sync.state == TimeSyncState::kLocked;
+    oss << "# TYPE cyber_v11_time_sync_locked gauge\n"
+        << "cyber_v11_time_sync_locked{mode=\"" << sync.ModeName()
+        << "\",state=\"" << sync.StateName() << "\"} " << (locked ? 1 : 0) << "\n";
+    if (locked) {
+      oss << "# TYPE cyber_v11_time_sync_offset_ns gauge\n"
+          << "cyber_v11_time_sync_offset_ns " << sync.offset_ns << "\n"
+          << "# TYPE cyber_v11_time_sync_uncertainty_ns gauge\n"
+          << "cyber_v11_time_sync_uncertainty_ns " << sync.uncertainty_ns << "\n";
+    }
 
     // Snapshot copyable callbacks & shared_ptrs under reg_mtx_, then release
     // reg_mtx_ BEFORE invoking any callback to prevent self-deadlock / ABBA.

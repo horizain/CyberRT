@@ -10,12 +10,14 @@ apollo_cc_library(
         "duration.cc",
         "rate.cc",
         "time.cc",
+        "time_sync.cc",
     ],
     hdrs = [
         "clock.h",
         "duration.h",
         "rate.h",
         "time.h",
+        "time_sync.h",
     ],
     deps = [
         "//cyber/common:cyber_common",
@@ -48,6 +50,16 @@ apollo_cc_test(
     name = "clock_test",
     size = "small",
     srcs = ["clock_test.cc"],
+    deps = [
+        ":cyber_time",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+apollo_cc_test(
+    name = "time_sync_test",
+    size = "small",
+    srcs = ["time_sync_test.cc"],
     deps = [
         ":cyber_time",
         "@com_google_googletest//:gtest_main",
