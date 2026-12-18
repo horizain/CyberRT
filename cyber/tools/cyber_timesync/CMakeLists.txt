@@ -1,8 +1,10 @@
-option(CYBER_BUNDLE_CHRONY "Build offline Chrony tools for cyber_timesync" ON)
+option(CYBER_BUNDLE_CHRONY "Build offline Chrony and linuxptp tools for cyber_timesync" ON)
 if(CYBER_BUNDLE_CHRONY)
   include(chrony.cmake)
 endif()
 
+configure_file(cyber_ptp.py ${CMAKE_BINARY_DIR}/libexec/cyber/cyber_ptp.py COPYONLY)
+install(FILES cyber_ptp.py DESTINATION libexec/cyber)
 configure_file(cyber_timesync.py ${CMAKE_BINARY_DIR}/bin/cyber_timesync COPYONLY)
 install(PROGRAMS cyber_timesync.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME cyber_timesync)
 
@@ -23,5 +25,8 @@ if(CYBER_BUILD_TESTS)
     add_test(NAME cyber_chrony_test COMMAND ${Python3_EXECUTABLE} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/test_chrony.py ${CMAKE_BINARY_DIR}/bin)
     set_tests_properties(cyber_chrony_test PROPERTIES TIMEOUT 60)
+    add_test(NAME cyber_ptp_test COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/test_ptp.py ${CMAKE_BINARY_DIR}/bin)
+    set_tests_properties(cyber_ptp_test PROPERTIES TIMEOUT 60)
   endif()
 endif()

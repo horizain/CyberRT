@@ -558,7 +558,8 @@ class V11MetricsExporter {
     const bool locked = sync.state == TimeSyncState::kLocked;
     oss << "# TYPE cyber_v11_time_sync_locked gauge\n"
         << "cyber_v11_time_sync_locked{mode=\"" << sync.ModeName()
-        << "\",state=\"" << sync.StateName() << "\"} " << (locked ? 1 : 0) << "\n";
+        << "\",state=\"" << sync.StateName() << "\",source=\""
+        << sync.SourceName() << "\"} " << (locked ? 1 : 0) << "\n";
     if (locked) {
       oss << "# TYPE cyber_v11_time_sync_offset_ns gauge\n"
           << "cyber_v11_time_sync_offset_ns " << sync.offset_ns << "\n"

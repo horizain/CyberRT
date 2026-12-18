@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import pwd
+import re
 import signal
 import socket
 import subprocess
@@ -20,6 +21,12 @@ import time
 
 
 PREFIX = Path(__file__).resolve().parents[1]
+PRIVATE_BIN = PREFIX / "libexec/cyber"
+SYSTEM_BIN = (Path("/usr/bin"), Path("/usr/sbin"))
+if (PRIVATE_BIN / "cyber_ptp.py").is_file():
+    sys.path.insert(0, str(PRIVATE_BIN))
+from cyber_ptp import PtpSource, PTP_REF, STALE
+
 RUN = Path(os.environ.get("CYBER_TIMESYNC_DIR") or "/run/cyber-timesync")
 NS = 1_000_000_000
 STOP = False
@@ -33,7 +40,7 @@ class Conflict(RuntimeError):
 def load_config(path):
     # Intentionally limited to one level of unquoted YAML scalars.
     values = {}
-    keys = {"enabled", "backend", "mode", "role", "master", "allow", "bind",
+    keys = {"enabled", "backend", "ptp_interface", "ptp_domain", "mode", "role", "master", "allow", "bind",
             "port", "system_owner", "max_uncertainty_ms", "sync_timeout_ms", "step_on_start", "profile"}
     lines = [s.split("#", 1)[0].rstrip() for s in path.read_text().splitlines()]
     lines = [s for s in lines if s]
@@ -50,8 +57,17 @@ def load_config(path):
         if flag not in ("true", "false"):
             raise ValueError(f"{key} must be true or false")
         values[key] = flag == "true"
-    if values.get("backend", "chrony") != "chrony":
-        raise ValueError("expected backend chrony")
+    if values.setdefault("backend", "chrony") not in ("chrony", "ptp_chrony"):
+        raise ValueError("expected backend chrony or ptp_chrony")
+    if values["backend"] == "ptp_chrony":
+        if (values.get("role") != "client" or
+                not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", values.get("ptp_interface", ""))):
+            raise ValueError("ptp_chrony requires a client and ptp_interface")
+        values["ptp_domain"] = int(values.get("ptp_domain", 0))
+        if not 0 <= values["ptp_domain"] <= 127:
+            raise ValueError("invalid ptp_domain")
+    elif "ptp_interface" in values or "ptp_domain" in values:
+        raise ValueError("PTP settings require backend ptp_chrony")
     if values.get("mode") not in ("system", "virtual"):
         raise ValueError("expected system or virtual mode")
     if values["mode"] == "system":
@@ -94,12 +110,42 @@ def load_config(path):
     return values
 
 
-def executable(name):
-    for directory in (PREFIX / "libexec/cyber", Path("/usr/sbin"), Path("/usr/bin")):
+def executable(name, system=False):
+    # Never fill a partial private installation with tools from another release.
+    pair = ("chronyc", "chronyd") if name.startswith("chrony") else ("pmc", "ptp4l")
+    bundled = not system and any((PRIVATE_BIN / tool).exists() for tool in pair)
+    for directory in (PRIVATE_BIN,) if bundled else SYSTEM_BIN:
         path = directory / name
-        if os.access(path, os.X_OK):
+        if path.is_file() and os.access(path, os.X_OK):
             return str(path)
-    raise FileNotFoundError(f"{name} not installed")
+    raise FileNotFoundError(f"{'private' if bundled else 'system'} {name} not installed")
+
+
+def tool_output(path, option):
+    try:
+        return subprocess.check_output([path, option], timeout=2, text=True,
+                                       stderr=subprocess.STDOUT)
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError(f"cannot query {path} {option}") from exc
+
+
+def validate_tools(cfg):
+    external = cfg.get("system_owner") == "external"
+    client = executable("chronyc", system=external)
+    if external:
+        # The host may have a patched daemon. Use the distribution client
+        # and validate the actual tracking response, not a release whitelist.
+        print(f"external: {client} (read-only)", flush=True)
+        return
+    daemon = executable("chronyd")
+    versions = [tool_output(tool, "-v") for tool in (daemon, client)]
+    tags = [re.search(r"\bversion (\S+)", v) for v in versions]
+    if not all(tags) or tags[0][1] != tags[1][1]:
+        raise RuntimeError("chronyd and chronyc must be a matching pair")
+    print(f"managed: {daemon} + {client} ({tags[0][1]})", flush=True)
+    if cfg["backend"] == "ptp_chrony" and (
+            "+REFCLOCK" not in versions[0] or "selectopts" not in tool_output(client, "help")):
+        raise RuntimeError("hybrid needs Chrony SOCK refclock and chronyc selectopts")
 
 
 def chrony_args(cfg, private, step):
@@ -122,15 +168,20 @@ def chrony_args(cfg, private, step):
                        "maxdelay 0.004 maxdelaydevratio 50")
         lines += ["port 0", "minsamples 4",
                   f"server {cfg['master']} port {cfg['port']} iburst {polling}"]
+        if cfg["backend"] == "ptp_chrony":
+            # Start on NTP. Feed only validated samples and leave the NTP
+            # source online while PTP is preferred.
+            lines.append(f"refclock SOCK {private}/ptp.sock refid PTP poll 0 "
+                         "filter 1 precision 1e-6 delay 0.00025 prefer noselect")
         if step and cfg["step_on_start"]:
             lines.append("makestep 0.1 1")
     (private / "chrony.conf").write_text("\n".join(lines) + "\n")
     return args
 
 
-def clock_writers(exclude_pid=None, proc=Path("/proc")):
+def clock_writers(exclude_pid=None, proc=Path("/proc"), ptp_pid=None):
     for entry in proc.glob("[0-9]*/comm"):
-        if entry.parent.name == str(exclude_pid):
+        if entry.parent.name in (str(exclude_pid), str(ptp_pid)):
             continue
         try:
             name = entry.read_text(errors="replace").strip()
@@ -139,18 +190,21 @@ def clock_writers(exclude_pid=None, proc=Path("/proc")):
                 if b"-x" in args or b"-Q" in args:
                     continue
             elif name not in ("ntpd", "ntpdate", "run_ntpd.sh", "systemd-timesyn",
-                              "phc2sys", "ptp4l"):
+                              "phc2sys", "ptp4l", "ts2phc", "timemaster", "ptpd", "ptpd2"):
                 continue
             yield name
         except (FileNotFoundError, ProcessLookupError):
             continue
 
 
-def check_owner(cfg, child=None):
+def check_owner(cfg, child=None, ptp=None):
     if cfg["mode"] != "system":
         return
-    writers = list(clock_writers(child.pid if child else None))
+    exclude = {"ptp_pid": ptp.child.pid} if ptp and ptp.child else {}
+    writers = list(clock_writers(child.pid if child else None, **exclude))
     if cfg["system_owner"] == "external":
+        if cfg["backend"] == "ptp_chrony" and "ptp4l" in writers:
+            writers.remove("ptp4l")
         if writers != ["chronyd"] or not SYSTEM_SOCKET.is_socket():
             raise Conflict(f"expected one system chronyd at {SYSTEM_SOCKET}, found {writers}")
     elif writers:
@@ -184,7 +238,7 @@ def check_master_port(cfg, running):
         raise Conflict(f"expected exclusive UDP listener on {address}:{port}")
 
 
-def report(cfg, row, wall_ns):
+def report(cfg, row, wall_ns, ptp_locked=False):
     # chronyc -n -c tracking reports current_correction (NTP minus raw
     # system time), not Last offset. Frequency is positive for a fast clock.
     if len(row) != 14:
@@ -197,6 +251,7 @@ def report(cfg, row, wall_ns):
     if skew < 0 or dispersion < 0 or stamp < 0:
         raise ValueError("bad tracking report")
     local = cfg["role"] == "master"
+    ptp = cfg["backend"] == "ptp_chrony" and (ref.upper(), source) == PTP_REF
     offset = round(correction * NS)
     age = 0 if local else max(0, wall_ns + offset - round(stamp * NS))
     error = dispersion + abs(delay) / 2
@@ -207,7 +262,9 @@ def report(cfg, row, wall_ns):
     if not 1 <= int(stratum) <= 15 or leap not in ("Normal", "Insert second", "Delete second"):
         state = "syncing"
         age = 0
-    elif (local and ref.upper() != "7F7F0101") or (not local and source != cfg["master"]):
+    elif ptp and (not ptp_locked or age >= STALE):
+        state = "holdover"
+    elif (local and ref.upper() != "7F7F0101") or (not local and not ptp and source != cfg["master"]):
         state = "fault"
     elif not local and (stamp == 0 or round(stamp * NS) > wall_ns + offset + NS):
         state = "fault"
@@ -218,34 +275,52 @@ def report(cfg, row, wall_ns):
     return state, offset, round(freq * 1000), math.ceil(skew * 1000), error_ns, age
 
 
-def publish(cfg, mono, wall, result):
+def source_name(cfg, row):
+    if cfg["role"] == "master":
+        return "local"
+    if cfg["backend"] == "ptp_chrony":
+        if (row[0].upper(), row[1]) == PTP_REF:
+            return "ptp"
+        return "ntp_fallback" if row[1] == cfg["master"] else "none"
+    return "ntp" if row[1] == cfg["master"] else "none"
+
+
+def publish(cfg, mono, wall, result, source):
     state, offset, freq, skew, error, age = result
     fields = ("CTS1", cfg["mode"], state, int(cfg["role"] == "master"),
               mono, wall, offset, freq, skew, error, cfg["limit_ns"], age,
               cfg["sync_timeout_ms"] * 1000000)
+    if cfg["backend"] == "ptp_chrony":
+        timeout = min(fields[-1], STALE) if source == "ptp" else fields[-1]
+        fields = ("CTS2", *fields[1:-1], timeout, source)
     with tempfile.NamedTemporaryFile(mode="w", dir=RUN, delete=False) as f:
         f.write(" ".join(map(str, fields)) + "\n")
         os.fchmod(f.fileno(), 0o644)
     os.replace(f.name, RUN / "status")
 
 
-def track(cfg, sock, child):
-    cmd = [executable("chronyc"), "-n", "-c", "-h", str(sock), "tracking"]
+def track(cfg, sock, child, ptp):
+    client = executable("chronyc", system=cfg.get("system_owner") == "external")
+    cmd = [client, "-n", "-c", "-h", str(sock), "tracking"]
     last = None
     previous = None
     failures = 0
     while not STOP:
         if child is not None and child.poll() is not None:
             raise RuntimeError(f"chronyd exited with code {child.returncode}")
-        check_owner(cfg, child)
+        check_owner(cfg, child, ptp)
         check_master_port(cfg, running=True)
+        ptp_locked = ptp.update(client) if ptp else False
+        source = "none"
         before = time.monotonic_ns()
         try:
             output = subprocess.check_output(cmd, timeout=0.8, text=True,
                                              stderr=subprocess.DEVNULL)
             wall = time.time_ns()
             mono = time.monotonic_ns()
-            result = report(cfg, next(csv.reader([output.strip()])), wall)
+            row = next(csv.reader([output.strip()]))
+            result = report(cfg, row, wall, ptp_locked)
+            source = source_name(cfg, row)
             if mono - before > NS // 10:
                 raise ValueError("slow tracking query")
             if previous is not None and abs(wall - mono - previous) > 2_000_000:
@@ -258,14 +333,14 @@ def track(cfg, sock, child):
         except (subprocess.SubprocessError, ValueError, csv.Error) as exc:
             failures += 1
             if failures >= 6:
-                raise RuntimeError("cannot query chronyd") from exc
+                raise RuntimeError(f"invalid tracking from {client} via {sock}: {exc}") from exc
             result = ("fault", 0, 0, 0, 0, 0)
             mono, wall = time.monotonic_ns(), time.time_ns()
-        publish(cfg, mono, wall, result)
-        if last != result[0]:
-            print(f"{cfg['mode']} {result[0]} offset_ns={result[1]} error_ns={result[4]}",
-                  flush=True)
-            last = result[0]
+        publish(cfg, mono, wall, result, source)
+        if last != (result[0], source):
+            print(f"{cfg['mode']} {result[0]} source={source} "
+                  f"offset_ns={result[1]} error_ns={result[4]}", flush=True)
+            last = result[0], source
         time.sleep(0.5)
 
 
@@ -296,6 +371,27 @@ def supervise(cfg):
             run_service(cfg, private)
 
 
+def spawn(args):
+    parent = os.getpid()
+
+    def stop_with_parent():
+        # Linux PR_SET_PDEATHSIG, including parent death during fork.
+        if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:
+            os._exit(1)
+
+    return subprocess.Popen(args, preexec_fn=stop_with_parent)
+
+
+def stop_child(child):
+    if child and child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
 def run_service(cfg, private):
     attempt = 0
     first_start = True
@@ -303,6 +399,7 @@ def run_service(cfg, private):
         check_owner(cfg)
         check_master_port(cfg, running=False)
         child = None
+        ptp = PtpSource(cfg, private, executable, spawn) if cfg["backend"] == "ptp_chrony" else None
         start = time.monotonic()
         try:
             if cfg.get("system_owner") == "external":
@@ -312,20 +409,13 @@ def run_service(cfg, private):
                 sock = private / "control.sock"
                 args = chrony_args(cfg, private, first_start)
                 first_start = False
-                parent = os.getpid()
-
-                def stop_with_parent():
-                    # Linux PR_SET_PDEATHSIG, including parent death during fork.
-                    if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:
-                        os._exit(1)
-
-                child = subprocess.Popen(args, preexec_fn=stop_with_parent)
+                child = spawn(args)
                 # Avoid reporting a startup fault before the socket exists.
                 for _ in range(20):
                     if STOP or sock.exists() or child.poll() is not None:
                         break
                     time.sleep(0.025)
-            track(cfg, sock, child)
+            track(cfg, sock, child, ptp)
         except Conflict:
             raise
         except RuntimeError as exc:
@@ -337,13 +427,9 @@ def run_service(cfg, private):
                 raise
         finally:
             (RUN / "status").unlink(missing_ok=True)
-            if child and child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+            stop_child(child)
+            if ptp:
+                stop_child(ptp.child)
         if not STOP:
             time.sleep(1)
 
@@ -357,6 +443,7 @@ def main():
     if not cfg["enabled"]:
         print("time_sync disabled")
         return
+    validate_tools(cfg)
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
     supervise(cfg)

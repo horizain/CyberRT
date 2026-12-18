@@ -80,6 +80,24 @@ TEST_F(TimeSyncTest, InvalidAndMissingRecordsFailClosed) {
   EXPECT_EQ(Read().state, TimeSyncState::kFault);
 }
 
+TEST_F(TimeSyncTest, DistinguishesPtpFromFallbackAndRejectsUnknownSources) {
+  Write("system", 0);
+  EXPECT_EQ(Read().source, TimeSyncSource::kNtp);
+  for (const std::string source : {"ptp", "ntp_fallback", "none", "unknown"}) {
+    std::ofstream(path_) << "CTS2 system locked 0 "
+                         << Time::MonoTime().ToNanosecond() << ' '
+                         << Time::Now().ToNanosecond()
+                         << " 0 0 0 10000 5000000 0 3000000000 " << source << '\n';
+    auto st = Read();
+    if (source == "ptp" || source == "ntp_fallback") {
+      EXPECT_EQ(st.state, TimeSyncState::kLocked);
+      EXPECT_EQ(source, st.SourceName());
+    } else {
+      EXPECT_EQ(st.state, TimeSyncState::kFault);
+    }
+  }
+}
+
 TEST_F(TimeSyncTest, CorrectsBothSignsWithFrequencyOnlyInVirtualMode) {
   for (int64_t delta : {-8317000000LL, 8317000000LL}) {
     for (const std::string mode : {"virtual", "system"}) {
