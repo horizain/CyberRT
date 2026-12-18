@@ -16,6 +16,15 @@
 
 #include "cyber/logger/async_logger.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include "gtest/gtest.h"
 
 #include "glog/logging.h"
@@ -25,6 +34,67 @@
 namespace apollo {
 namespace cyber {
 namespace logger {
+
+namespace {
+
+std::string MakeLogMessage(const char* module, const std::string& body) {
+  std::string message = "I0909 99:99:99.999999 99999 logger_test.cc:999] ";
+  message.append(LEFT_BRACKET);
+  message.append(module);
+  message.append(RIGHT_BRACKET);
+  message.append(body);
+  return message;
+}
+
+class ScopedLogDir {
+ public:
+  ScopedLogDir() : old_log_dir_(FLAGS_log_dir) {
+    std::string tmpl = ::testing::TempDir();
+    if (!tmpl.empty() && tmpl.back() != '/') {
+      tmpl.push_back('/');
+    }
+    tmpl += "cyber_async_logger_test_XXXXXX";
+    std::vector<char> path(tmpl.begin(), tmpl.end());
+    path.push_back('\0');
+    if (mkdtemp(path.data()) != nullptr) {
+      path_ = path.data();
+      FLAGS_log_dir = path_;
+    }
+  }
+
+  ~ScopedLogDir() {
+    FLAGS_log_dir = old_log_dir_;
+    if (!path_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path_, ec);
+    }
+  }
+
+  const std::string& path() const { return path_; }
+
+ private:
+  std::string old_log_dir_;
+  std::string path_;
+};
+
+std::string ReadModuleLogFile(const std::string& dir,
+                              const std::string& module) {
+  std::string content;
+  const std::string prefix = module + ".log.INFO.";
+  for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.is_symlink() || !entry.is_regular_file() ||
+        entry.path().filename().string().rfind(prefix, 0) != 0) {
+      continue;
+    }
+    std::ifstream input(entry.path(), std::ios::binary);
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    content.append(buffer.str());
+  }
+  return content;
+}
+
+}  // namespace
 
 TEST(AsyncLoggerTest, WriteAndFlush) {
   AsyncLogger logger(google::base::GetLogger(google::INFO));
@@ -59,14 +129,92 @@ TEST(AsyncLoggerTest, SetLoggerToGlog) {
   google::SetLogDestination(google::ERROR, "");
   google::SetLogDestination(google::WARNING, "");
   google::SetLogDestination(google::FATAL, "");
-  AsyncLogger logger(google::base::GetLogger(google::INFO));
-  google::base::SetLogger(FLAGS_minloglevel, &logger);
-  logger.Start();
+  // glog's SetLogger takes ownership of the logger.
+  AsyncLogger* logger = new AsyncLogger(google::base::GetLogger(google::INFO));
+  google::base::SetLogger(FLAGS_minloglevel, logger);
+  logger->Start();
   ALOG_MODULE("AsyncLoggerTest2", INFO) << "test set async logger to glog";
   ALOG_MODULE("AsyncLoggerTest2", WARN) << "test set async logger to glog";
   ALOG_MODULE("AsyncLoggerTest2", ERROR) << "test set async logger to glog";
-  logger.Stop();
+  logger->Stop();
+  logger = nullptr;
   google::ShutdownGoogleLogging();
+}
+
+TEST(AsyncLoggerTest, MultiProducerFlushAndStop) {
+  ScopedLogDir log_dir;
+  ASSERT_FALSE(log_dir.path().empty());
+
+  constexpr const char* kModule = "AsyncLoggerConcurrent";
+  constexpr int kWriterCount = 4;
+  constexpr int kPreStopPerWriter = 25;
+  constexpr int kPostStopPerWriter = 200;
+
+  {
+    AsyncLogger logger(google::base::GetLogger(google::INFO));
+    logger.Start();
+
+    std::atomic<bool> stop_flushing{false};
+    std::thread flusher([&logger, &stop_flushing]() {
+      while (!stop_flushing.load(std::memory_order_acquire)) {
+        logger.Flush();
+        std::this_thread::yield();
+      }
+    });
+
+    std::atomic<int> pre_stop_done{0};
+    std::atomic<int> post_started{0};
+    std::atomic<bool> start_post{false};
+    std::vector<std::thread> writers;
+    writers.reserve(kWriterCount);
+    for (int i = 0; i < kWriterCount; ++i) {
+      writers.emplace_back([&, i]() {
+        const time_t timestamp = time(nullptr);
+        for (int j = 0; j < kPreStopPerWriter; ++j) {
+          const std::string message = MakeLogMessage(
+              kModule, "pre-" + std::to_string(i) + "-" + std::to_string(j) +
+                           "\n");
+          logger.Write(false, timestamp, message.c_str(),
+                       static_cast<int>(message.length()));
+        }
+        pre_stop_done.fetch_add(1, std::memory_order_release);
+        while (!start_post.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        post_started.fetch_add(1, std::memory_order_release);
+        for (int j = 0; j < kPostStopPerWriter; ++j) {
+          const std::string message = MakeLogMessage(
+              kModule, "post-" + std::to_string(i) + "-" + std::to_string(j) +
+                           "\n");
+          logger.Write(false, timestamp, message.c_str(),
+                       static_cast<int>(message.length()));
+        }
+      });
+    }
+
+    while (pre_stop_done.load(std::memory_order_acquire) < kWriterCount) {
+      std::this_thread::yield();
+    }
+    start_post.store(true, std::memory_order_release);
+    while (post_started.load(std::memory_order_acquire) < kWriterCount) {
+      std::this_thread::yield();
+    }
+    logger.Stop();
+    stop_flushing.store(true, std::memory_order_release);
+    flusher.join();
+    for (auto& writer : writers) {
+      writer.join();
+    }
+  }
+
+  const std::string content = ReadModuleLogFile(log_dir.path(), kModule);
+  for (int i = 0; i < kWriterCount; ++i) {
+    for (int j = 0; j < kPreStopPerWriter; ++j) {
+      const std::string marker =
+          "pre-" + std::to_string(i) + "-" + std::to_string(j) + "\n";
+      EXPECT_NE(content.find(marker), std::string::npos) << marker;
+    }
+  }
 }
 
 }  // namespace logger

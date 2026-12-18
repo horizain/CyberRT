@@ -15,6 +15,7 @@
  *****************************************************************************/
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -23,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -33,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +46,7 @@
 #include "cyber/parameter/parameter_client.h"
 #include "cyber/parameter/parameter_server.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
+#include "cyber/transport/backend/monitor_preview.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
@@ -176,6 +180,42 @@ uint16_t PickEphemeralLoopbackPort() {
   return ntohs(addr.sin_port);
 }
 
+std::vector<uint16_t> PickDistinctEphemeralLoopbackPorts(size_t count) {
+  std::vector<int> fds;
+  std::vector<uint16_t> ports;
+  auto cleanup = [&]() {
+    for (int fd : fds) close(fd);
+  };
+  for (size_t i = 0; i < count; ++i) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+      cleanup();
+      return {};
+    }
+    fds.push_back(fd);
+    int opt = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) !=
+        0) {
+      cleanup();
+      return {};
+    }
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &len) !=
+        0) {
+      cleanup();
+      return {};
+    }
+    ports.push_back(ntohs(addr.sin_port));
+  }
+  cleanup();
+  return ports;
+}
+
 void EnsureCyberInit() {
   static bool inited = false;
   if (!inited && !OK()) {
@@ -204,6 +244,83 @@ bool LoadZenohAsDefault(const std::string& cfg) {
   }
   transport::HybridTransportRouter::Global()->SetDefaultBackend(loaded_name);
   return true;
+}
+
+template <typename T>
+class EventLog {
+ public:
+  void Push(T value) {
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      items_.push_back(std::move(value));
+    }
+    cv_.notify_all();
+  }
+
+  size_t Size() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return items_.size();
+  }
+
+  T Back() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return items_.back();
+  }
+
+  template <typename Pred>
+  bool WaitFor(int timeout_ms, Pred pred) {
+    std::unique_lock<std::mutex> lk(mtx_);
+    return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                        [&]() { return pred(items_); });
+  }
+
+ private:
+  mutable std::mutex mtx_;
+  std::condition_variable cv_;
+  std::vector<T> items_;
+};
+
+struct DecodedPreview {
+  uint64_t original_size = 0;
+  uint64_t messages = 0;
+  uint64_t total_bytes = 0;
+  std::string prefix;
+};
+
+std::string MakePayload(size_t size, uint8_t seed) {
+  std::string out(size, '\0');
+  for (size_t i = 0; i < size; ++i) {
+    out[i] = static_cast<char>((seed + i * 31u) & 0xffu);
+  }
+  return out;
+}
+
+bool SubscribePreviews(transport::ITransportBackend* backend,
+                       const std::string& channel,
+                       EventLog<DecodedPreview>* previews,
+                       std::atomic<int>* invalid) {
+  const std::string key = transport::monitor_preview::Key(channel);
+  return backend->Subscribe(
+      key, [previews, invalid](const void* data, size_t size,
+                               const transport::MessageInfo&) {
+        if (size > 0 && data == nullptr) {
+          invalid->fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        const std::string_view wire =
+            size > 0 ? std::string_view(static_cast<const char*>(data), size)
+                     : std::string_view();
+        DecodedPreview decoded;
+        std::string_view prefix;
+        if (!transport::monitor_preview::Decode(
+                wire, &decoded.original_size, &decoded.messages,
+                &decoded.total_bytes, &prefix)) {
+          invalid->fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        decoded.prefix.assign(prefix.data(), prefix.size());
+        previews->Push(std::move(decoded));
+      });
 }
 
 // =============================================================================
@@ -686,6 +803,751 @@ TEST(ZenohParameterTopologyTest, InProcessTopologyBeaconAnnounceQueryAndCodec) {
 
   beacon_b.Stop();
   beacon_a.Stop();
+}
+
+// =============================================================================
+// 4. Native Zenoh preview opt-in: disabled by default, whole payload delivery
+// =============================================================================
+TEST(ZenohParameterTopologyTest, NativePreviewDisabledDeliversPayloadWhole) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping preview regression.";
+#else
+  EventLog<std::string> payloads;
+  EventLog<DecodedPreview> previews;
+  std::atomic<int> invalid{0};
+  EnsureCyberInit();
+  ScopeGuard router_guard{[]() { ResetZenohRouter(); }};
+  ASSERT_TRUE(LoadZenohAsDefault("mode=peer;multicast=0;shm=0"));
+  auto backend = transport::TransportRegistry::Instance()->GetBackend("zenoh");
+  ASSERT_NE(backend, nullptr);
+
+  const std::string channel = "/zenoh/preview/disabled";
+  ASSERT_TRUE(backend->Subscribe(
+      channel, [&](const void* data, size_t size, const transport::MessageInfo&) {
+        payloads.Push(std::string(static_cast<const char*>(data), size));
+      }));
+  ASSERT_TRUE(SubscribePreviews(backend.get(), channel, &previews, &invalid));
+
+  const std::string payload = MakePayload(700, 0x21);
+  transport::MessageInfo info;
+  info.set_seq_num(7);
+  info.set_send_time(99);
+  ASSERT_TRUE(backend->Publish(channel, payload.data(), payload.size(), info));
+
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return !v.empty(); }));
+  EXPECT_EQ(payloads.Back(), payload);
+  EXPECT_EQ(invalid.load(), 0);
+  EXPECT_FALSE(previews.WaitFor(200, [](const auto& v) { return !v.empty(); }));
+#endif
+}
+
+// =============================================================================
+// 5. Native Zenoh preview: sampling, truncation, deltas and no-sub reset
+// =============================================================================
+TEST(ZenohParameterTopologyTest, NativePreviewSamplingPrefixDeltasAndReset) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping preview regression.";
+#else
+  EventLog<std::string> payloads;
+  EventLog<DecodedPreview> previews;
+  std::atomic<int> invalid{0};
+  EnsureCyberInit();
+  ScopeGuard router_guard{[]() { ResetZenohRouter(); }};
+  ASSERT_TRUE(LoadZenohAsDefault(
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_ms=300;"
+      "preview_bytes=16"));
+  auto backend = transport::TransportRegistry::Instance()->GetBackend("zenoh");
+  ASSERT_NE(backend, nullptr);
+
+  const std::string channel = "/zenoh/preview/sampled";
+  ASSERT_TRUE(backend->Subscribe(
+      channel, [&](const void* data, size_t size, const transport::MessageInfo&) {
+        payloads.Push(std::string(static_cast<const char*>(data), size));
+      }));
+  ASSERT_TRUE(SubscribePreviews(backend.get(), channel, &previews, &invalid));
+
+  const std::string payload = MakePayload(128, 0x40);
+  transport::MessageInfo info;
+  info.set_seq_num(1);
+  ASSERT_TRUE(backend->Publish(channel, payload.data(), payload.size(), info));
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return v.size() >= 1; }));
+  ASSERT_TRUE(previews.WaitFor(3000, [](const auto& v) { return v.size() >= 1; }));
+  const DecodedPreview first = previews.Back();
+  EXPECT_EQ(first.original_size, 128u);
+  EXPECT_EQ(first.messages, 1u);
+  EXPECT_EQ(first.total_bytes, 128u);
+  EXPECT_EQ(first.prefix, payload.substr(0, 16));
+
+  for (int i = 0; i < 3; ++i) {
+    info.set_seq_num(2 + i);
+    ASSERT_TRUE(backend->Publish(channel, payload.data(), payload.size(), info));
+  }
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return v.size() >= 4; }));
+  EXPECT_FALSE(previews.WaitFor(150, [](const auto& v) { return v.size() >= 2; }));
+  // Message-driven sampling emits no preview until a publish after preview_ms.
+  EXPECT_FALSE(previews.WaitFor(250, [](const auto& v) { return v.size() >= 2; }));
+  info.set_seq_num(6);
+  ASSERT_TRUE(backend->Publish(channel, payload.data(), payload.size(), info));
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return v.size() >= 5; }));
+  ASSERT_TRUE(previews.WaitFor(3000, [](const auto& v) { return v.size() >= 2; }));
+  const DecodedPreview second = previews.Back();
+  EXPECT_EQ(second.original_size, 128u);
+  EXPECT_EQ(second.messages, 4u);
+  EXPECT_EQ(second.total_bytes, 512u);
+  EXPECT_EQ(second.prefix, payload.substr(0, 16));
+
+  // Removing the preview reader resets deltas; later publishes are not folded.
+  backend->Unsubscribe(transport::monitor_preview::Key(channel));
+  for (int i = 0; i < 2; ++i) {
+    info.set_seq_num(10 + i);
+    ASSERT_TRUE(backend->Publish(channel, payload.data(), payload.size(), info));
+  }
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return v.size() >= 7; }));
+  const size_t before_resubscribe = previews.Size();
+  ASSERT_TRUE(SubscribePreviews(backend.get(), channel, &previews, &invalid));
+  EXPECT_FALSE(previews.WaitFor(350, [before_resubscribe](const auto& v) {
+    return v.size() > before_resubscribe;
+  }));
+  info.set_seq_num(20);
+  ASSERT_TRUE(backend->Publish(channel, payload.data(), payload.size(), info));
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return v.size() >= 8; }));
+  ASSERT_TRUE(previews.WaitFor(3000, [before_resubscribe](const auto& v) {
+    return v.size() > before_resubscribe;
+  }));
+  const DecodedPreview third = previews.Back();
+  EXPECT_EQ(third.original_size, 128u);
+  EXPECT_EQ(third.messages, 1u);
+  EXPECT_EQ(third.total_bytes, 128u);
+  EXPECT_EQ(third.prefix, payload.substr(0, 16));
+  EXPECT_EQ(invalid.load(), 0);
+#endif
+}
+
+// =============================================================================
+// 6. Native Zenoh KV bounds, malformed KV safety and rapid re-init recovery
+// =============================================================================
+TEST(ZenohParameterTopologyTest, NativeKvValidationAndRapidReinitRecovery) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping KV regression.";
+#else
+  EventLog<std::string> payloads;
+  EventLog<DecodedPreview> previews;
+  std::atomic<int> invalid{0};
+  EnsureCyberInit();
+  ScopeGuard router_guard{[]() { ResetZenohRouter(); }};
+  ASSERT_TRUE(LoadZenohAsDefault(
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_ms=10;"
+      "preview_bytes=1;block_timeout_ms=1;reconnect_ms=100;"
+      "bulk_threshold=1"));
+  auto backend = transport::TransportRegistry::Instance()->GetBackend("zenoh");
+  ASSERT_NE(backend, nullptr);
+
+  backend->Shutdown();
+  ASSERT_TRUE(backend->Init(
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_ms=5000;"
+      "preview_bytes=4096;block_timeout_ms=60000;reconnect_ms=60000;"
+      "bulk_threshold=1073741824"));
+  backend->Shutdown();
+
+  const std::vector<std::string> invalid_cfgs = {
+      "mode=peer;multicast=0;shm=0;monitor_preview=maybe",
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_ms=abc",
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_ms=9",
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_ms=5001",
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_bytes=0",
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_bytes=4097",
+      "mode=peer;multicast=0;shm=0;block_timeout_ms=0",
+      "mode=peer;multicast=0;shm=0;block_timeout_ms=60001",
+      "mode=peer;multicast=0;shm=0;reconnect_ms=99",
+      "mode=peer;multicast=0;shm=0;reconnect_ms=60001",
+      "mode=peer;multicast=0;shm=0;bulk_threshold=0",
+      "mode=peer;multicast=0;shm=0;bulk_threshold=1073741825",
+  };
+  for (const auto& cfg : invalid_cfgs) {
+    ASSERT_FALSE(backend->Init(cfg)) << "accepted invalid config: " << cfg;
+    ASSERT_TRUE(backend->Init("mode=peer;multicast=0;shm=0"))
+        << "failed recovery after: " << cfg;
+    backend->Shutdown();
+  }
+
+  const std::string reinit_cfg =
+      "mode=peer;multicast=0;shm=0;monitor_preview=1;preview_ms=10;"
+      "preview_bytes=8";
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_TRUE(backend->Init(reinit_cfg));
+    backend->Shutdown();
+  }
+  ASSERT_TRUE(backend->Init(reinit_cfg));
+
+  const std::string channel = "/zenoh/reinit/recover";
+  ASSERT_TRUE(backend->Subscribe(
+      channel, [&](const void* data, size_t size, const transport::MessageInfo&) {
+        payloads.Push(std::string(static_cast<const char*>(data), size));
+      }));
+  ASSERT_TRUE(SubscribePreviews(backend.get(), channel, &previews, &invalid));
+  const std::string payload = MakePayload(100, 0x33);
+  transport::MessageInfo info;
+  info.set_seq_num(5);
+  ASSERT_TRUE(backend->Publish(channel, payload.data(), payload.size(), info));
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return !v.empty(); }));
+  EXPECT_EQ(payloads.Back(), payload);
+  ASSERT_TRUE(previews.WaitFor(3000, [](const auto& v) { return !v.empty(); }));
+  const DecodedPreview preview = previews.Back();
+  EXPECT_EQ(preview.original_size, 100u);
+  EXPECT_EQ(preview.messages, 1u);
+  EXPECT_EQ(preview.total_bytes, 100u);
+  EXPECT_EQ(preview.prefix, payload.substr(0, 8));
+  EXPECT_EQ(invalid.load(), 0);
+#endif
+}
+
+// =============================================================================
+// 6b. Native Zenoh split TCP config validation / shim rejection contract
+// =============================================================================
+TEST(ZenohParameterTopologyTest, NativeZenohSplitConfigValidation) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping split validation.";
+#else
+  EnsureCyberInit();
+  ScopeGuard router_guard{[]() { ResetZenohRouter(); }};
+  const std::vector<uint16_t> ports =
+      PickDistinctEphemeralLoopbackPorts(3);
+  ASSERT_EQ(ports.size(), 3u);
+  const uint16_t p0 = ports[0];
+  const uint16_t p1 = ports[1];
+  const uint16_t p2 = ports[2];
+  const std::string ep0 = "tcp/127.0.0.1:" + std::to_string(p0);
+  const std::string ep1 = "tcp/127.0.0.1:" + std::to_string(p1);
+  const std::string ep2 = "tcp/127.0.0.1:" + std::to_string(p2);
+  const std::string base = "mode=peer;multicast=0;shm=0";
+
+  ASSERT_TRUE(LoadZenohAsDefault(base));
+  auto backend = transport::TransportRegistry::Instance()->GetBackend("zenoh");
+  ASSERT_NE(backend, nullptr);
+  backend->Shutdown();
+
+  const std::string preview_reserved =
+      transport::monitor_preview::Key("/zenoh/split/reserved");
+  const std::vector<std::string> invalid_cfgs = {
+      // Split requires explicit primary endpoint.
+      "mode=peer;multicast=0;shm=0;bulk_listen=" + ep1,
+      "mode=peer;multicast=0;shm=0;control_listen=" + ep1,
+      // Malformed / empty / unsupported endpoints.
+      "listen=" + ep0 + ";bulk_listen=",
+      "listen=" + ep0 + ";bulk_listen=tcp/127.0.0.1",
+      "listen=" + ep0 + ";bulk_listen=udp/127.0.0.1:7447",
+      "listen=" + ep0 + ";control_listen=tcp/",
+      // Repeated endpoints and multiple endpoints per enabled session.
+      "listen=" + ep0 + ";bulk_listen=" + ep0,
+      "listen=" + ep0 + ";bulk_listen=" + ep1 + ";control_listen=" + ep1,
+      "listen=" + ep0 + ";bulk_listen=" + ep1 + ";bulk_listen=" + ep2,
+      // Mixed listen/connect or wrong mode / listening client.
+      "listen=" + ep0 + ";bulk_connect=" + ep1,
+      "connect=" + ep0 + ";bulk_listen=" + ep1,
+      "mode=router;listen=" + ep0 + ";bulk_listen=" + ep1,
+      "mode=bogus;listen=" + ep0 + ";bulk_listen=" + ep1,
+      "mode=client;listen=" + ep0 + ";bulk_listen=" + ep1,
+      "mode=client;connect=" + ep0 + ";bulk_listen=" + ep1,
+      // Explicit multicast=1 rejected for split sessions.
+      "listen=" + ep0 + ";bulk_listen=" + ep1 + ";multicast=1",
+      // Pins without corresponding lane, conflicting/empty/wildcard/reserved.
+      "listen=" + ep0 + ";bulk_channel=/zenoh/split/x",
+      "listen=" + ep0 + ";control_channel=/zenoh/split/x",
+      "listen=" + ep0 + ";bulk_listen=" + ep1 +
+          ";control_listen=" + ep2 +
+          ";bulk_channel=/zenoh/split/x;control_channel=/zenoh/split/x",
+      "listen=" + ep0 + ";bulk_listen=" + ep1 + ";bulk_channel=",
+      "listen=" + ep0 + ";bulk_listen=" + ep1 + ";bulk_channel=/*",
+      "listen=" + ep0 + ";bulk_listen=" + ep1 + ";bulk_channel=/zenoh/*",
+      "listen=" + ep0 + ";bulk_listen=" + ep1 +
+          ";bulk_channel=" + preview_reserved,
+      "listen=" + ep0 + ";control_listen=" + ep1 +
+          ";control_channel=" + preview_reserved,
+      // Mixed tls/tcp endpoints rejected even without tls=1.
+      "listen=" + ep0 + ";bulk_listen=tls/127.0.0.1:" +
+          std::to_string(p1) + ";multicast=0;shm=0",
+      "listen=tls/127.0.0.1:" + std::to_string(p0) + ";bulk_listen=" + ep1 +
+          ";multicast=0;shm=0",
+      // No plaintext downgrade when TLS is requested.
+      "listen=tls/127.0.0.1:" + std::to_string(p0) + ";bulk_listen=" + ep1 +
+          ";tls=1",
+      "listen=" + ep0 + ";bulk_listen=tls/127.0.0.1:" +
+          std::to_string(p1) + ";tls=1",
+  };
+  for (const auto& cfg : invalid_cfgs) {
+    ASSERT_FALSE(backend->Init(cfg)) << "accepted invalid split config: " << cfg;
+    ASSERT_TRUE(backend->Init(base)) << "failed recovery after: " << cfg;
+    backend->Shutdown();
+  }
+
+  // Valid split config with default mode=peer and auto multicast/gossip disable.
+  ASSERT_TRUE(backend->Init(
+      "listen=" + ep0 + ";bulk_listen=" + ep1 + ";control_listen=" + ep2 +
+      ";bulk_channel=/zenoh/split/bulk;control_channel=/zenoh/split/control"
+      ";shm=0"));
+  backend->Shutdown();
+  // Legacy non-split config remains accepted unchanged.
+  ASSERT_TRUE(backend->Init(base));
+  backend->Shutdown();
+  // Raw JSON5 legacy config with a comment mentioning a split key initializes.
+  const std::string json5_cfg =
+      "// control_channel=/not/a/split/config\n"
+      "{ mode: \"peer\", listen: { endpoints: [\"" + ep0 +
+      "\"] }, scouting: { multicast: { enabled: false } },"
+      " transport: { shared_memory: { enabled: false } } }";
+  ASSERT_TRUE(backend->Init(json5_cfg)) << "rejected legacy JSON5 comment";
+  backend->Shutdown();
+
+  // Occupied secondary listen port fails Init cleanly.
+  {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    ScopedFd occupied(fd);
+    int opt = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(p1);
+    ASSERT_EQ(bind(fd, reinterpret_cast<struct sockaddr*>(&addr),
+                   sizeof(addr)), 0);
+    ASSERT_EQ(listen(fd, 1), 0);
+    ASSERT_FALSE(backend->Init("listen=" + ep0 + ";bulk_listen=" + ep1 +
+                               ";shm=0;multicast=0"));
+    ASSERT_TRUE(backend->Init(base));
+    backend->Shutdown();
+  }
+#endif
+}
+
+// =============================================================================
+// 6c. Native Zenoh split traffic isolation, sticky routing and preview lane
+// =============================================================================
+class NativeZenohPluginBackend {
+ public:
+  NativeZenohPluginBackend() {
+    handle_ = dlopen(CYBER_ZENOH_PLUGIN_PATH, RTLD_NOW | RTLD_LOCAL);
+    if (!handle_) return;
+    using CreateFn = transport::ITransportBackend* (*)();
+    using DestroyFn = void (*)(transport::ITransportBackend*);
+    auto create = reinterpret_cast<CreateFn>(
+        dlsym(handle_, "cyber_create_transport_backend"));
+    destroy_ = reinterpret_cast<DestroyFn>(
+        dlsym(handle_, "cyber_destroy_transport_backend"));
+    if (create == nullptr || destroy_ == nullptr) return;
+    backend_.reset(create());
+  }
+  ~NativeZenohPluginBackend() {
+    backend_.reset();
+    if (handle_ != nullptr) dlclose(handle_);
+  }
+  NativeZenohPluginBackend(const NativeZenohPluginBackend&) = delete;
+  NativeZenohPluginBackend& operator=(const NativeZenohPluginBackend&) = delete;
+
+  transport::ITransportBackend* get() const { return backend_.get(); }
+
+ private:
+  struct Deleter {
+    void (*fn)(transport::ITransportBackend*) = nullptr;
+    void operator()(transport::ITransportBackend* p) const {
+      if (p != nullptr && fn != nullptr) fn(p);
+    }
+  };
+  void* handle_ = nullptr;
+  void (*destroy_)(transport::ITransportBackend*) = nullptr;
+  std::unique_ptr<transport::ITransportBackend, Deleter> backend_{nullptr,
+                                                                  Deleter{}};
+};
+
+struct SplitProbe {
+  EventLog<std::string> auto_msgs;
+  EventLog<std::string> thresh_msgs;
+  EventLog<std::string> bulk_msgs;
+  EventLog<std::string> ctrl_msgs;
+  EventLog<std::string> loan_msgs;
+  EventLog<DecodedPreview> previews;
+  std::atomic<int> invalid_preview{0};
+};
+
+TEST(ZenohParameterTopologyTest, NativeZenohSplitTrafficIsolation) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping split isolation.";
+#else
+  EnsureCyberInit();
+  const std::vector<uint16_t> ports =
+      PickDistinctEphemeralLoopbackPorts(3);
+  ASSERT_EQ(ports.size(), 3u);
+  const uint16_t p0 = ports[0];
+  const uint16_t p1 = ports[1];
+  const uint16_t p2 = ports[2];
+  const std::string ep0 = "tcp/127.0.0.1:" + std::to_string(p0);
+  const std::string ep1 = "tcp/127.0.0.1:" + std::to_string(p1);
+  const std::string ep2 = "tcp/127.0.0.1:" + std::to_string(p2);
+
+  const std::string kAuto = "/zenoh/split/auto";
+  const std::string kThresh = "/zenoh/split/threshold";
+  const std::string kBulk = "/zenoh/split/forced_bulk";
+  const std::string kCtrl = "/zenoh/split/forced_control";
+  const std::string kLoan = "/zenoh/split/loan_bulk";
+  const std::string kPeerSub = "/zenoh/split/peer_sub";
+
+  auto probes = std::make_shared<std::array<std::shared_ptr<SplitProbe>, 3>>();
+  for (auto& p : *probes) p = std::make_shared<SplitProbe>();
+  auto peer_sub_msgs = std::make_shared<EventLog<std::string>>();
+
+  ScopeGuard router_guard{[]() { ResetZenohRouter(); }};
+  ASSERT_TRUE(LoadZenohAsDefault(
+      "mode=peer;listen=" + ep0 + ";bulk_listen=" + ep1 +
+      ";control_listen=" + ep2 +
+      ";bulk_channel=" + kBulk + ";bulk_channel=" + kLoan +
+      ";control_channel=" + kCtrl +
+      ";multicast=0;shm=0;monitor_preview=1;preview_ms=10;preview_bytes=8"));
+  auto peer = transport::TransportRegistry::Instance()->GetBackend("zenoh");
+  ASSERT_NE(peer, nullptr);
+
+  const std::array<std::string, 3> eps = {ep0, ep1, ep2};
+  std::vector<std::unique_ptr<NativeZenohPluginBackend>> clients;
+  for (size_t i = 0; i < 3; ++i) {
+    auto c = std::make_unique<NativeZenohPluginBackend>();
+    ASSERT_NE(c->get(), nullptr) << "client " << i;
+    ASSERT_TRUE(c->get()->Init("mode=client;connect=" + eps[i] +
+                               ";multicast=0;shm=0;reconnect_ms=100;"
+                               "block_timeout_ms=200"));
+    auto probe = (*probes)[i];
+    auto sub = [&](const std::string& ch, EventLog<std::string>* log) {
+      ASSERT_TRUE(c->get()->Subscribe(
+          ch, [log](const void* data, size_t size,
+                    const transport::MessageInfo&) {
+            log->Push(std::string(static_cast<const char*>(data), size));
+          }));
+    };
+    sub(kAuto, &probe->auto_msgs);
+    sub(kThresh, &probe->thresh_msgs);
+    sub(kBulk, &probe->bulk_msgs);
+    sub(kCtrl, &probe->ctrl_msgs);
+    sub(kLoan, &probe->loan_msgs);
+    ASSERT_TRUE(SubscribePreviews(c->get(), kBulk, &probe->previews,
+                                  &probe->invalid_preview));
+    clients.push_back(std::move(c));
+  }
+
+  transport::MessageInfo info;
+  int marker = 0;
+  auto publish_until = [&](const std::string& ch, const std::string& payload,
+                           EventLog<std::string>* expected) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      (void)peer->Publish(ch, payload.data(), payload.size(), info);
+      if (expected->WaitFor(150, [&](const auto& v) {
+            return std::find(v.begin(), v.end(), payload) != v.end();
+          })) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto expect_absent = [&](EventLog<std::string>* log,
+                           const std::string& payload) {
+    EXPECT_FALSE(log->WaitFor(150, [&](const auto& v) {
+      return std::find(v.begin(), v.end(), payload) != v.end();
+    })) << "unexpected delivery on wrong lane";
+  };
+  auto expect_preview_absent = [&](EventLog<DecodedPreview>* log,
+                                   const std::string& prefix) {
+    EXPECT_FALSE(log->WaitFor(150, [&](const auto& v) {
+      return std::any_of(v.begin(), v.end(), [&](const DecodedPreview& d) {
+        return d.prefix == prefix;
+      });
+    })) << "unexpected preview on wrong lane";
+  };
+
+  // Small ordinary publish -> primary only.
+  const std::string small = MakePayload(128, ++marker);
+  ASSERT_TRUE(publish_until(kAuto, small, &(*probes)[0]->auto_msgs));
+  expect_absent(&(*probes)[1]->auto_msgs, small);
+  expect_absent(&(*probes)[2]->auto_msgs, small);
+
+  // Sticky per normalized key: crossing threshold keeps primary.
+  const std::string large = MakePayload(70000, ++marker);
+  ASSERT_TRUE(publish_until(kAuto, large, &(*probes)[0]->auto_msgs));
+  expect_absent(&(*probes)[1]->auto_msgs, large);
+  expect_absent(&(*probes)[2]->auto_msgs, large);
+
+  // New key first payload exactly at default threshold -> bulk, then sticky.
+  const std::string boundary = MakePayload(65536, ++marker);
+  ASSERT_TRUE(publish_until(kThresh, boundary, &(*probes)[1]->thresh_msgs));
+  expect_absent(&(*probes)[0]->thresh_msgs, boundary);
+  expect_absent(&(*probes)[2]->thresh_msgs, boundary);
+  const std::string thresh_small = MakePayload(64, ++marker);
+  ASSERT_TRUE(
+      publish_until(kThresh, thresh_small, &(*probes)[1]->thresh_msgs));
+  expect_absent(&(*probes)[0]->thresh_msgs, thresh_small);
+  expect_absent(&(*probes)[2]->thresh_msgs, thresh_small);
+
+  // Explicit pin forces bulk even for small payload; preview stays primary.
+  const std::string bulk_payload = MakePayload(96, ++marker);
+  ASSERT_TRUE(publish_until(kBulk, bulk_payload, &(*probes)[1]->bulk_msgs));
+  expect_absent(&(*probes)[0]->bulk_msgs, bulk_payload);
+  expect_absent(&(*probes)[2]->bulk_msgs, bulk_payload);
+  {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool got = false;
+    while (std::chrono::steady_clock::now() < deadline && !got) {
+      (void)peer->Publish(kBulk, bulk_payload.data(), bulk_payload.size(),
+                          info);
+      got = (*probes)[0]->previews.WaitFor(100, [&](const auto& v) {
+        return !v.empty() && v.back().prefix == bulk_payload.substr(0, 8);
+      });
+      if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(got) << "preview not delivered on primary";
+    expect_preview_absent(&(*probes)[1]->previews,
+                          bulk_payload.substr(0, 8));
+    expect_preview_absent(&(*probes)[2]->previews,
+                          bulk_payload.substr(0, 8));
+  }
+
+  // Explicit control pin forces control lane.
+  const std::string ctrl_payload = MakePayload(80, ++marker);
+  ASSERT_TRUE(publish_until(kCtrl, ctrl_payload, &(*probes)[2]->ctrl_msgs));
+  expect_absent(&(*probes)[0]->ctrl_msgs, ctrl_payload);
+  expect_absent(&(*probes)[1]->ctrl_msgs, ctrl_payload);
+
+  // Direct reserved preview key publish stays on primary.
+  {
+    const std::string direct_prefix = "direct-8";
+    const std::string wire = transport::monitor_preview::Encode(
+        16, 1, 16, direct_prefix);
+    const std::string key = transport::monitor_preview::Key(kBulk);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool got = false;
+    while (std::chrono::steady_clock::now() < deadline && !got) {
+      (void)peer->Publish(key, wire.data(), wire.size(), info);
+      got = (*probes)[0]->previews.WaitFor(100, [&](const auto& v) {
+        return std::any_of(v.begin(), v.end(), [&](const DecodedPreview& d) {
+          return d.prefix == direct_prefix;
+        });
+      });
+    }
+    ASSERT_TRUE(got) << "direct reserved preview key not delivered on primary";
+    expect_preview_absent(&(*probes)[1]->previews, direct_prefix);
+    expect_preview_absent(&(*probes)[2]->previews, direct_prefix);
+  }
+
+  // PublishLoaned on a dedicated pinned key stays on bulk with intact bytes.
+  {
+    const std::string expected = MakePayload(192, ++marker);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool got = false;
+    while (std::chrono::steady_clock::now() < deadline && !got) {
+      auto loaned = peer->Loan(kLoan, expected.size());
+      ASSERT_TRUE(loaned.valid());
+      ASSERT_EQ(loaned.size(), expected.size());
+      std::memcpy(loaned.data(), expected.data(), expected.size());
+      (void)peer->PublishLoaned(kLoan, std::move(loaned), info);
+      got = (*probes)[1]->loan_msgs.WaitFor(150, [&](const auto& v) {
+        return std::find(v.begin(), v.end(), expected) != v.end();
+      });
+    }
+    ASSERT_TRUE(got) << "loaned payload not delivered on bulk";
+    expect_absent(&(*probes)[0]->loan_msgs, expected);
+    expect_absent(&(*probes)[2]->loan_msgs, expected);
+  }
+
+  // Peer as subscriber: ordinary subscription listens on all active sessions.
+  ASSERT_TRUE(peer->Subscribe(
+      kPeerSub, [peer_sub_msgs](const void* data, size_t size,
+                                const transport::MessageInfo&) {
+        peer_sub_msgs->Push(std::string(static_cast<const char*>(data), size));
+      }));
+  for (size_t i = 0; i < 3; ++i) {
+    const std::string payload = "peer-sub-" + std::to_string(i);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool got = false;
+    while (std::chrono::steady_clock::now() < deadline && !got) {
+      (void)clients[i]->get()->Publish(kPeerSub, payload.data(),
+                                       payload.size(), info);
+      got = peer_sub_msgs->WaitFor(150, [&](const auto& v) {
+        return std::find(v.begin(), v.end(), payload) != v.end();
+      });
+    }
+    ASSERT_TRUE(got) << "peer ordinary subscriber missed lane " << i;
+  }
+
+  // Unsubscribe stops delivery; re-subscribe restores it.
+  peer->Unsubscribe(kPeerSub);
+  {
+    const std::string payload = "after-unsub";
+    (void)clients[0]->get()->Publish(kPeerSub, payload.data(), payload.size(),
+                                     info);
+    EXPECT_FALSE(peer_sub_msgs->WaitFor(250, [&](const auto& v) {
+      return std::find(v.begin(), v.end(), payload) != v.end();
+    }));
+  }
+  ASSERT_TRUE(peer->Subscribe(
+      kPeerSub, [peer_sub_msgs](const void* data, size_t size,
+                                const transport::MessageInfo&) {
+        peer_sub_msgs->Push(std::string(static_cast<const char*>(data), size));
+      }));
+  {
+    const std::string payload = "after-resub";
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool got = false;
+    while (std::chrono::steady_clock::now() < deadline && !got) {
+      (void)clients[2]->get()->Publish(kPeerSub, payload.data(),
+                                       payload.size(), info);
+      got = peer_sub_msgs->WaitFor(150, [&](const auto& v) {
+        return std::find(v.begin(), v.end(), payload) != v.end();
+      });
+    }
+    ASSERT_TRUE(got);
+  }
+  clients.clear();
+  peer->Shutdown();
+#endif
+}
+
+// =============================================================================
+// 7. Native Zenoh client reconnect after listener shutdown/re-init
+// =============================================================================
+TEST(ZenohParameterTopologyTest, NativeZenohClientReconnectRecovery) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping reconnect regression.";
+#else
+  EventLog<std::string> received;
+  EnsureCyberInit();
+  ScopeGuard router_guard{[]() { ResetZenohRouter(); }};
+  const uint16_t port = PickEphemeralLoopbackPort();
+  ASSERT_GT(port, 0u);
+  const std::string endpoint = "tcp/127.0.0.1:" + std::to_string(port);
+  ASSERT_TRUE(LoadZenohAsDefault(
+      "mode=peer;multicast=0;shm=0;listen=" + endpoint));
+  auto server =
+      transport::TransportRegistry::Instance()->GetBackend("zenoh");
+  ASSERT_NE(server, nullptr);
+
+  void* handle = dlopen(CYBER_ZENOH_PLUGIN_PATH, RTLD_NOW | RTLD_LOCAL);
+  ASSERT_NE(handle, nullptr) << dlerror();
+  ScopeGuard plugin_guard{[handle]() {
+    if (handle != nullptr) dlclose(handle);
+  }};
+  using CreateBackendFn = transport::ITransportBackend* (*)();
+  using DestroyBackendFn = void (*)(transport::ITransportBackend*);
+  auto create = reinterpret_cast<CreateBackendFn>(
+      dlsym(handle, "cyber_create_transport_backend"));
+  auto destroy = reinterpret_cast<DestroyBackendFn>(
+      dlsym(handle, "cyber_destroy_transport_backend"));
+  ASSERT_NE(create, nullptr);
+  ASSERT_NE(destroy, nullptr);
+  struct BackendDeleter {
+    DestroyBackendFn fn = nullptr;
+    void operator()(transport::ITransportBackend* p) const {
+      if (p != nullptr && fn != nullptr) fn(p);
+    }
+  };
+  std::unique_ptr<transport::ITransportBackend, BackendDeleter> client(
+      create(), BackendDeleter{destroy});
+  ASSERT_NE(client.get(), nullptr);
+  ASSERT_TRUE(client->Init("mode=client;multicast=0;shm=0;connect=" +
+                           endpoint +
+                           ";reconnect_ms=100;block_timeout_ms=200"));
+
+  const std::string channel = "/zenoh/reconnect/flow";
+  ASSERT_TRUE(client->Subscribe(
+      channel, [&](const void* data, size_t size, const transport::MessageInfo&) {
+        received.Push(std::string(static_cast<const char*>(data), size));
+      }));
+
+  transport::MessageInfo info;
+  int attempts = 0;
+  auto publish_until_marker = [&](const std::string& prefix) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const std::string marker = prefix + std::to_string(attempts++);
+      (void)server->Publish(channel, marker.data(), marker.size(), info);
+      if (received.WaitFor(50, [&](const auto& v) {
+            return std::find(v.begin(), v.end(), marker) != v.end();
+          })) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  ASSERT_TRUE(publish_until_marker("before-"));
+  server->Shutdown();
+  bool server_reinit = false;
+  for (int i = 0; i < 40 && !server_reinit; ++i) {
+    server_reinit = server->Init("mode=peer;multicast=0;shm=0;listen=" +
+                                 endpoint);
+    if (!server_reinit) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+  ASSERT_TRUE(server_reinit);
+  ASSERT_TRUE(publish_until_marker("after-"));
+  client->Shutdown();
+#endif
+}
+
+// =============================================================================
+// 8. Native Zenoh SHM loaned payload integration + preview prefix
+// =============================================================================
+TEST(ZenohParameterTopologyTest, NativeShmLoanedPayloadPreviewAndIntegrity) {
+#ifndef CYBER_TEST_NATIVE_ZENOH
+  GTEST_SKIP() << "Native zenoh-c not linked; skipping SHM loan regression.";
+#else
+  EventLog<std::string> payloads;
+  EventLog<DecodedPreview> previews;
+  std::atomic<int> invalid{0};
+  EnsureCyberInit();
+  ScopeGuard router_guard{[]() { ResetZenohRouter(); }};
+  ASSERT_TRUE(LoadZenohAsDefault(
+      "mode=peer;multicast=0;shm=1;shm_pool_mb=32;shm_threshold=4096;"
+      "monitor_preview=1;preview_ms=10;preview_bytes=64;"
+      "bulk_threshold=65536"));
+  auto backend = transport::TransportRegistry::Instance()->GetBackend("zenoh");
+  ASSERT_NE(backend, nullptr);
+
+  const std::string channel = "/zenoh/loan/bulk";
+  ASSERT_TRUE(backend->Subscribe(
+      channel, [&](const void* data, size_t size, const transport::MessageInfo&) {
+        payloads.Push(std::string(static_cast<const char*>(data), size));
+      }));
+  ASSERT_TRUE(SubscribePreviews(backend.get(), channel, &previews, &invalid));
+
+  constexpr size_t kSize = 131072;
+  const std::string expected = MakePayload(kSize, 0x77);
+  auto buffer = backend->Loan(channel, kSize);
+  ASSERT_TRUE(buffer.valid());
+  ASSERT_EQ(buffer.size(), kSize);
+  ASSERT_GE(buffer.capacity(), kSize);
+  if (backend->SupportsZeroCopyLoan()) {
+    EXPECT_TRUE(buffer.is_zero_copy());
+  }
+  std::memcpy(buffer.data(), expected.data(), expected.size());
+
+  transport::MessageInfo info;
+  info.set_seq_num(77);
+  info.set_send_time(1234);
+  ASSERT_TRUE(backend->PublishLoaned(channel, std::move(buffer), info));
+  ASSERT_TRUE(payloads.WaitFor(3000, [](const auto& v) { return !v.empty(); }));
+  EXPECT_EQ(payloads.Back(), expected);
+  ASSERT_TRUE(previews.WaitFor(3000, [](const auto& v) { return !v.empty(); }));
+  const DecodedPreview preview = previews.Back();
+  EXPECT_EQ(preview.original_size, kSize);
+  EXPECT_EQ(preview.messages, 1u);
+  EXPECT_EQ(preview.total_bytes, kSize);
+  EXPECT_EQ(preview.prefix, expected.substr(0, 64));
+  EXPECT_EQ(invalid.load(), 0);
+#endif
 }
 
 }  // namespace

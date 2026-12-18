@@ -30,8 +30,10 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "cyber/cyber.h"
@@ -41,6 +43,7 @@
 #include "cyber/proto/topology_change.pb.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/tools/cyber_monitor/v11_monitor_engine.h"
+#include "cyber/transport/backend/monitor_preview.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
@@ -187,6 +190,55 @@ void EnsureCyberInit() {
     inited = true;
   }
 }
+
+class InTestMonitorBackend : public transport::ITransportBackend {
+ public:
+  std::string Name() const override { return "test_monitor_backend"; }
+  bool Init(const std::string& = "") override { return true; }
+  void Shutdown() override {
+    std::lock_guard<std::mutex> lk(mtx_);
+    subs_.clear();
+  }
+  bool Publish(const std::string&, const void*, size_t,
+               const transport::MessageInfo&) override {
+    return true;
+  }
+  bool Subscribe(const std::string& channel,
+                 transport::RawMessageCallback callback) override {
+    if (channel.empty() || !callback) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    subs_[channel] = std::move(callback);
+    return true;
+  }
+  void Unsubscribe(const std::string& channel) override {
+    std::lock_guard<std::mutex> lk(mtx_);
+    subs_.erase(channel);
+  }
+  bool HasSubscriber(const std::string& channel) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return subs_.count(channel) != 0;
+  }
+  size_t SubscriberCount() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return subs_.size();
+  }
+  bool Deliver(const std::string& channel, const std::string& payload) const {
+    transport::RawMessageCallback cb;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = subs_.find(channel);
+      if (it == subs_.end() || !it->second) return false;
+      cb = it->second;
+    }
+    transport::MessageInfo info;
+    cb(payload.data(), payload.size(), info);
+    return true;
+  }
+
+ private:
+  mutable std::mutex mtx_;
+  std::unordered_map<std::string, transport::RawMessageCallback> subs_;
+};
 
 // =============================================================================
 // 1. Cross-Process Native Zenoh Lazy Discovery & Live Probe
@@ -664,6 +716,365 @@ TEST(CyberV11MonitorTest, FilteringSortingLegacyDdsAndHybridDedup) {
   ChannelSnapshot clk;
   ASSERT_TRUE(engine.BuildChannelDetail("/common/clock", &clk));
   EXPECT_EQ(clk.writers.size(), 1u);
+}
+
+
+// =============================================================================
+// 6. Monitor Preview Wire Codec, Normalization & Malformed Envelope Rejection
+// =============================================================================
+TEST(CyberV11MonitorTest, MonitorPreviewCodecRoundTripAndMalformedRejects) {
+  namespace mp = transport::monitor_preview;
+  EXPECT_EQ(mp::Key("/a/b"), "cyber/monitor/preview/v1/a/b");
+  EXPECT_EQ(mp::Key("a/b"), "cyber/monitor/preview/v1/a/b");
+  EXPECT_EQ(mp::Key("//a///b//c"), "cyber/monitor/preview/v1/a/b/c");
+  EXPECT_EQ(mp::Key("/"), "cyber/monitor/preview/v1/");
+  EXPECT_EQ(mp::Key("/a/b/"), "cyber/monitor/preview/v1/a/b");
+
+  const std::string prefix("pre\0fix\xff", 8);
+  const std::string wire = mp::Encode(1234567890123ULL, 42ULL, 9876543210123ULL,
+                                      prefix);
+  uint64_t original_size = 0;
+  uint64_t messages = 0;
+  uint64_t total_bytes = 0;
+  std::string_view decoded_prefix;
+  ASSERT_TRUE(mp::Decode(wire, &original_size, &messages, &total_bytes,
+                         &decoded_prefix));
+  EXPECT_EQ(original_size, 1234567890123ULL);
+  EXPECT_EQ(messages, 42ULL);
+  EXPECT_EQ(total_bytes, 9876543210123ULL);
+  EXPECT_EQ(decoded_prefix.size(), prefix.size());
+  EXPECT_EQ(decoded_prefix, prefix);
+
+  const std::string oversized(mp::kMaxBytes + 64, 'x');
+  const uint64_t capped_orig = mp::kMaxBytes + 4096ULL;
+  const std::string capped =
+      mp::Encode(capped_orig, 8, capped_orig + 128ULL, oversized);
+  ASSERT_TRUE(mp::Decode(capped, &original_size, &messages, &total_bytes,
+                         &decoded_prefix));
+  EXPECT_EQ(decoded_prefix.size(), mp::kMaxBytes);
+  EXPECT_EQ(original_size, capped_orig);
+  EXPECT_EQ(messages, 8ULL);
+  EXPECT_EQ(total_bytes, capped_orig + 128ULL);
+
+  const std::string sentinel = "keep";
+  auto expect_rejected = [&](const std::string& bad) {
+    uint64_t os = 11;
+    uint64_t m = 22;
+    uint64_t tb = 33;
+    std::string_view p = sentinel;
+    EXPECT_FALSE(mp::Decode(bad, &os, &m, &tb, &p)) << "payload size "
+                                                     << bad.size();
+    EXPECT_EQ(os, 11u);
+    EXPECT_EQ(m, 22u);
+    EXPECT_EQ(tb, 33u);
+    EXPECT_EQ(p, sentinel);
+  };
+
+  EXPECT_TRUE(mp::Decode(mp::Encode(1, 2, 3, ""), nullptr, nullptr, nullptr,
+                         nullptr));
+  EXPECT_TRUE(mp::Decode(mp::Encode(0, 1, 0, ""), nullptr, nullptr, nullptr,
+                         nullptr));
+  expect_rejected("");
+  expect_rejected("CMP1");
+  expect_rejected(wire.substr(0, 27));
+  std::string bad_magic = wire;
+  bad_magic[3] = '2';
+  expect_rejected(bad_magic);
+  const std::string header_only = mp::Encode(1, 2, 3, "");
+  expect_rejected(header_only + std::string(mp::kMaxBytes + 1, 'z'));
+  expect_rejected(mp::Encode(100, 0, 100, "abc"));
+  expect_rejected(mp::Encode(100, 1, 99, "abc"));
+  expect_rejected(mp::Encode(3, 1, 10, "abcd"));
+}
+
+// =============================================================================
+// 7. Zenoh Preview Receiver Path: Dedicated Keys, Deltas, Malformed & Lifecycle
+// =============================================================================
+TEST(CyberV11MonitorTest, ZenohPreviewReceiverDeltasAndLifecycle) {
+  namespace mp = transport::monitor_preview;
+  EnsureCyberInit();
+  auto* registry = transport::TransportRegistry::Instance();
+  auto* router = transport::HybridTransportRouter::Global();
+  auto backend = std::make_shared<InTestMonitorBackend>();
+  (void)registry->UnregisterBackend("test_monitor_backend");
+  ASSERT_TRUE(registry->RegisterBackend(backend));
+  router->ClearRoutes();
+  router->SetDefaultBackend("test_monitor_backend");
+
+  MonitorConfig cfg;
+  cfg.zenoh_preview = true;
+  cfg.sample_interval_ms = 500;
+  V11MonitorEngine engine(cfg);
+  struct Cleanup {
+    V11MonitorEngine* engine;
+    transport::HybridTransportRouter* router;
+    transport::TransportRegistry* registry;
+    ~Cleanup() {
+      engine->Shutdown();
+      router->ClearRoutes();
+      router->SetDefaultBackend("local");
+      (void)registry->UnregisterBackend("test_monitor_backend");
+    }
+  } cleanup{&engine, router, registry};
+
+  service_discovery::TopologyNodeSnapshot topo;
+  topo.node_name = "preview_sender_node";
+  topo.writers = {"/demo/zenoh", "/demo/other"};
+  topo.channel_backends["/demo/zenoh"] = "zenoh";
+  topo.channel_backends["/demo/other"] = "iceoryx2";
+  engine.IngestTopologySnapshot(topo);
+
+  const std::string preview_key = mp::Key("/demo/zenoh");
+  std::string err;
+  ASSERT_TRUE(engine.AttachChannel("/demo/zenoh", /*pin=*/false, &err)) << err;
+  ASSERT_TRUE(engine.AttachChannel("/demo/other", /*pin=*/false, &err)) << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 2u);
+
+  // Zenoh channel subscribes only to the dedicated preview key, no raw key.
+  EXPECT_TRUE(backend->HasSubscriber(preview_key));
+  EXPECT_FALSE(backend->HasSubscriber("/demo/zenoh"));
+  EXPECT_TRUE(backend->HasSubscriber("/demo/other"));
+
+  ChannelSnapshot snap;
+  // Raw channel data on a zenoh channel is not consumed and has no fallback.
+  const std::string raw_noise = "raw_noise_should_be_ignored";
+  EXPECT_FALSE(backend->Deliver("/demo/zenoh", raw_noise));
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 0u);
+
+  // Non-zenoh channel still receives normal raw traffic.
+  const std::string raw_other = "other_raw_payload";
+  ASSERT_TRUE(backend->Deliver("/demo/other", raw_other));
+  ChannelSnapshot other_snap;
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/other", &other_snap));
+  EXPECT_EQ(other_snap.total_msgs, 1u);
+  EXPECT_EQ(other_snap.preview_bytes, raw_other);
+
+  // Structurally and semantically malformed envelopes leave stats untouched.
+  std::string bad_magic = mp::Encode(100, 1, 100, "abc");
+  bad_magic[0] = 'X';
+  const std::vector<std::string> malformed = {
+      bad_magic,
+      mp::Encode(100, 1, 100, "") + std::string(mp::kMaxBytes + 1, 'q'),
+      mp::Encode(100, 0, 100, "abc"),
+      mp::Encode(100, 1, 99, "abc"),
+      mp::Encode(3, 1, 10, "abcd"),
+  };
+  for (const auto& wire : malformed) {
+    ASSERT_TRUE(backend->Deliver(preview_key, wire));
+  }
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 0u);
+  EXPECT_EQ(snap.total_bytes, 0u);
+  EXPECT_EQ(snap.sampled_msgs, 0u);
+  EXPECT_EQ(snap.throttled_msgs, 0u);
+  EXPECT_TRUE(snap.preview_bytes.empty());
+  EXPECT_EQ(snap.preview_orig_size, 0u);
+  EXPECT_FALSE(snap.preview_truncated);
+  EXPECT_TRUE(snap.preview_sampled);
+
+  // First valid sampled preview (orig 1024, truncated prefix 256, delta 5).
+  const std::string prefix(256, 'P');
+  const std::string wire1 = mp::Encode(1024ULL, 5ULL, 5120ULL, prefix);
+  ASSERT_TRUE(backend->Deliver(preview_key, wire1));
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 5u);
+  EXPECT_EQ(snap.total_bytes, 5120u);
+  EXPECT_EQ(snap.sampled_msgs, 1u);
+  EXPECT_EQ(snap.throttled_msgs, 4u);
+  EXPECT_EQ(snap.last_msg_size, 1024u);
+  EXPECT_EQ(snap.preview_orig_size, 1024u);
+  EXPECT_EQ(snap.preview_bytes.size(), 256u);
+  EXPECT_TRUE(snap.preview_truncated);
+  EXPECT_TRUE(snap.preview_sampled);
+  EXPECT_EQ(snap.preview_bytes, prefix);
+
+  // Within --sample-ms cap: delta stats advance, preview copy is untouched.
+  const std::string wire2 = mp::Encode(2048ULL, 3ULL, 6144ULL,
+                                       std::string(256, 'Q'));
+  ASSERT_TRUE(backend->Deliver(preview_key, wire2));
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 8u);
+  EXPECT_EQ(snap.total_bytes, 11264u);
+  EXPECT_EQ(snap.sampled_msgs, 1u);
+  EXPECT_EQ(snap.throttled_msgs, 7u);
+  EXPECT_EQ(snap.last_msg_size, 2048u);
+  EXPECT_EQ(snap.preview_orig_size, 1024u);
+  EXPECT_EQ(snap.preview_bytes, prefix);
+  EXPECT_TRUE(snap.preview_truncated);
+
+  // Paused preview freezes sample updates while stats still advance.
+  std::this_thread::sleep_for(std::chrono::milliseconds(520));
+  engine.SetPaused("/demo/zenoh", true);
+  const std::string wire3 = mp::Encode(512ULL, 2ULL, 1024ULL,
+                                       std::string(128, 'R'));
+  ASSERT_TRUE(backend->Deliver(preview_key, wire3));
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 10u);
+  EXPECT_EQ(snap.total_bytes, 12288u);
+  EXPECT_EQ(snap.sampled_msgs, 1u);
+  EXPECT_EQ(snap.throttled_msgs, 9u);
+  EXPECT_EQ(snap.last_msg_size, 512u);
+  EXPECT_EQ(snap.preview_orig_size, 1024u);
+  EXPECT_EQ(snap.preview_bytes, prefix);
+  EXPECT_TRUE(snap.preview_truncated);
+
+  // Unpause after interval: complete payload (orig 256) replaces preview.
+  EXPECT_FALSE(engine.TogglePause("/demo/zenoh"));
+  const std::string complete(256, 'S');
+  const std::string wire4 = mp::Encode(256ULL, 1ULL, 256ULL, complete);
+  ASSERT_TRUE(backend->Deliver(preview_key, wire4));
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 11u);
+  EXPECT_EQ(snap.total_bytes, 12544u);
+  EXPECT_EQ(snap.sampled_msgs, 2u);
+  EXPECT_EQ(snap.throttled_msgs, 9u);
+  EXPECT_EQ(snap.last_msg_size, 256u);
+  EXPECT_EQ(snap.preview_orig_size, 256u);
+  EXPECT_EQ(snap.preview_bytes, complete);
+  EXPECT_FALSE(snap.preview_truncated);
+  EXPECT_FALSE(snap.paused);
+
+  // Traffic rates derive from the preview delta fields.
+  const auto ov = engine.BuildOverviewSnapshot("demo/zenoh",
+                                               ChannelSortMode::kName);
+  ASSERT_EQ(ov.channels.size(), 1u);
+  EXPECT_GT(ov.channels[0].hz, 0.0);
+  EXPECT_GT(ov.channels[0].bytes_per_sec, 0.0);
+  EXPECT_TRUE(ov.channels[0].preview_sampled);
+
+  // Detach removes the dedicated preview-key reader; no further delivery.
+  engine.DetachChannel("/demo/zenoh", /*force_unpin=*/false);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 1u);
+  EXPECT_FALSE(backend->HasSubscriber(preview_key));
+  EXPECT_FALSE(backend->Deliver(preview_key, wire1));
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 11u);
+
+  // Re-attach and pin/unpin work with the preview key and clean up properly.
+  ASSERT_TRUE(engine.TogglePin("/demo/zenoh", &err)) << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 2u);
+  EXPECT_TRUE(backend->HasSubscriber(preview_key));
+  ASSERT_TRUE(backend->Deliver(preview_key, wire4));
+  ASSERT_TRUE(engine.BuildChannelDetail("/demo/zenoh", &snap));
+  EXPECT_EQ(snap.total_msgs, 12u);
+  engine.DetachChannel("/demo/zenoh", /*force_unpin=*/false);
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 2u);
+  EXPECT_TRUE(backend->HasSubscriber(preview_key));
+  ASSERT_TRUE(engine.TogglePin("/demo/zenoh", &err)) << err;
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 1u);
+  EXPECT_FALSE(backend->HasSubscriber(preview_key));
+
+  engine.Shutdown();
+  EXPECT_EQ(engine.ActiveSubscriptionCount(), 0u);
+  EXPECT_FALSE(backend->HasSubscriber("/demo/other"));
+  EXPECT_EQ(backend->SubscriberCount(), 0u);
+
+  // Raw mode remains unchanged: Zenoh channels subscribe raw, never preview.
+  MonitorConfig raw_cfg;
+  V11MonitorEngine raw_engine(raw_cfg);
+  raw_engine.IngestTopologySnapshot(topo);
+  ASSERT_TRUE(raw_engine.AttachChannel("/demo/zenoh", false, &err)) << err;
+  EXPECT_TRUE(backend->HasSubscriber("/demo/zenoh"));
+  EXPECT_FALSE(backend->HasSubscriber(preview_key));
+  const std::string raw_payload = "legacy_raw_payload";
+  ASSERT_TRUE(backend->Deliver("/demo/zenoh", raw_payload));
+  ChannelSnapshot raw_snap;
+  ASSERT_TRUE(raw_engine.BuildChannelDetail("/demo/zenoh", &raw_snap));
+  EXPECT_EQ(raw_snap.total_msgs, 1u);
+  EXPECT_EQ(raw_snap.preview_bytes, raw_payload);
+  EXPECT_FALSE(raw_snap.preview_sampled);
+  raw_engine.Shutdown();
+  EXPECT_EQ(backend->SubscriberCount(), 0u);
+
+  // Preview-looking channels with a leading slash are not prefixed again.
+  service_discovery::TopologyNodeSnapshot already;
+  already.node_name = "already_preview_node";
+  already.writers = {"/cyber/monitor/preview/v1/already"};
+  already.channel_backends["/cyber/monitor/preview/v1/already"] = "zenoh";
+  V11MonitorEngine guard_engine(cfg);
+  guard_engine.IngestTopologySnapshot(already);
+  ASSERT_TRUE(guard_engine.AttachChannel("/cyber/monitor/preview/v1/already",
+                                         false, &err))
+      << err;
+  EXPECT_TRUE(backend->HasSubscriber("/cyber/monitor/preview/v1/already"));
+  EXPECT_FALSE(backend->HasSubscriber(
+      mp::Key("/cyber/monitor/preview/v1/already")));
+  guard_engine.Shutdown();
+  EXPECT_EQ(backend->SubscriberCount(), 0u);
+
+  // Previously unknown channel (e.g. -c before first topology refresh) must
+  // still attach via the preview key in explicit preview mode.
+  const std::string unknown_channel = "/unknown/auto_preview";
+  const std::string unknown_preview_key = mp::Key(unknown_channel);
+  V11MonitorEngine unknown_engine(cfg);
+  ASSERT_TRUE(unknown_engine.AttachChannel(unknown_channel, false, &err))
+      << err;
+  EXPECT_TRUE(backend->HasSubscriber(unknown_preview_key));
+  EXPECT_FALSE(backend->HasSubscriber(unknown_channel));
+  ChannelSnapshot unknown_snap;
+  ASSERT_TRUE(unknown_engine.BuildChannelDetail(unknown_channel,
+                                                &unknown_snap));
+  EXPECT_TRUE(unknown_snap.preview_sampled);
+  const std::string unknown_wire =
+      mp::Encode(64ULL, 2ULL, 128ULL, std::string(64, 'U'));
+  ASSERT_TRUE(backend->Deliver(unknown_preview_key, unknown_wire));
+  ASSERT_TRUE(unknown_engine.BuildChannelDetail(unknown_channel,
+                                                &unknown_snap));
+  EXPECT_EQ(unknown_snap.total_msgs, 2u);
+  EXPECT_EQ(unknown_snap.total_bytes, 128u);
+  EXPECT_EQ(unknown_snap.preview_orig_size, 64u);
+  EXPECT_EQ(unknown_snap.preview_bytes, std::string(64, 'U'));
+  unknown_engine.Shutdown();
+  EXPECT_EQ(backend->SubscriberCount(), 0u);
+}
+
+// =============================================================================
+// 8. Sampled Preview UI Labels and Truncated Payload Handling
+// =============================================================================
+TEST(CyberV11MonitorTest, SampledPreviewUiLabelsAndTruncation) {
+  namespace mp = transport::monitor_preview;
+  MonitorConfig cfg;
+  cfg.zenoh_preview = true;
+  V11MonitorEngine engine(cfg);
+
+  const std::string truncated_prefix(256, 'Z');
+  engine.InjectPreviewEnvelopeForTest(
+      "/ui/truncated", mp::Encode(1024ULL, 4ULL, 4096ULL, truncated_prefix));
+
+  ChannelSnapshot snap;
+  ASSERT_TRUE(engine.BuildChannelDetail("/ui/truncated", &snap));
+  EXPECT_TRUE(snap.preview_sampled);
+  EXPECT_TRUE(snap.preview_truncated);
+  EXPECT_EQ(snap.total_msgs, 4u);
+  snap.subscribed = true;
+  snap.message_type = "apollo.cyber.proto.Chatter";
+  const auto truncated_lines = DecodePayloadPreviewLines(snap);
+  std::string truncated_joined;
+  for (const auto& l : truncated_lines) truncated_joined += l + "\n";
+  EXPECT_NE(truncated_joined.find("Sampled Zenoh preview"),
+            std::string::npos) << truncated_joined;
+  EXPECT_NE(truncated_joined.find("approximate"), std::string::npos)
+      << truncated_joined;
+  EXPECT_NE(truncated_joined.find("truncated"), std::string::npos)
+      << truncated_joined;
+  EXPECT_EQ(truncated_joined.find("Protobuf"), std::string::npos)
+      << truncated_joined;
+
+  const std::string complete("complete_payload");
+  engine.InjectPreviewEnvelopeForTest(
+      "/ui/full", mp::Encode(complete.size(), 1ULL, complete.size(), complete));
+  ASSERT_TRUE(engine.BuildChannelDetail("/ui/full", &snap));
+  EXPECT_TRUE(snap.preview_sampled);
+  EXPECT_FALSE(snap.preview_truncated);
+  EXPECT_EQ(snap.preview_bytes, complete);
+  snap.subscribed = true;
+  const auto full_lines = DecodePayloadPreviewLines(snap);
+  std::string full_joined;
+  for (const auto& l : full_lines) full_joined += l + "\n";
+  EXPECT_NE(full_joined.find("Sampled Zenoh preview"), std::string::npos)
+      << full_joined;
+  EXPECT_NE(full_joined.find("approximate"), std::string::npos) << full_joined;
 }
 
 }  // namespace

@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <locale>
 #include <map>
@@ -53,6 +54,7 @@
 #include "cyber/proto/role_attributes.pb.h"
 #include "cyber/proto/topology_change.pb.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
+#include "cyber/transport/backend/monitor_preview.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
@@ -64,6 +66,7 @@ struct MonitorConfig {
   size_t max_preview_bytes = 65536;    // Cap copied payload bytes per sample
   size_t max_active_subs = 8;          // Cap concurrent pinned subscriptions
   uint64_t stale_timeout_ms = 2000;    // Mark channel stale after silence
+  bool zenoh_preview = false;          // Read sampled preview keys for Zenoh
 
   void Clamp() {
     sample_interval_ms = std::clamp<uint64_t>(sample_interval_ms, 10, 5000);
@@ -149,6 +152,7 @@ struct ChannelSnapshot {
   std::string preview_bytes;
   uint64_t preview_orig_size = 0;
   bool preview_truncated = false;
+  bool preview_sampled = false;
 };
 
 struct MonitorOverview {
@@ -388,6 +392,20 @@ inline std::vector<std::string> FormatHexPreviewLines(const std::string& raw,
 inline std::vector<std::string> DecodePayloadPreviewLines(
     const ChannelSnapshot& snap, size_t max_lines = 512) {
   std::vector<std::string> lines;
+  const std::string sampled_note =
+      snap.preview_sampled
+          ? std::string(" [Sampled Zenoh preview, approximate") +
+                (snap.preview_truncated ? ", truncated" : "") + "]"
+          : std::string();
+  auto clamp_lines = [max_lines](std::vector<std::string>* out) {
+    if (max_lines == 0) {
+      out->clear();
+    } else if (out->size() > max_lines) {
+      out->resize(max_lines);
+      out->back() =
+          "... (truncated at " + std::to_string(max_lines) + " lines)";
+    }
+  };
   if (!snap.subscribed) {
     lines.push_back("(Not subscribed -- press Enter or Space to subscribe)");
     return lines;
@@ -397,7 +415,8 @@ inline std::vector<std::string> DecodePayloadPreviewLines(
     return lines;
   }
   if (snap.preview_bytes.empty()) {
-    lines.push_back("(Empty payload: 0 bytes)");
+    lines.push_back("(Empty payload: 0 bytes)" + sampled_note);
+    clamp_lines(&lines);
     return lines;
   }
 
@@ -409,6 +428,13 @@ inline std::vector<std::string> DecodePayloadPreviewLines(
         factory->GenerateMessageByType(snap.message_type));
     if (msg && msg->ParseFromArray(snap.preview_bytes.data(),
                                    static_cast<int>(snap.preview_bytes.size()))) {
+      const size_t header_lines = snap.preview_sampled ? 1u : 0u;
+      if (snap.preview_sampled && max_lines > 0) {
+        lines.push_back("Sampled Zenoh preview (approximate" +
+                        std::string(snap.preview_truncated ? ", truncated"
+                                                           : "") +
+                        "):");
+      }
       std::string dbg;
       detail::BoundedStringOutputStream out_stream(&dbg, 65536);
       google::protobuf::TextFormat::Printer printer;
@@ -428,24 +454,33 @@ inline std::vector<std::string> DecodePayloadPreviewLines(
       if (out_stream.truncated() && lines.size() < max_lines) {
         lines.push_back("... (Protobuf text preview capped at 64 KiB)");
       }
-      if (lines.empty()) {
+      if (lines.size() == header_lines) {
         lines.push_back("(Protobuf message: all fields at default values)");
       }
+      clamp_lines(&lines);
       return lines;
     }
   }
 
   apollo::cyber::message::ExternalMemoryDescriptor ext_desc{};
-  if (TryDecodeExternalMemoryDescriptor(snap.preview_bytes, &ext_desc)) {
-    return FormatExternalMemoryLines(ext_desc);
+  if (!snap.preview_truncated &&
+      TryDecodeExternalMemoryDescriptor(snap.preview_bytes, &ext_desc)) {
+    auto ext_lines = FormatExternalMemoryLines(ext_desc);
+    if (!ext_lines.empty() && snap.preview_sampled) {
+      ext_lines[0] += sampled_note;
+    }
+    clamp_lines(&ext_lines);
+    return ext_lines;
   }
 
   const uint64_t display_size =
       snap.preview_orig_size > 0 ? snap.preview_orig_size : snap.last_msg_size;
   lines.push_back("Raw / POD payload preview (" + FormatByteSize(display_size) +
-                  (snap.preview_truncated ? ", preview capped" : "") + "):");
+                  (snap.preview_truncated ? ", preview capped" : "") + "):" +
+                  sampled_note);
   auto hex_lines = FormatHexPreviewLines(snap.preview_bytes, 256);
   lines.insert(lines.end(), hex_lines.begin(), hex_lines.end());
+  clamp_lines(&lines);
   return lines;
 }
 
@@ -732,6 +767,20 @@ class V11MonitorEngine {
                         config_.max_preview_bytes);
   }
 
+  // Test helper: injects an encoded preview envelope through the receiver path.
+  void InjectPreviewEnvelopeForTest(const std::string& channel_name,
+                                    const std::string& wire) {
+    std::shared_ptr<ChannelRuntime> rt;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto entry = GetOrCreateChannelLocked(channel_name);
+      if (config_.zenoh_preview) entry->use_preview = true;
+      rt = entry->runtime;
+    }
+    OnPreviewMessageHotPath(rt, wire, config_.sample_interval_ms * 1000000ULL,
+                            config_.max_preview_bytes);
+  }
+
   size_t ActiveSubscriptionCount() const {
     std::lock_guard<std::mutex> lk(mtx_);
     size_t n = 0;
@@ -837,28 +886,35 @@ class V11MonitorEngine {
     // Stop unconditionally so any partially-started beacon callback is drained.
     beacon_.Stop();
 
-    std::vector<
-        std::pair<std::string,
-                  std::shared_ptr<Reader<apollo::cyber::message::RawMessage>>>>
-        readers_to_drop;
+    struct ReaderDrop {
+      std::string channel;
+      std::shared_ptr<Reader<apollo::cyber::message::RawMessage>> reader;
+    };
+    std::vector<ReaderDrop> readers_to_drop;
     std::shared_ptr<Node> node_to_drop;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       for (auto& kv : channels_) {
         if (kv.second->reader) {
-          readers_to_drop.emplace_back(kv.first, std::move(kv.second->reader));
+          const std::string& reader_ch = kv.second->reader_channel.empty()
+                                             ? kv.first
+                                             : kv.second->reader_channel;
+          readers_to_drop.push_back(
+              {reader_ch, std::move(kv.second->reader)});
+          kv.second->reader_channel.clear();
         }
         kv.second->pinned = false;
+        kv.second->use_preview = false;
       }
       node_to_drop = std::move(shared_node_);
     }
 
     for (auto& item : readers_to_drop) {
       if (node_to_drop) {
-        (void)node_to_drop->DeleteReader(item.first);
+        (void)node_to_drop->DeleteReader(item.channel);
       }
-      if (item.second) {
-        item.second->Shutdown();
+      if (item.reader) {
+        item.reader->Shutdown();
       }
     }
     readers_to_drop.clear();
@@ -892,6 +948,8 @@ class V11MonitorEngine {
     std::set<std::string> writers;
     std::set<std::string> readers;
     std::shared_ptr<Reader<apollo::cyber::message::RawMessage>> reader;
+    std::string reader_channel;
+    bool use_preview = false;
     bool pinned = false;
     double cached_hz = 0.0;
     double cached_bps = 0.0;
@@ -909,9 +967,23 @@ class V11MonitorEngine {
 
     std::shared_ptr<Node> node_to_use;
     std::shared_ptr<ChannelEntry> entry;
+    bool use_preview = false;
+    std::string reader_channel;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       entry = GetOrCreateChannelLocked(channel_name);
+      // Explicit preview mode must not silently fall back to raw when a
+      // channel is attached before topology discovery (e.g. TUI -c at start):
+      // treat unknown backend as Zenoh; known non-Zenoh channels stay raw.
+      const std::string backend_lower =
+          detail::ToLowerAscii(entry->backend);
+      use_preview = config_.zenoh_preview &&
+                    (backend_lower == "zenoh" || backend_lower.empty() ||
+                     backend_lower == "unknown") &&
+                    !IsPreviewChannel(entry->channel_name);
+      reader_channel = use_preview
+                           ? transport::monitor_preview::Key(entry->channel_name)
+                           : entry->channel_name;
       if (entry->reader != nullptr) {
         if (pin) entry->pinned = true;
         return true;
@@ -953,21 +1025,37 @@ class V11MonitorEngine {
     const uint64_t sample_interval_ns = config_.sample_interval_ms * 1000000ULL;
     const size_t max_preview = config_.max_preview_bytes;
 
-    auto reader = node_to_use->CreateReader<apollo::cyber::message::RawMessage>(
-        channel_name,
-        [rt, sample_interval_ns, max_preview](
-            const std::shared_ptr<apollo::cyber::message::RawMessage>& msg) {
-          if (!msg) return;
-          OnRawMessageHotPath(rt, msg->message, sample_interval_ns,
-                              max_preview);
-        });
+    using RawMsg = apollo::cyber::message::RawMessage;
+    std::function<void(const std::shared_ptr<RawMsg>&)> callback;
+    if (use_preview) {
+      callback = [rt, sample_interval_ns, max_preview](
+                     const std::shared_ptr<RawMsg>& msg) {
+        if (!msg) return;
+        OnPreviewMessageHotPath(rt, msg->message, sample_interval_ns,
+                                max_preview);
+      };
+    } else {
+      callback = [rt, sample_interval_ns, max_preview](
+                     const std::shared_ptr<RawMsg>& msg) {
+        if (!msg) return;
+        OnRawMessageHotPath(rt, msg->message, sample_interval_ns, max_preview);
+      };
+    }
+    auto reader =
+        node_to_use->CreateReader<RawMsg>(reader_channel, callback);
     if (!reader) {
-      if (err) *err = "Failed to subscribe to channel: " + channel_name;
+      if (err) {
+        *err = use_preview
+                   ? "Failed to subscribe to preview key: " + reader_channel
+                   : "Failed to subscribe to channel: " + channel_name;
+      }
       return false;
     }
 
     std::lock_guard<std::mutex> lk(mtx_);
     entry->reader = std::move(reader);
+    entry->reader_channel = reader_channel;
+    entry->use_preview = use_preview;
     entry->pinned = pin;
     entry->last_rate_calc_ns = detail::NowMonoNs();
     entry->runtime->window_msgs.store(0, std::memory_order_relaxed);
@@ -979,6 +1067,7 @@ class V11MonitorEngine {
                               bool force_unpin) {
     std::shared_ptr<Reader<apollo::cyber::message::RawMessage>> old_reader;
     std::shared_ptr<Node> node_ref;
+    std::string old_reader_channel;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       auto it = channels_.find(channel_name);
@@ -986,6 +1075,10 @@ class V11MonitorEngine {
       if (!force_unpin && it->second->pinned) return;
       it->second->pinned = false;
       old_reader = std::move(it->second->reader);
+      old_reader_channel = it->second->reader_channel.empty()
+                               ? channel_name
+                               : it->second->reader_channel;
+      it->second->reader_channel.clear();
       it->second->cached_hz = 0.0;
       it->second->cached_bps = 0.0;
       node_ref = shared_node_;
@@ -994,11 +1087,18 @@ class V11MonitorEngine {
     // zero observer effect is restored and subsequent re-attach succeeds.
     if (old_reader) {
       if (node_ref) {
-        (void)node_ref->DeleteReader(channel_name);
+        (void)node_ref->DeleteReader(old_reader_channel);
       }
       old_reader->Shutdown();
       old_reader.reset();
     }
+  }
+
+  static bool IsPreviewChannel(std::string_view channel) {
+    while (!channel.empty() && channel.front() == '/') {
+      channel.remove_prefix(1);
+    }
+    return channel.rfind("cyber/monitor/preview/v1", 0) == 0;
   }
 
   bool IsSelfNode(const std::string& name) const {
@@ -1014,6 +1114,85 @@ class V11MonitorEngine {
       ptr->last_rate_calc_ns = detail::NowMonoNs();
     }
     return ptr;
+  }
+
+  // Bounded-CAS local sample admission shared by raw and preview hot paths.
+  static bool TryBeginSample(const std::shared_ptr<ChannelRuntime>& rt,
+                             uint64_t now_ns, uint64_t sample_interval_ns) {
+    if (rt->paused.load(std::memory_order_acquire)) return false;
+    uint64_t prev_sample = rt->last_sample_ns.load(std::memory_order_relaxed);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      if (prev_sample != 0 &&
+          (now_ns <= prev_sample ||
+           (now_ns - prev_sample) < sample_interval_ns)) {
+        return false;
+      }
+      if (rt->last_sample_ns.compare_exchange_weak(
+              prev_sample, now_ns, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Stores a bounded preview copy; truncation is always relative to original
+  // payload size, never to an already-truncated prefix.
+  static bool StorePreviewSample(const std::shared_ptr<ChannelRuntime>& rt,
+                                 std::string_view prefix,
+                                 uint64_t original_size,
+                                 size_t max_preview_bytes) {
+    const size_t copy_len = std::min(prefix.size(), max_preview_bytes);
+    const bool truncated = original_size > static_cast<uint64_t>(copy_len);
+    std::unique_lock<std::mutex> lk(rt->preview_mtx, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    rt->preview_bytes.assign(prefix.data(), copy_len);
+    rt->preview_orig_size = original_size;
+    rt->preview_truncated = truncated;
+    return true;
+  }
+
+  // Decodes a sampled Zenoh preview envelope and folds its delta counters
+  // into the channel runtime. Malformed envelopes are rejected untouched.
+  static void OnPreviewMessageHotPath(const std::shared_ptr<ChannelRuntime>& rt,
+                                      const std::string& wire,
+                                      uint64_t sample_interval_ns,
+                                      size_t max_preview_bytes) {
+    uint64_t orig_size = 0;
+    uint64_t msgs = 0;
+    uint64_t total_bytes = 0;
+    std::string_view prefix;
+    if (!transport::monitor_preview::Decode(wire, &orig_size, &msgs,
+                                            &total_bytes, &prefix)) {
+      return;
+    }
+    const uint64_t now_ns = detail::NowMonoNs();
+    rt->total_msgs.fetch_add(msgs, std::memory_order_relaxed);
+    rt->total_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
+    rt->window_msgs.fetch_add(msgs, std::memory_order_relaxed);
+    rt->window_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
+    rt->last_msg_size.store(orig_size, std::memory_order_relaxed);
+
+    bool is_ext_mem = false;
+    if (prefix.size() == orig_size &&
+        orig_size == sizeof(apollo::cyber::message::ExternalMemoryDescriptor)) {
+      apollo::cyber::message::ExternalMemoryDescriptor desc{};
+      if (TryDecodeExternalMemoryDescriptor(std::string(prefix), &desc)) {
+        is_ext_mem = true;
+      }
+    }
+    rt->last_is_ext_mem.store(is_ext_mem, std::memory_order_relaxed);
+    rt->last_msg_ns.store(now_ns, std::memory_order_release);
+
+    if (!TryBeginSample(rt, now_ns, sample_interval_ns) ||
+        !StorePreviewSample(rt, prefix, orig_size, max_preview_bytes)) {
+      rt->throttled_msgs.fetch_add(msgs, std::memory_order_relaxed);
+      return;
+    }
+    rt->sampled_msgs.fetch_add(1, std::memory_order_relaxed);
+    if (msgs > 1) {
+      rt->throttled_msgs.fetch_add(msgs - 1, std::memory_order_relaxed);
+    }
   }
 
   // Ultra-low-overhead callback executed on transport thread:
@@ -1042,36 +1221,10 @@ class V11MonitorEngine {
     rt->last_is_ext_mem.store(is_ext_mem, std::memory_order_relaxed);
     rt->last_msg_ns.store(now_ns, std::memory_order_release);
 
-    if (rt->paused.load(std::memory_order_acquire)) {
+    if (!TryBeginSample(rt, now_ns, sample_interval_ns) ||
+        !StorePreviewSample(rt, payload, sz, max_preview_bytes)) {
       rt->throttled_msgs.fetch_add(1, std::memory_order_relaxed);
       return;
-    }
-
-    uint64_t prev_sample = rt->last_sample_ns.load(std::memory_order_relaxed);
-    if (prev_sample != 0 &&
-        (now_ns <= prev_sample ||
-         (now_ns - prev_sample) < sample_interval_ns)) {
-      rt->throttled_msgs.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-    if (!rt->last_sample_ns.compare_exchange_strong(
-            prev_sample, now_ns, std::memory_order_acq_rel,
-            std::memory_order_relaxed)) {
-      rt->throttled_msgs.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-
-    const size_t copy_len = std::min(payload.size(), max_preview_bytes);
-    const bool truncated = payload.size() > max_preview_bytes;
-    {
-      std::unique_lock<std::mutex> lk(rt->preview_mtx, std::try_to_lock);
-      if (!lk.owns_lock()) {
-        rt->throttled_msgs.fetch_add(1, std::memory_order_relaxed);
-        return;
-      }
-      rt->preview_bytes.assign(payload.data(), copy_len);
-      rt->preview_orig_size = payload.size();
-      rt->preview_truncated = truncated;
     }
     rt->sampled_msgs.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1086,6 +1239,7 @@ class V11MonitorEngine {
     snap.readers.assign(entry.readers.begin(), entry.readers.end());
     snap.subscribed = (entry.reader != nullptr);
     snap.pinned = entry.pinned;
+    snap.preview_sampled = entry.use_preview;
 
     const auto& rt = entry.runtime;
     // Acquire-load last_msg_ns first to establish happens-before with the

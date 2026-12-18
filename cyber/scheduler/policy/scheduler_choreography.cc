@@ -172,13 +172,7 @@ bool SchedulerChoreography::DispatchTask(const std::shared_ptr<CRoutine>& cr) {
     cr->set_group_name(DEFAULT_GROUP_NAME);
 
     // Enqueue task to pool runqueue.
-    {
-      WriteLockGuard<AtomicRWLock> lk(
-          ClassicContext::rq_locks_[DEFAULT_GROUP_NAME].at(cr->priority()));
-      ClassicContext::cr_group_[DEFAULT_GROUP_NAME]
-          .at(cr->priority())
-          .emplace_back(cr);
-    }
+    ClassicContext::Enqueue(cr);
   }
   return true;
 }
