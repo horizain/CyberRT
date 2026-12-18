@@ -10,6 +10,7 @@ int main() {
   TimeSyncStatus st;
   const bool ok = TimeSync::TrySyncedNow(&value, &st);
   std::cout << "state=" << st.StateName() << " mode=" << st.ModeName()
+            << " source=" << st.SourceName()
             << " local_reference=" << st.local_reference
             << " offset_ns=" << st.offset_ns
             << " frequency_ppm=" << st.frequency_ppm << " uncertainty_ns="

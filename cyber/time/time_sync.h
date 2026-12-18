@@ -11,6 +11,8 @@ namespace apollo::cyber {
 enum class TimeSyncState { kUnsynced, kSyncing, kLocked, kHoldover, kFault };
 enum class TimeSyncMode { kSystem, kVirtual };
 
+enum class TimeSyncSource : uint8_t { kNone, kLocal, kNtp, kPtp, kNtpFallback };
+
 struct TimeSyncStatus {
   TimeSyncState state = TimeSyncState::kUnsynced;
   TimeSyncMode mode = TimeSyncMode::kSystem;
@@ -21,6 +23,22 @@ struct TimeSyncStatus {
   uint64_t sample_age_ns = 0;
   uint64_t source_age_ns = 0;
   bool local_reference = false;
+  TimeSyncSource source = TimeSyncSource::kNone;
+
+  const char* SourceName() const {
+    switch (source) {
+      case TimeSyncSource::kLocal:
+        return "local";
+      case TimeSyncSource::kNtp:
+        return "ntp";
+      case TimeSyncSource::kPtp:
+        return "ptp";
+      case TimeSyncSource::kNtpFallback:
+        return "ntp_fallback";
+      default:
+        return "none";
+    }
+  }
 
   const char* StateName() const {
     switch (state) {

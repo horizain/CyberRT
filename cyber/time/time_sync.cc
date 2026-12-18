@@ -58,7 +58,7 @@ Sample ReadSample() {
   if (!(in >> version >> mode >> state >> st.local_reference >> sample.mono >>
         sample.wall >> st.offset_ns >> freq >> sample.skew_ppb >> error >>
         sample.limit >> age >> sample.timeout) ||
-      (in >> extra) || version != "CTS1" ||
+      (version != "CTS1" && version != "CTS2") ||
       (mode != "system" && mode != "virtual") || sample.mono <= 0 ||
       sample.wall <= 0 || st.offset_ns < -kMaxOffset ||
       st.offset_ns > kMaxOffset || freq < -100000000 || freq > 100000000 ||
@@ -68,6 +68,22 @@ Sample ReadSample() {
       sample.timeout > 86400 * kSecond) {
     return sample;
   }
+  if (version == "CTS2") {
+    std::string source;
+    if (st.local_reference || !(in >> source)) return sample;
+    if (source == "ptp") {
+      st.source = TimeSyncSource::kPtp;
+    } else if (source == "ntp_fallback") {
+      st.source = TimeSyncSource::kNtpFallback;
+    } else if (source != "none" || state == "locked") {
+      return sample;
+    }
+  } else if (st.local_reference) {
+    st.source = TimeSyncSource::kLocal;
+  } else if (state == "locked" || state == "holdover") {
+    st.source = TimeSyncSource::kNtp;
+  }
+  if (in >> extra) return sample;
   st.mode = mode == "virtual" ? TimeSyncMode::kVirtual : TimeSyncMode::kSystem;
   st.frequency_ppm = freq / 1000.0;
   st.uncertainty_ns = error;

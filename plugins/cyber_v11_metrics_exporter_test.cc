@@ -309,7 +309,9 @@ TEST(V11MetricsExporterTest, HttpTopologyReturnsSortedEscapedJson) {
 TEST(V11MetricsExporterTest, PhysicalClockStatusHasDedicatedMetric) {
   V11MetricsExporter exporter;
   const auto metrics = exporter.RenderMetrics();
-  EXPECT_NE(metrics.find("cyber_v11_time_sync_locked{mode=\""), std::string::npos);
+  const auto sync = metrics.find("cyber_v11_time_sync_locked{mode=\"");
+  ASSERT_NE(sync, std::string::npos);
+  EXPECT_LT(metrics.find(",source=\"", sync), metrics.find('\n', sync));
   EXPECT_NE(metrics.find("\",state=\""), std::string::npos);
 }
 

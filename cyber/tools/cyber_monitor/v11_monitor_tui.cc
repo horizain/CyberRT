@@ -274,7 +274,8 @@ void V11MonitorTui::RenderHeader(const MonitorOverview& ov, int width) {
   oss << " CyberRT V11 Monitor | " << opts_.discovery_mode_label;
   const auto sync = TimeSync::GetStatus();
   if (sync.state != TimeSyncState::kUnsynced) {
-    oss << " | " << sync.ModeName() << "/" << sync.StateName();
+    oss << " | " << sync.ModeName() << "/" << sync.StateName()
+        << "/" << sync.SourceName();
     if (sync.state == TimeSyncState::kLocked && width >= 120) {
       oss << " +/-" << sync.uncertainty_ns / 1000 << "us";
     }

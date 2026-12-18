@@ -3,6 +3,10 @@
 time_sync:
   enabled: false
   backend: chrony
+  # For hybrid clients change backend to ptp_chrony, set the physical
+  # interface below and keep master as the fallback NTP server.
+  # ptp_interface: eth0
+  # ptp_domain: 0
   mode: virtual
   # In system mode the default is read-only. Opt in to cyber only on
   # machines where no other service will discipline CLOCK_REALTIME.
