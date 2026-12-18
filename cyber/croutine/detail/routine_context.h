@@ -23,6 +23,14 @@
 
 #include "cyber/common/log.h"
 
+#if defined(__SANITIZE_ADDRESS__)
+#define CYBER_CROUTINE_ASAN 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CYBER_CROUTINE_ASAN 1
+#endif
+#endif
+
 extern "C" {
 extern void ctx_swap(void**, void**) asm("ctx_swap");
 };

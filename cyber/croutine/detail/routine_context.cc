@@ -19,6 +19,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#ifdef CYBER_CROUTINE_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -120,6 +124,11 @@ bool MakeContext(const func& f1, const void* arg, RoutineContext* ctx) {
     AERROR << "Invalid RoutineContext in MakeContext.";
     return false;
   }
+#ifdef CYBER_CROUTINE_ASAN
+  // A cancelled coroutine may leave stack-frame poison behind without
+  // unwinding; clear it on the usable stack only, never the guard page.
+  __asan_unpoison_memory_region(ctx->stack, ctx->stack_size);
+#endif
   if (ctx->stack_size < 2 * sizeof(void*) + REGISTERS_SIZE) {
     AERROR << "RoutineContext stack_size too small: " << ctx->stack_size;
     return false;

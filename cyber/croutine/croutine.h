@@ -28,6 +28,14 @@
 #include "cyber/common/log.h"
 #include "cyber/croutine/detail/routine_context.h"
 
+#if defined(__SANITIZE_THREAD__)
+#define CYBER_CROUTINE_TSAN 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define CYBER_CROUTINE_TSAN 1
+#endif
+#endif
+
 namespace apollo {
 namespace cyber {
 namespace croutine {
@@ -98,25 +106,34 @@ class CRoutine {
   CRoutine(CRoutine &) = delete;
   CRoutine &operator=(CRoutine &) = delete;
 
+#if defined(CYBER_CROUTINE_ASAN) || defined(CYBER_CROUTINE_TSAN)
+  void YieldContext(bool finished);
+#endif
+
   std::string name_;
   std::chrono::steady_clock::time_point wake_time_ =
       std::chrono::steady_clock::now();
 
   RoutineFunc func_;
-  RoutineState state_;
+  std::atomic<RoutineState> state_;
 
   std::shared_ptr<RoutineContext> context_;
 
   std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
   std::atomic_flag updated_ = ATOMIC_FLAG_INIT;
 
-  bool force_stop_ = false;
+  std::atomic<bool> force_stop_{false};
 
   int processor_id_ = -1;
   uint32_t priority_ = 0;
   uint64_t id_ = 0;
 
   std::string group_name_;
+
+#ifdef CYBER_CROUTINE_TSAN
+  void *tsan_fiber_ = nullptr;
+  void *main_fiber_ = nullptr;
+#endif
 
   static thread_local CRoutine *current_routine_;
   static thread_local char *main_stack_;
@@ -125,11 +142,19 @@ class CRoutine {
 inline void CRoutine::Yield(const RoutineState &state) {
   auto routine = GetCurrentRoutine();
   routine->set_state(state);
+#if defined(CYBER_CROUTINE_ASAN) || defined(CYBER_CROUTINE_TSAN)
+  routine->YieldContext(state == RoutineState::FINISHED);
+#else
   SwapContext(GetCurrentRoutine()->GetStack(), GetMainStack());
+#endif
 }
 
 inline void CRoutine::Yield() {
+#if defined(CYBER_CROUTINE_ASAN) || defined(CYBER_CROUTINE_TSAN)
+  GetCurrentRoutine()->YieldContext(false);
+#else
   SwapContext(GetCurrentRoutine()->GetStack(), GetMainStack());
+#endif
 }
 
 inline RoutineContext *CRoutine::GetContext() { return context_.get(); }
@@ -138,15 +163,19 @@ inline char **CRoutine::GetStack() { return &(context_->sp); }
 
 inline void CRoutine::Run() { func_(); }
 
-inline void CRoutine::set_state(const RoutineState &state) { state_ = state; }
+inline void CRoutine::set_state(const RoutineState &state) {
+  state_.store(state, std::memory_order_release);
+}
 
-inline RoutineState CRoutine::state() const { return state_; }
+inline RoutineState CRoutine::state() const {
+  return state_.load(std::memory_order_acquire);
+}
 
 inline std::chrono::steady_clock::time_point CRoutine::wake_time() const {
   return wake_time_;
 }
 
-inline void CRoutine::Wake() { state_ = RoutineState::READY; }
+inline void CRoutine::Wake() { set_state(RoutineState::READY); }
 
 inline void CRoutine::HangUp() { CRoutine::Yield(RoutineState::DATA_WAIT); }
 
@@ -171,19 +200,20 @@ inline void CRoutine::set_processor_id(int processor_id) {
 
 inline RoutineState CRoutine::UpdateState() {
   // Synchronous Event Mechanism
-  if (state_ == RoutineState::SLEEP &&
+  if (state() == RoutineState::SLEEP &&
       std::chrono::steady_clock::now() > wake_time_) {
-    state_ = RoutineState::READY;
-    return state_;
+    set_state(RoutineState::READY);
+    return state();
   }
 
   // Asynchronous Event Mechanism
-  if (!updated_.test_and_set(std::memory_order_release)) {
-    if (state_ == RoutineState::DATA_WAIT || state_ == RoutineState::IO_WAIT) {
-      state_ = RoutineState::READY;
+  if (!updated_.test_and_set(std::memory_order_acq_rel)) {
+    const auto state = this->state();
+    if (state == RoutineState::DATA_WAIT || state == RoutineState::IO_WAIT) {
+      set_state(RoutineState::READY);
     }
   }
-  return state_;
+  return state();
 }
 
 inline uint32_t CRoutine::priority() const { return priority_; }

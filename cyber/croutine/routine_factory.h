@@ -54,11 +54,17 @@ RoutineFactory CreateRoutineFactory(
   factory.SetDataVisitor(dv);
   factory.create_routine = [=]() {
     return [=]() {
-      std::shared_ptr<M0> msg;
       for (;;) {
         CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
-        if (dv->TryFetch(msg)) {
-          f(msg);
+        bool fetched = false;
+        {
+          std::shared_ptr<M0> msg;
+          fetched = dv->TryFetch(msg);
+          if (fetched) {
+            f(msg);
+          }
+        }
+        if (fetched) {
           CRoutine::Yield(RoutineState::READY);
         } else {
           CRoutine::Yield();
@@ -76,12 +82,18 @@ RoutineFactory CreateRoutineFactory(
   factory.SetDataVisitor(dv);
   factory.create_routine = [=]() {
     return [=]() {
-      std::shared_ptr<M0> msg0;
-      std::shared_ptr<M1> msg1;
       for (;;) {
         CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
-        if (dv->TryFetch(msg0, msg1)) {
-          f(msg0, msg1);
+        bool fetched = false;
+        {
+          std::shared_ptr<M0> msg0;
+          std::shared_ptr<M1> msg1;
+          fetched = dv->TryFetch(msg0, msg1);
+          if (fetched) {
+            f(msg0, msg1);
+          }
+        }
+        if (fetched) {
           CRoutine::Yield(RoutineState::READY);
         } else {
           CRoutine::Yield();
@@ -99,13 +111,19 @@ RoutineFactory CreateRoutineFactory(
   factory.SetDataVisitor(dv);
   factory.create_routine = [=]() {
     return [=]() {
-      std::shared_ptr<M0> msg0;
-      std::shared_ptr<M1> msg1;
-      std::shared_ptr<M2> msg2;
       for (;;) {
         CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
-        if (dv->TryFetch(msg0, msg1, msg2)) {
-          f(msg0, msg1, msg2);
+        bool fetched = false;
+        {
+          std::shared_ptr<M0> msg0;
+          std::shared_ptr<M1> msg1;
+          std::shared_ptr<M2> msg2;
+          fetched = dv->TryFetch(msg0, msg1, msg2);
+          if (fetched) {
+            f(msg0, msg1, msg2);
+          }
+        }
+        if (fetched) {
           CRoutine::Yield(RoutineState::READY);
         } else {
           CRoutine::Yield();
@@ -123,14 +141,20 @@ RoutineFactory CreateRoutineFactory(
   factory.SetDataVisitor(dv);
   factory.create_routine = [=]() {
     return [=]() {
-      std::shared_ptr<M0> msg0;
-      std::shared_ptr<M1> msg1;
-      std::shared_ptr<M2> msg2;
-      std::shared_ptr<M3> msg3;
       for (;;) {
         CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
-        if (dv->TryFetch(msg0, msg1, msg2, msg3)) {
-          f(msg0, msg1, msg2, msg3);
+        bool fetched = false;
+        {
+          std::shared_ptr<M0> msg0;
+          std::shared_ptr<M1> msg1;
+          std::shared_ptr<M2> msg2;
+          std::shared_ptr<M3> msg3;
+          fetched = dv->TryFetch(msg0, msg1, msg2, msg3);
+          if (fetched) {
+            f(msg0, msg1, msg2, msg3);
+          }
+        }
+        if (fetched) {
           CRoutine::Yield(RoutineState::READY);
         } else {
           CRoutine::Yield();

@@ -31,6 +31,29 @@ namespace logger {
 static const std::unordered_map<char, int> log_level_map = {
     {'F', 3}, {'E', 2}, {'W', 1}, {'I', 0}};
 
+namespace {
+
+class SpinLockGuard {
+ public:
+  explicit SpinLockGuard(std::atomic_flag& flag) : flag_(flag) {
+    while (flag_.test_and_set(std::memory_order_acquire)) {
+      cpu_relax();
+    }
+  }
+
+  ~SpinLockGuard() { flag_.clear(std::memory_order_release); }
+
+  SpinLockGuard(const SpinLockGuard&) = delete;
+  SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+
+ private:
+  std::atomic_flag& flag_;
+};
+
+std::mutex module_logger_mutex;
+
+}  // namespace
+
 AsyncLogger::AsyncLogger(google::base::Logger* wrapped) : wrapped_(wrapped) {
   active_buf_.reset(new std::deque<Msg>());
   flushing_buf_.reset(new std::deque<Msg>());
@@ -46,12 +69,16 @@ void AsyncLogger::Start() {
 }
 
 void AsyncLogger::Stop() {
-  state_.store(STOPPED, std::memory_order_release);
+  {
+    SpinLockGuard lock(flag_);
+    state_.store(STOPPED, std::memory_order_release);
+  }
   if (log_thread_.joinable()) {
     log_thread_.join();
   }
 
   FlushBuffer(active_buf_);
+  FlushBuffer(flushing_buf_);
   ACHECK(active_buf_->empty());
   ACHECK(flushing_buf_->empty());
   // std::cout << "Async Logger Stop!" << std::endl;
@@ -65,12 +92,14 @@ void AsyncLogger::Write(bool force_flush, time_t timestamp, const char* message,
   }
   if (message_len > 0) {
     auto msg_str = std::string(message, message_len);
-    while (flag_.test_and_set(std::memory_order_acquire)) {
-      cpu_relax();
+    const int level = log_level_map.at(message[0]);
+    {
+      SpinLockGuard lock(flag_);
+      if (cyber_unlikely(state_.load(std::memory_order_acquire) != RUNNING)) {
+        return;
+      }
+      active_buf_->emplace_back(timestamp, std::move(msg_str), level);
     }
-    active_buf_->emplace_back(timestamp, std::move(msg_str),
-                              log_level_map.at(message[0]));
-    flag_.clear(std::memory_order_release);
   }
 
   if (force_flush && timestamp == 0 && message && message_len == 0) {
@@ -79,6 +108,7 @@ void AsyncLogger::Write(bool force_flush, time_t timestamp, const char* message,
 }
 
 void AsyncLogger::Flush() {
+  std::lock_guard<std::mutex> lock(module_logger_mutex);
   for (auto& module_logger : module_logger_map_) {
     module_logger.second->Flush();
   }
@@ -87,20 +117,25 @@ void AsyncLogger::Flush() {
 uint32_t AsyncLogger::LogSize() { return wrapped_->LogSize(); }
 
 void AsyncLogger::RunThread() {
-  while (state_ == RUNNING) {
-    while (flag_.test_and_set(std::memory_order_acquire)) {
-      cpu_relax();
+  while (state_.load(std::memory_order_acquire) == RUNNING) {
+    {
+      SpinLockGuard lock(flag_);
+      active_buf_.swap(flushing_buf_);
     }
-    active_buf_.swap(flushing_buf_);
-    flag_.clear(std::memory_order_release);
     FlushBuffer(flushing_buf_);
-    if (active_buf_->size() < 800) {
+    bool should_sleep = false;
+    {
+      SpinLockGuard lock(flag_);
+      should_sleep = active_buf_->size() < 800;
+    }
+    if (should_sleep) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
 }
 
 void AsyncLogger::FlushBuffer(const std::unique_ptr<std::deque<Msg>>& buffer) {
+  std::lock_guard<std::mutex> lock(module_logger_mutex);
   std::string module_name = "";
   while (!buffer->empty()) {
     auto& msg = buffer->front();
@@ -121,7 +156,9 @@ void AsyncLogger::FlushBuffer(const std::unique_ptr<std::deque<Msg>>& buffer) {
                         static_cast<int>(msg.message.size()));
     buffer->pop_front();
   }
-  Flush();
+  for (auto& module_logger : module_logger_map_) {
+    module_logger.second->Flush();
+  }
 }
 
 }  // namespace logger

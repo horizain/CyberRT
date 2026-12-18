@@ -21,8 +21,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cyber/base/atomic_rw_lock.h"
@@ -58,6 +60,7 @@ class ClassicContext : public ProcessorContext {
   void Wait() override;
   void Shutdown() override;
 
+  static void Enqueue(const std::shared_ptr<CRoutine> &cr);
   static void Notify(const std::string &group_name);
   static bool RemoveCRoutine(const std::shared_ptr<CRoutine> &cr);
 
@@ -69,8 +72,12 @@ class ClassicContext : public ProcessorContext {
 
  private:
   void InitGroup(const std::string &group_name);
+  static std::pair<LOCK_QUEUE *, MULTI_PRIO_QUEUE *> GetGroupTables(
+      const std::string &group_name);
 
-  std::chrono::steady_clock::time_point wake_time_;
+  static std::shared_mutex group_table_mutex_;
+
+  int *notify_cnt_ = nullptr;
   bool need_sleep_ = false;
 
   MULTI_PRIO_QUEUE *multi_pri_rq_ = nullptr;
@@ -78,6 +85,7 @@ class ClassicContext : public ProcessorContext {
   MutexWrapper *mtx_wrapper_ = nullptr;
   CvWrapper *cw_ = nullptr;
 
+  // Kept for ABI layout compatibility.
   std::string current_grp;
 };
 

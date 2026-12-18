@@ -151,13 +151,7 @@ bool SchedulerClassic::DispatchTask(const std::shared_ptr<CRoutine>& cr) {
   }
 
   // Enqueue task.
-  {
-    WriteLockGuard<AtomicRWLock> lk(
-        ClassicContext::rq_locks_[cr->group_name()].at(cr->priority()));
-    ClassicContext::cr_group_[cr->group_name()]
-        .at(cr->priority())
-        .emplace_back(cr);
-  }
+  ClassicContext::Enqueue(cr);
 
   ClassicContext::Notify(cr->group_name());
   return true;

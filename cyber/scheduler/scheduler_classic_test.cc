@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "cyber/scheduler/policy/scheduler_classic.h"
+#include "cyber/scheduler/policy/classic_context.h"
 
 #include "gtest/gtest.h"
 
@@ -152,6 +153,95 @@ TEST(SchedulerClassicTest, sched_classic) {
   cv.notify_one();
   if (t.joinable()) {
     t.join();
+  }
+}
+
+TEST(SchedulerClassicTest, classic_context_group_notify_shutdown) {
+  const std::string group = "classic_context_group_notify_shutdown_grp";
+
+  ClassicContext::Notify(group);
+  ClassicContext ctx(group);
+  auto count_it = ClassicContext::notify_grp_.find(group);
+  ASSERT_NE(count_it, ClassicContext::notify_grp_.end());
+  EXPECT_EQ(count_it->second, 1);
+
+  ctx.Wait();
+  EXPECT_EQ(ClassicContext::notify_grp_.at(group), 0);
+
+  ClassicContext shutdown_ctx(group);
+  shutdown_ctx.Shutdown();
+  EXPECT_EQ(ClassicContext::notify_grp_.at(group), 0);
+
+  ClassicContext::Notify(group);
+  shutdown_ctx.Wait();
+  EXPECT_EQ(ClassicContext::notify_grp_.at(group), 1);
+
+  ClassicContext consumer(group);
+  consumer.Wait();
+  EXPECT_EQ(ClassicContext::notify_grp_.at(group), 0);
+}
+
+TEST(SchedulerClassicTest, classic_context_concurrent_group_paths) {
+  constexpr int kThreads = 4;
+  constexpr int kIters = 64;
+  const std::string shared_group = "classic_context_stress_shared_grp";
+  ClassicContext shared_ctx(shared_group);
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([t, &shared_group, &failures]() {
+      for (int i = 0; i < kIters; ++i) {
+        ClassicContext same_group_ctx(shared_group);
+        ClassicContext::Notify(shared_group);
+
+        const std::string group =
+            "classic_context_stress_grp_" + std::to_string(t) + "_" +
+            std::to_string(i);
+        ClassicContext ctx(group);
+        ClassicContext::Notify(group);
+        ctx.Wait();
+
+        auto cr = std::make_shared<CRoutine>(func);
+        cr->set_id(static_cast<uint64_t>(t) * kIters + i + 1);
+        cr->set_name("stress_cr_" + std::to_string(t) + "_" +
+                     std::to_string(i));
+        cr->set_group_name(group);
+        cr->set_priority(static_cast<uint32_t>(i % MAX_PRIO));
+        ClassicContext::Enqueue(cr);
+        if (!ClassicContext::RemoveCRoutine(cr)) {
+          failures.fetch_add(1);
+        }
+        same_group_ctx.Shutdown();
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  EXPECT_EQ(failures.load(), 0);
+  const int total_notifications = kThreads * kIters;
+  auto shared_count_it = ClassicContext::notify_grp_.find(shared_group);
+  ASSERT_NE(shared_count_it, ClassicContext::notify_grp_.end());
+  ASSERT_EQ(shared_count_it->second, total_notifications);
+  for (int i = 0; i < total_notifications; ++i) {
+    ASSERT_GT(ClassicContext::notify_grp_.at(shared_group), 0);
+    shared_ctx.Wait();
+  }
+  EXPECT_EQ(ClassicContext::notify_grp_.at(shared_group), 0);
+
+  for (int t = 0; t < kThreads; ++t) {
+    for (int i = 0; i < kIters; ++i) {
+      const std::string group =
+          "classic_context_stress_grp_" + std::to_string(t) + "_" +
+          std::to_string(i);
+      auto grp_it = ClassicContext::cr_group_.find(group);
+      ASSERT_NE(grp_it, ClassicContext::cr_group_.end());
+      EXPECT_TRUE(
+          grp_it->second.at(static_cast<uint32_t>(i % MAX_PRIO)).empty());
+    }
   }
 }
 

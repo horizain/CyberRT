@@ -15,16 +15,21 @@
  *****************************************************************************/
 #include "cyber/croutine/croutine.h"
 
+#include <array>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "cyber/common/global_data.h"
+#include "cyber/croutine/routine_factory.h"
 #include "cyber/cyber.h"
+#include "cyber/data/data_dispatcher.h"
 #include "cyber/init.h"
 
 namespace apollo {
@@ -32,6 +37,76 @@ namespace cyber {
 namespace croutine {
 
 void function() { CRoutine::Yield(RoutineState::IO_WAIT); }
+
+namespace {
+struct RoutineFactoryTestMessage {
+  int value = 0;
+};
+
+template <typename... Inputs>
+void VerifyRoutineFactoryReleases(const char* prefix, bool drain) {
+  constexpr size_t kCount = sizeof...(Inputs);
+  static_assert(kCount >= 1 && kCount <= 4);
+  using Msg = RoutineFactoryTestMessage;
+  std::array<uint64_t, kCount> channels{};
+  std::array<std::weak_ptr<Msg>, kCount> weaks{};
+  for (size_t i = 0; i < kCount; ++i) {
+    channels[i] = std::hash<std::string>{}(
+        std::string(prefix) + (drain ? "_w" : "_i") + std::to_string(i));
+  }
+  int calls = 0, sum = 0;
+  RoutineState first = RoutineState::FINISHED;
+  RoutineState second = RoutineState::FINISHED;
+  {
+    std::shared_ptr<data::DataVisitor<Inputs...>> dv;
+    if constexpr (kCount == 1) {
+      dv = std::make_shared<data::DataVisitor<Inputs...>>(channels[0], 1);
+    } else {
+      std::vector<data::VisitorConfig> configs;
+      for (auto ch : channels) {
+        configs.emplace_back(ch, 1);
+      }
+      dv = std::make_shared<data::DataVisitor<Inputs...>>(configs);
+    }
+    std::array<std::shared_ptr<Msg>, kCount> msgs;
+    for (size_t i = 0; i < kCount; ++i) {
+      msgs[i] = std::make_shared<Msg>();
+      msgs[i]->value = static_cast<int>(i + 1);
+      weaks[i] = msgs[i];
+    }
+    auto dispatcher = data::DataDispatcher<Msg>::Instance();
+    for (size_t i = 1; i < kCount; ++i) {
+      EXPECT_TRUE(dispatcher->HasBuffers(channels[i]));
+      // Secondary channels have no notifier; Dispatch still fills the buffer.
+      dispatcher->Dispatch(channels[i], msgs[i]);
+    }
+    EXPECT_TRUE(dispatcher->Dispatch(channels[0], msgs[0]));
+    auto factory = CreateRoutineFactory<Inputs...>(
+        [&](const auto&... fetched) {
+          ++calls;
+          sum += (0 + ... + (fetched ? fetched->value : 0));
+        },
+        dv);
+    auto cr = std::make_shared<CRoutine>(factory.create_routine());
+    std::thread worker([&]() {
+      first = cr->Resume();
+      if (drain) {
+        second = cr->Resume();
+      }
+    });
+    worker.join();
+  }
+  EXPECT_EQ(first, RoutineState::READY);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(sum, static_cast<int>(kCount * (kCount + 1) / 2));
+  if (drain) {
+    EXPECT_EQ(second, RoutineState::DATA_WAIT);
+  }
+  for (const auto& weak : weaks) {
+    EXPECT_TRUE(weak.expired());
+  }
+}
+}  // namespace
 
 TEST(Croutine, croutinetest) {
   apollo::cyber::Init("croutine_test");
@@ -129,6 +204,21 @@ TEST(Croutine, CrossThreadResumeRefreshesTls) {
     EXPECT_EQ(observed_routines[i], cr.get()) << "round " << i;
     EXPECT_EQ(observed_main_stacks[i], worker_main_stacks[i]) << "round " << i;
   }
+}
+
+TEST(Croutine, RoutineFactoryReleasesInputsBeforeYield) {
+  if (!apollo::cyber::OK()) {
+    ASSERT_TRUE(apollo::cyber::Init("croutine_test"));
+  }
+  using Msg = RoutineFactoryTestMessage;
+  VerifyRoutineFactoryReleases<Msg>("/cr_factory_1", false);
+  VerifyRoutineFactoryReleases<Msg>("/cr_factory_1", true);
+  VerifyRoutineFactoryReleases<Msg, Msg>("/cr_factory_2", false);
+  VerifyRoutineFactoryReleases<Msg, Msg>("/cr_factory_2", true);
+  VerifyRoutineFactoryReleases<Msg, Msg, Msg>("/cr_factory_3", false);
+  VerifyRoutineFactoryReleases<Msg, Msg, Msg>("/cr_factory_3", true);
+  VerifyRoutineFactoryReleases<Msg, Msg, Msg, Msg>("/cr_factory_4", false);
+  VerifyRoutineFactoryReleases<Msg, Msg, Msg, Msg>("/cr_factory_4", true);
 }
 
 }  // namespace croutine
