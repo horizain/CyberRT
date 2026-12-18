@@ -275,6 +275,9 @@ void V11MonitorTui::RenderHeader(const MonitorOverview& ov, int width) {
       << ov.pinned_subs << "/" << ov.max_active_subs << ")"
       << " | Sort:" << SortModeLabel(sort_mode_)
       << " | " << opts_.refresh_ms << "ms";
+  if (engine_ != nullptr && engine_->config().zenoh_preview) {
+    oss << " | ZenohPreview:sampled/approx";
+  }
   if (!filter_text_.empty() || editing_filter_) {
     oss << " | Filter:/" << filter_text_ << (editing_filter_ ? "_" : "");
   }
@@ -362,12 +365,20 @@ void V11MonitorTui::RenderOverview(const MonitorOverview& ov, int width,
     const bool is_sel = (idx == selected_row_);
 
     const std::string sub_str =
-        ch.subscribed ? (ch.pinned ? "[PIN]" : "[ON]") : "[lazy]";
+        ch.subscribed
+            ? (ch.preview_sampled ? (ch.pinned ? "[PIN~]" : "[PRV~]")
+                                  : (ch.pinned ? "[PIN]" : "[ON]"))
+            : "[lazy]";
     const std::string wr_str = std::to_string(ch.writers.size()) + "/" +
                                std::to_string(ch.readers.size());
-    const std::string hz_str = FormatHz(ch.hz, ch.subscribed);
+    const std::string hz_str =
+        FormatHz(ch.hz, ch.subscribed) +
+        ((ch.subscribed && ch.preview_sampled) ? "~" : "");
     const std::string bw_str =
-        ch.subscribed ? FormatBytesPerSec(ch.bytes_per_sec) : "-";
+        ch.subscribed
+            ? (ch.preview_sampled ? "~" + FormatBytesPerSec(ch.bytes_per_sec)
+                                  : FormatBytesPerSec(ch.bytes_per_sec))
+            : "-";
     const std::string type_str =
         ch.message_type.empty() ? "-" : ch.message_type;
 
@@ -410,18 +421,21 @@ void V11MonitorTui::RenderDetail(int width, int height) {
   meta1 << "Channel: " << snap.channel_name << "   Backend: " << snap.backend
         << "   Sub: "
         << (snap.subscribed ? (snap.pinned ? "PINNED" : "TRANSIENT") : "OFF")
-        << (snap.paused ? " [PAUSED]" : "");
+        << (snap.paused ? " [PAUSED]" : "")
+        << (snap.preview_sampled ? " [PREVIEW sampled/approx]" : "");
   attron(A_BOLD | COLOR_PAIR(kPairCyan));
   DrawClipped(y++, 0, width, meta1.str());
   attroff(A_BOLD | COLOR_PAIR(kPairCyan));
 
   std::ostringstream meta2;
   meta2.imbue(std::locale::classic());
-  meta2 << "Rate: " << std::fixed << std::setprecision(1) << snap.hz
-        << " Hz   BW: " << FormatBytesPerSec(snap.bytes_per_sec)
+  meta2 << (snap.preview_sampled ? "Rate(approx): " : "Rate: ") << std::fixed
+        << std::setprecision(1) << snap.hz << " Hz   BW"
+        << (snap.preview_sampled ? "(approx)" : "") << ": "
+        << FormatBytesPerSec(snap.bytes_per_sec)
         << "   LastSize: " << FormatByteSize(snap.last_msg_size)
-        << "   Msgs: " << snap.total_msgs
-        << " (Sampled:" << snap.sampled_msgs
+        << "   Msgs" << (snap.preview_sampled ? "(approx)" : "") << ": "
+        << snap.total_msgs << " (Sampled:" << snap.sampled_msgs
         << " Throttled:" << snap.throttled_msgs << ")";
   DrawClipped(y++, 0, width, meta2.str());
 
@@ -476,6 +490,7 @@ void V11MonitorTui::RenderHelp(int width, int height) {
       "  * Single Shared Node: avoids creating N nodes for N channels.",
       "  * Lock-Free Hot Path: atomic Hz/BW counters + throttled bounded payload preview.",
       "  * Capped Redraw Rate: kernel-blocked getch() timeout; <0.5% idle CPU.",
+      "  * Zenoh Preview (--zenoh-preview): reads sampled preview keys; ~ marks approximate stats.",
       "",
       "Overview Keys:",
       "  Up / Down / k / j / w / s   Move selection",

@@ -14,10 +14,12 @@
  * limitations under the License.
  *****************************************************************************/
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -30,9 +32,11 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "cyber/transport/backend/monitor_preview.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/security/security_policy.h"
 
@@ -78,6 +82,12 @@ std::string NormalizeZenohRpcKeyExpr(const std::string& service_name) {
   const std::string norm = NormalizeZenohKeyExpr(service_name);
   if (norm.empty()) return "";
   return "cyber/rpc/" + norm;
+}
+
+bool IsSplitOptionKey(const std::string& key) {
+  return key == "bulk_listen" || key == "bulk_connect" ||
+         key == "control_listen" || key == "control_connect" ||
+         key == "bulk_channel" || key == "control_channel";
 }
 
 struct LatchSample {
@@ -224,6 +234,64 @@ bool ParseUnsignedSize(const std::string& s, size_t* out) {
   return true;
 }
 
+bool ParseBoundedSize(const std::string& s, size_t lo, size_t hi, size_t* out) {
+  size_t val = 0;
+  if (!ParseUnsignedSize(s, &val) || val < lo || val > hi) return false;
+  *out = val;
+  return true;
+}
+
+bool ParseStringBool(const std::string& s, bool* out) {
+  return security::detail::ParseBoolValue(s, out);
+}
+
+int64_t SteadyNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool IsTopologyKey(const std::string& key) {
+  return key == "cyber/topology/announce" ||
+         key == "cyber/topology/discover";
+}
+
+bool IsPreviewExcludedKey(const std::string& key) {
+  return IsTopologyKey(key) || key.rfind("cyber/topology/", 0) == 0 ||
+         key.rfind("cyber/monitor/preview/", 0) == 0;
+}
+
+bool IsPrimaryReservedKey(const std::string& key) {
+  return IsPreviewExcludedKey(key) || key == "cyber/rpc" ||
+         key.rfind("cyber/rpc/", 0) == 0;
+}
+
+bool IsReservedSplitPinKey(const std::string& key) {
+  return IsPrimaryReservedKey(key) || key == "cyber/topology" ||
+         key == "cyber/monitor";
+}
+
+bool ValidateNativeEndpoint(const std::string& ep) {
+  bool is_tls = ep.rfind("tls/", 0) == 0;
+  bool is_tcp = ep.rfind("tcp/", 0) == 0;
+  if (!is_tls && !is_tcp) return false;
+  const std::string hp = ep.substr(4);
+  if (hp.empty() || hp.find_first_of(" \t\r\n") != std::string::npos) {
+    return false;
+  }
+  const auto colon = hp.rfind(':');
+  if (colon == std::string::npos || colon == 0 || colon + 1 >= hp.size()) {
+    return false;
+  }
+  if (hp.find(':') != colon) return false;
+  const std::string host = hp.substr(0, colon);
+  if (host.empty() || host.find('/') != std::string::npos) return false;
+  const std::string port_s = hp.substr(colon + 1);
+  if (port_s.size() > 1 && port_s.front() == '0') return false;
+  size_t port = 0;
+  return ParseBoundedSize(port_s, 1, 65535, &port);
+}
+
 std::string JsonStringEscape(const std::string& s) {
   std::string out;
   out.reserve(s.size() + 2);
@@ -295,11 +363,15 @@ void DeserializeMetaAttachment(const uint8_t* data, size_t len,
  */
 class ZenohTransportBackend final : public ITransportBackend {
  public:
+  static constexpr int kPrimaryLane = 0;
+  static constexpr int kBulkLane = 1;
+  static constexpr int kControlLane = 2;
+  static constexpr int kLaneCount = 3;
 #ifdef CYBER_HAS_ZENOHC
   ZenohTransportBackend() {
-    z_internal_null(&session_);
-#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
-#endif
+    for (auto& s : sessions_) {
+      z_internal_null(&s);
+    }
   }
 #endif
 
@@ -325,7 +397,20 @@ class ZenohTransportBackend final : public ITransportBackend {
     shm_threshold_.store(4096, std::memory_order_release);
     express_ = false;
     congestion_ = Z_CONGESTION_CONTROL_BLOCK;
+    monitor_preview_enabled_ = false;
+    preview_ms_ = 100;
+    preview_bytes_ = 256;
+    bulk_threshold_ = 65536;
     bool tls_enabled = false;
+    bool split_mode = false;
+    bool split_listen = false;
+    bool bulk_enabled = false;
+    bool control_enabled = false;
+    std::string primary_ep;
+    std::string bulk_ep;
+    std::string control_ep;
+    std::unordered_set<std::string> split_bulk_pins;
+    std::unordered_set<std::string> split_control_pins;
 
     if (!trimmed.empty() && trimmed.front() == '{') {
       if (zc_config_from_str(&zcfg, trimmed.c_str()) != Z_OK) {
@@ -376,17 +461,36 @@ class ZenohTransportBackend final : public ITransportBackend {
         }
       }
     } else {
-      if (z_config_default(&zcfg) != Z_OK) {
-        return false;
-      }
-      // Parse semicolon-separated key=value options:
+      // Parse semicolon-separated key=value options. Legacy keys keep their
+      // historical lenient behavior (unknown keys ignored, ranges clamped);
+      // newer keys reject invalid values. Optional bulk_*/control_* keys
+      // select the strict split TCP/TLS session contract:
       //   mode=peer|client|router;connect=tcp/127.0.0.1:7447;
       //   listen=tcp/127.0.0.1:7447;multicast=0|1;shm=1|0;shm_mb=64;
-      //   express=1|0;congestion=drop|block
+      //   express=1|0;congestion=drop|block;monitor_preview=1;
+      //   preview_ms=100;preview_bytes=256;block_timeout_ms=1500;
+      //   reconnect_ms=1000;bulk_threshold=65536;bulk_connect=...;
+      //   control_listen=...;bulk_channel=/x;control_channel=/y
       std::string mode;
       std::vector<std::string> connects;
       std::vector<std::string> listens;
+      std::vector<std::string> bulk_connects;
+      std::vector<std::string> bulk_listens;
+      std::vector<std::string> control_connects;
+      std::vector<std::string> control_listens;
+      std::vector<std::string> bulk_pin_raw;
+      std::vector<std::string> control_pin_raw;
+      bool split_invalid = false;
+      bool invalid_mode = false;
+      bool primary_endpoint_empty = false;
       int multicast = -1;
+      size_t parsed_shm_threshold = 4096;
+      size_t kv_preview_ms = 100;
+      size_t kv_preview_bytes = 256;
+      size_t kv_block_timeout_ms = 1500;
+      size_t kv_reconnect_ms = 1000;
+      size_t kv_bulk_threshold = 65536;
+      bool kv_monitor_preview = false;
 
       std::stringstream ss(trimmed);
       std::string token;
@@ -394,38 +498,191 @@ class ZenohTransportBackend final : public ITransportBackend {
         token = Trim(token);
         if (token.empty()) continue;
         const auto eq = token.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) {
+          if (IsSplitOptionKey(token)) {
+            split_mode = true;
+            split_invalid = true;
+          }
+          continue;
+        }
         const std::string k = Trim(token.substr(0, eq));
         const std::string v = Trim(token.substr(eq + 1));
-        if (k == "mode" && (v == "peer" || v == "client" || v == "router")) {
-          mode = v;
-        } else if (k == "connect" && !v.empty()) {
-          connects.push_back(v);
-        } else if (k == "listen" && !v.empty()) {
-          listens.push_back(v);
+        size_t parsed = 0;
+        if (k == "mode") {
+          if (v == "peer" || v == "client" || v == "router") {
+            mode = v;
+          } else {
+            invalid_mode = true;
+          }
+        } else if (k == "connect") {
+          if (v.empty()) {
+            primary_endpoint_empty = true;
+          } else {
+            connects.push_back(v);
+          }
+        } else if (k == "listen") {
+          if (v.empty()) {
+            primary_endpoint_empty = true;
+          } else {
+            listens.push_back(v);
+          }
+        } else if (k == "bulk_connect" || k == "bulk_listen" ||
+                   k == "control_connect" || k == "control_listen") {
+          split_mode = true;
+          if (v.empty()) {
+            split_invalid = true;
+          } else if (k == "bulk_connect") {
+            bulk_connects.push_back(v);
+          } else if (k == "bulk_listen") {
+            bulk_listens.push_back(v);
+          } else if (k == "control_connect") {
+            control_connects.push_back(v);
+          } else {
+            control_listens.push_back(v);
+          }
+        } else if (k == "bulk_channel") {
+          split_mode = true;
+          bulk_pin_raw.push_back(v);
+        } else if (k == "control_channel") {
+          split_mode = true;
+          control_pin_raw.push_back(v);
         } else if (k == "multicast") {
           multicast = (v == "0" || v == "false") ? 0 : 1;
         } else if (k == "shm" || k == "enable_shm") {
           use_shm = !(v == "0" || v == "false");
         } else if (k == "shm_mb" || k == "shm_pool_mb") {
-          size_t parsed = 64;
           if (ParseUnsignedSize(v, &parsed)) {
             shm_mb = std::max<size_t>(1, std::min<size_t>(1024, parsed));
             explicit_shm_mb = true;
           }
         } else if (k == "shm_threshold") {
-          size_t parsed = 4096;
           if (ParseUnsignedSize(v, &parsed)) {
-            shm_threshold_.store(
-                std::max<size_t>(64, std::min<size_t>(16ULL << 20, parsed)),
-                std::memory_order_release);
+            parsed_shm_threshold =
+                std::max<size_t>(64, std::min<size_t>(16ULL << 20, parsed));
           }
         } else if (k == "express") {
           express_ = !(v == "0" || v == "false");
         } else if (k == "congestion") {
           congestion_ = (v == "block") ? Z_CONGESTION_CONTROL_BLOCK
                                        : Z_CONGESTION_CONTROL_DROP;
+        } else if (k == "monitor_preview") {
+          if (!ParseStringBool(v, &kv_monitor_preview)) return false;
+        } else if (k == "preview_ms") {
+          if (!ParseBoundedSize(v, 10, 5000, &kv_preview_ms)) return false;
+        } else if (k == "preview_bytes") {
+          if (!ParseBoundedSize(v, 1, monitor_preview::kMaxBytes,
+                                &kv_preview_bytes)) {
+            return false;
+          }
+        } else if (k == "block_timeout_ms") {
+          if (!ParseBoundedSize(v, 1, 60000, &kv_block_timeout_ms)) {
+            return false;
+          }
+        } else if (k == "reconnect_ms") {
+          if (!ParseBoundedSize(v, 100, 60000, &kv_reconnect_ms)) {
+            return false;
+          }
+        } else if (k == "bulk_threshold") {
+          if (!ParseBoundedSize(v, 1, 1073741824ULL, &kv_bulk_threshold)) {
+            return false;
+          }
         }
+      }
+
+      security::TlsConfig tls_cfg;
+      std::string tls_err;
+      if (!security::ParseTlsConfigFromKv(trimmed, &tls_cfg, &tls_err)) {
+        return false;
+      }
+      if (tls_cfg.IsEnabled()) {
+        if (!security::ValidateTlsConfig(tls_cfg, &tls_err)) {
+          return false;
+        }
+        tls_enabled = true;
+      }
+      if (split_mode) {
+        if (split_invalid || invalid_mode || primary_endpoint_empty ||
+            mode == "router") {
+          return false;
+        }
+        if (connects.empty() == listens.empty()) return false;
+        split_listen = !listens.empty();
+        const auto& peps = split_listen ? listens : connects;
+        if (peps.size() != 1) return false;
+        primary_ep = peps[0];
+        auto parse_lane = [&](const std::vector<std::string>& lane_connects,
+                              const std::vector<std::string>& lane_listens,
+                              bool* enabled, std::string* ep) -> bool {
+          if (lane_connects.empty() && lane_listens.empty()) return true;
+          const auto& chosen = split_listen ? lane_listens : lane_connects;
+          const auto& other = split_listen ? lane_connects : lane_listens;
+          if (!other.empty() || chosen.size() != 1) return false;
+          if (!ValidateNativeEndpoint(chosen[0])) return false;
+          *enabled = true;
+          *ep = chosen[0];
+          return true;
+        };
+        auto parse_pins = [&](const std::vector<std::string>& raw,
+                              std::unordered_set<std::string>* out) -> bool {
+          for (const auto& pin : raw) {
+            if (pin.empty() || pin.front() != '/') return false;
+            const std::string norm = NormalizeZenohKeyExpr(pin);
+            if (norm.empty() || IsReservedSplitPinKey(norm)) return false;
+            if (!out->insert(norm).second) return false;
+          }
+          return true;
+        };
+        if (!parse_lane(bulk_connects, bulk_listens, &bulk_enabled,
+                        &bulk_ep) ||
+            !parse_lane(control_connects, control_listens, &control_enabled,
+                        &control_ep)) {
+          return false;
+        }
+        if (!parse_pins(bulk_pin_raw, &split_bulk_pins) ||
+            !parse_pins(control_pin_raw, &split_control_pins)) {
+          return false;
+        }
+        if ((!split_bulk_pins.empty() && !bulk_enabled) ||
+            (!split_control_pins.empty() && !control_enabled)) {
+          return false;
+        }
+        for (const auto& pin : split_bulk_pins) {
+          if (split_control_pins.count(pin)) return false;
+        }
+        if (!ValidateNativeEndpoint(primary_ep) ||
+            (bulk_enabled && !ValidateNativeEndpoint(bulk_ep)) ||
+            (control_enabled && !ValidateNativeEndpoint(control_ep))) {
+          return false;
+        }
+        const bool primary_tls = primary_ep.rfind("tls/", 0) == 0;
+        if ((bulk_enabled &&
+             (bulk_ep.rfind("tls/", 0) == 0) != primary_tls) ||
+            (control_enabled &&
+             (control_ep.rfind("tls/", 0) == 0) != primary_tls)) {
+          return false;
+        }
+        std::unordered_set<std::string> all_eps;
+        if (!all_eps.insert(primary_ep).second) return false;
+        if (bulk_enabled && !all_eps.insert(bulk_ep).second) return false;
+        if (control_enabled && !all_eps.insert(control_ep).second) {
+          return false;
+        }
+        if (tls_cfg.IsEnabled() && !primary_tls) return false;
+        if (multicast == 1) return false;
+        mode = mode.empty() ? "peer" : mode;
+        if (mode != "peer" && mode != "client") return false;
+        if (split_listen && mode == "client") return false;
+      } else if (tls_cfg.IsEnabled()) {
+        // Prevent silent plaintext downgrade when TLS/mTLS is enabled.
+        for (const auto& ep : connects) {
+          if (ep.rfind("tls/", 0) != 0) return false;
+        }
+        for (const auto& ep : listens) {
+          if (ep.rfind("tls/", 0) != 0) return false;
+        }
+      }
+      if (z_config_default(&zcfg) != Z_OK) {
+        return false;
       }
 
       auto insert_cfg = [&](const char* key, const std::string& json_val) {
@@ -441,15 +698,24 @@ class ZenohTransportBackend final : public ITransportBackend {
         return false;
       }
       if (!connects.empty()) {
-        std::string arr = "[";
-        for (size_t i = 0; i < connects.size(); ++i) {
-          if (i > 0) arr += ",";
-          arr += JsonStringEscape(connects[i]);
+        if (!split_mode) {
+          std::string arr = "[";
+          for (size_t i = 0; i < connects.size(); ++i) {
+            if (i > 0) arr += ",";
+            arr += JsonStringEscape(connects[i]);
+          }
+          arr += "]";
+          if (!insert_cfg("connect/endpoints", arr)) return false;
         }
-        arr += "]";
-        if (!insert_cfg("connect/endpoints", arr)) return false;
+        const size_t retry_init_ms =
+            std::min<size_t>(500, kv_reconnect_ms);
+        const std::string retry =
+            "{\"period_init_ms\":" + std::to_string(retry_init_ms) +
+            ",\"period_max_ms\":" + std::to_string(kv_reconnect_ms) +
+            ",\"period_increase_factor\":2}";
+        if (!insert_cfg("connect/retry", retry)) return false;
       }
-      if (!listens.empty()) {
+      if (!split_mode && !listens.empty()) {
         std::string arr = "[";
         for (size_t i = 0; i < listens.size(); ++i) {
           if (i > 0) arr += ",";
@@ -458,38 +724,17 @@ class ZenohTransportBackend final : public ITransportBackend {
         arr += "]";
         if (!insert_cfg("listen/endpoints", arr)) return false;
       }
-      security::TlsConfig tls_cfg;
-      std::string tls_err;
-      if (!security::ParseTlsConfigFromKv(trimmed, &tls_cfg, &tls_err)) {
-        z_drop(z_move(zcfg));
-        return false;
-      }
       if (tls_cfg.IsEnabled()) {
-        if (!security::ValidateTlsConfig(tls_cfg, &tls_err)) {
-          z_drop(z_move(zcfg));
+        for (const auto& kv : security::BuildZenohTlsJson5Entries(tls_cfg)) {
+          if (!insert_cfg(kv.first.c_str(), kv.second)) return false;
+        }
+      }
+      if (split_mode) {
+        if (!insert_cfg("scouting/multicast/enabled", "false") ||
+            !insert_cfg("scouting/gossip/enabled", "false")) {
           return false;
         }
-        // Prevent silent plaintext downgrade when TLS/mTLS is enabled.
-        for (const auto& ep : connects) {
-          if (ep.rfind("tls/", 0) != 0) {
-            z_drop(z_move(zcfg));
-            return false;
-          }
-        }
-        for (const auto& ep : listens) {
-          if (ep.rfind("tls/", 0) != 0) {
-            z_drop(z_move(zcfg));
-            return false;
-          }
-        }
-        for (const auto& kv : security::BuildZenohTlsJson5Entries(tls_cfg)) {
-          if (!insert_cfg(kv.first.c_str(), kv.second)) {
-            return false;
-          }
-        }
-        tls_enabled = true;
-      }
-      if (multicast == 0) {
+      } else if (multicast == 0) {
         if (!insert_cfg("scouting/multicast/enabled", "false")) return false;
       } else if (multicast == 1) {
         if (!insert_cfg("scouting/multicast/enabled", "true")) return false;
@@ -498,12 +743,85 @@ class ZenohTransportBackend final : public ITransportBackend {
                       use_shm ? "true" : "false")) {
         return false;
       }
+      if (!insert_cfg(
+              "transport/link/tx/queue/congestion_control/block/"
+              "wait_before_close",
+              std::to_string(kv_block_timeout_ms * 1000ULL))) {
+        return false;
+      }
+      if (!insert_cfg("transport/link/tx/queue/size/data_low", "12") ||
+          !insert_cfg("transport/link/tx/queue/size/data_high", "8")) {
+        return false;
+      }
+      if (!insert_cfg("transport/unicast/qos/enabled", "true")) {
+        return false;
+      }
+
+      shm_threshold_.store(parsed_shm_threshold, std::memory_order_release);
+      monitor_preview_enabled_ = kv_monitor_preview;
+      preview_ms_ = static_cast<uint32_t>(kv_preview_ms);
+      preview_bytes_ = kv_preview_bytes;
+      bulk_threshold_ = kv_bulk_threshold;
     }
 
     z_open_options_t open_opts;
     z_open_options_default(&open_opts);
-    if (z_open(&session_, z_move(zcfg), &open_opts) != Z_OK) {
-      z_internal_null(&session_);
+    bool opened_ok = true;
+    std::array<bool, kLaneCount> opened_lanes{false, false, false};
+    const std::array<bool, kLaneCount> want_lanes{
+        true, bulk_enabled, control_enabled};
+    if (split_mode && opened_ok) {
+      auto insert_lane_ep = [&](z_owned_config_t* c, const std::string& ep) {
+        const std::string arr = "[" + JsonStringEscape(ep) + "]";
+        const char* key =
+            split_listen ? "listen/endpoints" : "connect/endpoints";
+        return zc_config_insert_json5(z_loan_mut(*c), key, arr.c_str()) ==
+               Z_OK;
+      };
+      for (int lane = 0; lane < kLaneCount; ++lane) {
+        if (!want_lanes[lane]) continue;
+        const std::string& ep = lane == kPrimaryLane
+                                    ? primary_ep
+                                    : (lane == kBulkLane ? bulk_ep : control_ep);
+        z_owned_config_t lane_cfg;
+        z_internal_null(&lane_cfg);
+        z_config_clone(&lane_cfg, z_loan(zcfg));
+        if (!insert_lane_ep(&lane_cfg, ep)) {
+          z_drop(z_move(lane_cfg));
+          opened_ok = false;
+          break;
+        }
+        if (z_open(&sessions_[lane], z_move(lane_cfg), &open_opts) != Z_OK) {
+          z_internal_null(&sessions_[lane]);
+          opened_ok = false;
+          break;
+        }
+        opened_lanes[lane] = true;
+      }
+      z_drop(z_move(zcfg));
+      if (opened_ok) {
+        for (int lane = 0; lane < kLaneCount; ++lane) {
+          session_valid_[lane] = opened_lanes[lane];
+        }
+      }
+    } else {
+      if (z_open(&sessions_[kPrimaryLane], z_move(zcfg), &open_opts) != Z_OK) {
+        z_internal_null(&sessions_[kPrimaryLane]);
+        return false;
+      }
+      session_valid_[kPrimaryLane] = true;
+      opened_lanes[kPrimaryLane] = true;
+    }
+    if (!opened_ok) {
+      for (int lane = 0; lane < kLaneCount; ++lane) {
+        if (!opened_lanes[lane]) continue;
+        z_close_options_t close_opts;
+        z_close_options_default(&close_opts);
+        z_close(z_loan_mut(sessions_[lane]), &close_opts);
+        z_drop(z_move(sessions_[lane]));
+        z_internal_null(&sessions_[lane]);
+        session_valid_[lane] = false;
+      }
       return false;
     }
 
@@ -566,6 +884,8 @@ class ZenohTransportBackend final : public ITransportBackend {
       security::SecurityPolicy::Global()->RecordTlsSession();
     }
     config_ = config;
+    bulk_pins_ = split_bulk_pins;
+    control_pins_ = split_control_pins;
     lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
     state_ = LifecycleState::kRunning;
     initialized_.store(true, std::memory_order_release);
@@ -601,6 +921,8 @@ class ZenohTransportBackend final : public ITransportBackend {
       state_ = LifecycleState::kShuttingDown;
       lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
       initialized_.store(false, std::memory_order_release);
+      bulk_pins_.clear();
+      control_pins_.clear();
 #if defined(Z_FEATURE_UNSTABLE_API)
       if (shutdown_cancel_valid_) {
         z_cancellation_token_clone(&cancel_to_trigger, z_loan(shutdown_cancel_));
@@ -655,11 +977,15 @@ class ZenohTransportBackend final : public ITransportBackend {
       }
 #endif
 
-      z_close_options_t close_opts;
-      z_close_options_default(&close_opts);
-      z_close(z_loan_mut(session_), &close_opts);
-      z_drop(z_move(session_));
-      z_internal_null(&session_);
+      for (int lane = 0; lane < kLaneCount; ++lane) {
+        if (!session_valid_[lane]) continue;
+        z_close_options_t close_opts;
+        z_close_options_default(&close_opts);
+        z_close(z_loan_mut(sessions_[lane]), &close_opts);
+        z_drop(z_move(sessions_[lane]));
+        z_internal_null(&sessions_[lane]);
+        session_valid_[lane] = false;
+      }
 #if defined(Z_FEATURE_UNSTABLE_API)
       if (shutdown_cancel_valid_) {
         z_drop(z_move(shutdown_cancel_));
@@ -700,36 +1026,9 @@ class ZenohTransportBackend final : public ITransportBackend {
       if (state_ != LifecycleState::kRunning) {
         return false;
       }
-      auto it = publishers_.find(key);
-      if (it != publishers_.end()) {
-        pub = it->second;
-      } else {
-        z_view_keyexpr_t ke;
-        if (z_view_keyexpr_from_str(&ke, key.c_str()) != Z_OK) {
-          return false;
-        }
-        auto holder = std::make_shared<PublisherHolder>();
-        z_publisher_options_t opts;
-        z_publisher_options_default(&opts);
-        opts.is_express = express_;
-        opts.congestion_control = congestion_;
-        auto qit = channel_qos_.find(key);
-        if (qit != channel_qos_.end()) {
-          if (qit->second.reliability == QosReliability::kBestEffort) {
-            opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
-            opts.is_express = true;
-          } else if (qit->second.reliability == QosReliability::kReliable) {
-            opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
-            opts.is_express = false;
-          }
-        }
-        if (z_declare_publisher(z_loan(session_), &holder->pub, z_loan(ke),
-                                &opts) != Z_OK) {
-          return false;
-        }
-        holder->valid = true;
-        publishers_.emplace(key, holder);
-        pub = std::move(holder);
+      pub = AcquirePublisherLocked(key, size);
+      if (!pub) {
+        return false;
       }
     }
 
@@ -791,12 +1090,14 @@ class ZenohTransportBackend final : public ITransportBackend {
     z_publisher_put_options_default(&put_opts);
     put_opts.attachment = z_move(attachment);
 
+    PreviewPlan preview_plan = PreparePreviewForPut(pub, data, size);
     const z_result_t rc =
         z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
-    pub.reset();
     if (rc == Z_OK) {
       RecordNativeLatch(key, data, size, info);
+      FinishPreviewPut(pub, std::move(preview_plan));
     }
+    pub.reset();
     return rc == Z_OK;
   }
 
@@ -901,36 +1202,9 @@ class ZenohTransportBackend final : public ITransportBackend {
       if (state_ != LifecycleState::kRunning) {
         return false;
       }
-      auto it = publishers_.find(key);
-      if (it != publishers_.end()) {
-        pub = it->second;
-      } else {
-        z_view_keyexpr_t ke;
-        if (z_view_keyexpr_from_str(&ke, key.c_str()) != Z_OK) {
-          return false;
-        }
-        auto holder = std::make_shared<PublisherHolder>();
-        z_publisher_options_t opts;
-        z_publisher_options_default(&opts);
-        opts.is_express = express_;
-        opts.congestion_control = congestion_;
-        auto qit = channel_qos_.find(key);
-        if (qit != channel_qos_.end()) {
-          if (qit->second.reliability == QosReliability::kBestEffort) {
-            opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
-            opts.is_express = true;
-          } else if (qit->second.reliability == QosReliability::kReliable) {
-            opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
-            opts.is_express = false;
-          }
-        }
-        if (z_declare_publisher(z_loan(session_), &holder->pub, z_loan(ke),
-                                &opts) != Z_OK) {
-          return false;
-        }
-        holder->valid = true;
-        publishers_.emplace(key, holder);
-        pub = std::move(holder);
+      pub = AcquirePublisherLocked(key, logical_size);
+      if (!pub) {
+        return false;
       }
     }
 
@@ -940,6 +1214,8 @@ class ZenohTransportBackend final : public ITransportBackend {
         raw_data != nullptr && logical_size > 0) {
       latch_copy.assign(reinterpret_cast<const char*>(raw_data), logical_size);
     }
+    PreviewPlan preview_plan =
+        PreparePreviewForPut(pub, raw_data, logical_size);
     z_owned_bytes_t payload;
     state->consumed = true;
     if (z_bytes_from_shm_mut(&payload, z_move(state->shm_buf)) != Z_OK) {
@@ -965,11 +1241,13 @@ class ZenohTransportBackend final : public ITransportBackend {
 
     const z_result_t rc =
         z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
-    pub.reset();
-    if (rc == Z_OK && need_latch &&
-        logical_size <= TransportQos::kMaxLatchBytesPerChannel) {
-      RecordNativeLatch(key, latch_copy.data(), latch_copy.size(), info);
+    if (rc == Z_OK) {
+      if (need_latch && logical_size <= TransportQos::kMaxLatchBytesPerChannel) {
+        RecordNativeLatch(key, latch_copy.data(), latch_copy.size(), info);
+      }
+      FinishPreviewPut(pub, std::move(preview_plan));
     }
+    pub.reset();
     return rc == Z_OK;
 #else
     return ITransportBackend::PublishLoaned(channel, std::move(buffer), info);
@@ -987,7 +1265,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
 
     std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(mtx_);
     if (state_ != LifecycleState::kRunning) {
       return false;
     }
@@ -997,20 +1275,31 @@ class ZenohTransportBackend final : public ITransportBackend {
       return false;
     }
 
-    auto* ctx = new CallbackCtx{std::move(callback)};
-    z_owned_closure_sample_t closure;
-    z_closure_sample(&closure, &ZenohTransportBackend::OnSample,
-                     &ZenohTransportBackend::OnDrop, ctx);
-
-    auto holder = std::make_shared<SubscriberHolder>();
-    z_subscriber_options_t sub_opts;
-    z_subscriber_options_default(&sub_opts);
-    if (z_declare_subscriber(z_loan(session_), &holder->sub, z_loan(ke),
-                             z_move(closure), &sub_opts) != Z_OK) {
-      return false;
+    const bool primary_only = IsPrimaryReservedKey(key);
+    std::vector<std::shared_ptr<SubscriberHolder>> declared;
+    for (int lane = 0; lane < kLaneCount; ++lane) {
+      if (!session_valid_[lane]) continue;
+      if (lane != kPrimaryLane && primary_only) continue;
+      auto* ctx = new CallbackCtx{callback};
+      z_owned_closure_sample_t closure;
+      z_closure_sample(&closure, &ZenohTransportBackend::OnSample,
+                       &ZenohTransportBackend::OnDrop, ctx);
+      auto holder = std::make_shared<SubscriberHolder>();
+      z_subscriber_options_t sub_opts;
+      z_subscriber_options_default(&sub_opts);
+      if (z_declare_subscriber(z_loan(sessions_[lane]), &holder->sub,
+                               z_loan(ke), z_move(closure),
+                               &sub_opts) != Z_OK) {
+        lk.unlock();
+        declared.clear();
+        return false;
+      }
+      holder->valid = true;
+      declared.push_back(std::move(holder));
     }
-    holder->valid = true;
-    subscribers_[key].push_back(std::move(holder));
+    if (declared.empty()) return false;
+    auto& vec = subscribers_[key];
+    for (auto& h : declared) vec.push_back(std::move(h));
     return true;
   }
 
@@ -1090,7 +1379,8 @@ class ZenohTransportBackend final : public ITransportBackend {
       z_queryable_options_t q_opts;
       z_queryable_options_default(&q_opts);
       q_opts.complete = true;
-      if (z_declare_queryable(z_loan(session_), &holder->queryable, z_loan(ke),
+      if (z_declare_queryable(z_loan(sessions_[kPrimaryLane]), &holder->queryable,
+                              z_loan(ke),
                               z_move(closure), &q_opts) != Z_OK) {
         return false;
       }
@@ -1210,7 +1500,8 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
 
     const z_result_t get_rc =
-        z_get(z_loan(session_), z_loan(ke), "", z_move(reply_cb), &get_opts);
+        z_get(z_loan(sessions_[kPrimaryLane]), z_loan(ke), "",
+          z_move(reply_cb), &get_opts);
     if (get_rc != Z_OK) {
       return false;
     }
@@ -1275,10 +1566,39 @@ class ZenohTransportBackend final : public ITransportBackend {
     RawMessageCallback cb;
   };
 
+  struct PreviewState {
+    std::mutex mutex;
+    uint64_t pending_messages = 0;
+    uint64_t pending_bytes = 0;
+    int64_t last_preview_ns = 0;
+    bool had_matching = false;
+    uint32_t preview_ms = 100;
+    size_t preview_bytes = 256;
+  };
+
+  struct PreviewPlan {
+    std::shared_ptr<PreviewState> state;
+    std::string prefix;
+    size_t original_size = 0;
+    bool enabled = false;
+    bool matching = false;
+    bool sampled = false;
+  };
+
   struct PublisherHolder {
     z_owned_publisher_t pub;
+    z_owned_publisher_t preview_pub;
     bool valid = false;
+    bool preview_valid = false;
+    std::shared_ptr<PreviewState> preview_state;
+    PublisherHolder() {
+      z_internal_null(&pub);
+      z_internal_null(&preview_pub);
+    }
     ~PublisherHolder() {
+      if (preview_valid) {
+        z_drop(z_move(preview_pub));
+      }
       if (valid) {
         z_drop(z_move(pub));
       }
@@ -1511,8 +1831,15 @@ class ZenohTransportBackend final : public ITransportBackend {
   std::atomic<uint64_t> lifecycle_epoch_{0};
   bool express_ = true;
   z_congestion_control_t congestion_ = Z_CONGESTION_CONTROL_DROP;
+  bool monitor_preview_enabled_ = false;
+  uint32_t preview_ms_ = 100;
+  size_t preview_bytes_ = 256;
+  size_t bulk_threshold_ = 65536;
   std::string config_;
-  z_owned_session_t session_;
+  std::array<z_owned_session_t, kLaneCount> sessions_;
+  std::array<bool, kLaneCount> session_valid_{false, false, false};
+  std::unordered_set<std::string> bulk_pins_;
+  std::unordered_set<std::string> control_pins_;
 #if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
   std::mutex shm_mtx_;
   std::shared_ptr<ShmProviderHolder> shm_provider_;
@@ -1762,6 +2089,218 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
   }
 
+  std::shared_ptr<PublisherHolder> AcquirePublisherLocked(const std::string& key,
+                                                         size_t msg_size) noexcept {
+    auto it = publishers_.find(key);
+    if (it != publishers_.end()) {
+      return it->second;
+    }
+    try {
+      z_view_keyexpr_t ke;
+      if (z_view_keyexpr_from_str(&ke, key.c_str()) != Z_OK) {
+        return nullptr;
+      }
+      auto holder = std::make_shared<PublisherHolder>();
+      z_publisher_options_t opts;
+      z_publisher_options_default(&opts);
+      opts.allowed_destination = Z_LOCALITY_ANY;
+      opts.is_express = express_;
+      opts.congestion_control = congestion_;
+      if (IsTopologyKey(key)) {
+        opts.priority = Z_PRIORITY_INTERACTIVE_HIGH;
+        opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
+#if defined(Z_FEATURE_UNSTABLE_API)
+        opts.reliability = Z_RELIABILITY_BEST_EFFORT;
+#endif
+      } else {
+        opts.priority = (msg_size >= bulk_threshold_) ? Z_PRIORITY_DATA_LOW
+                                                      : Z_PRIORITY_DATA_HIGH;
+        auto qit = channel_qos_.find(key);
+        if (qit != channel_qos_.end()) {
+          if (qit->second.reliability == QosReliability::kBestEffort) {
+            opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
+            opts.is_express = true;
+#if defined(Z_FEATURE_UNSTABLE_API)
+            opts.reliability = Z_RELIABILITY_BEST_EFFORT;
+#endif
+          } else if (qit->second.reliability == QosReliability::kReliable) {
+            opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
+            opts.is_express = false;
+#if defined(Z_FEATURE_UNSTABLE_API)
+            opts.reliability = Z_RELIABILITY_RELIABLE;
+#endif
+          }
+        }
+      }
+      int lane = kPrimaryLane;
+      if (!IsPrimaryReservedKey(key)) {
+        if (control_pins_.count(key)) {
+          if (!session_valid_[kControlLane]) return nullptr;
+          lane = kControlLane;
+        } else if (bulk_pins_.count(key)) {
+          if (!session_valid_[kBulkLane]) return nullptr;
+          lane = kBulkLane;
+        } else if (session_valid_[kBulkLane] &&
+                   msg_size >= bulk_threshold_) {
+          lane = kBulkLane;
+        }
+      }
+      if (!session_valid_[lane]) return nullptr;
+      if (z_declare_publisher(z_loan(sessions_[lane]), &holder->pub,
+                              z_loan(ke), &opts) != Z_OK) {
+        return nullptr;
+      }
+      holder->valid = true;
+      if (!IsPreviewExcludedKey(key)) {
+        MaybeDeclarePreviewPublisherLocked(key, holder.get());
+      }
+      publishers_.emplace(key, holder);
+      return holder;
+    } catch (...) {
+      return nullptr;
+    }
+  }
+
+  void MaybeDeclarePreviewPublisherLocked(const std::string& key,
+                                          PublisherHolder* holder) noexcept {
+    if (!monitor_preview_enabled_ || holder == nullptr) return;
+    try {
+      const std::string preview_key = monitor_preview::Key(key);
+      if (preview_key.empty()) return;
+      z_view_keyexpr_t pke;
+      if (z_view_keyexpr_from_str(&pke, preview_key.c_str()) != Z_OK) {
+        return;
+      }
+      z_publisher_options_t opts;
+      z_publisher_options_default(&opts);
+      opts.allowed_destination = Z_LOCALITY_ANY;
+      opts.priority = Z_PRIORITY_BACKGROUND;
+      opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
+      opts.is_express = false;
+#if defined(Z_FEATURE_UNSTABLE_API)
+      opts.reliability = Z_RELIABILITY_BEST_EFFORT;
+#endif
+      if (z_declare_publisher(z_loan(sessions_[kPrimaryLane]),
+                              &holder->preview_pub,
+                              z_loan(pke), &opts) != Z_OK) {
+        return;
+      }
+      holder->preview_valid = true;
+      auto state = std::make_shared<PreviewState>();
+      state->preview_ms = preview_ms_;
+      state->preview_bytes =
+          std::min(preview_bytes_, monitor_preview::kMaxBytes);
+      holder->preview_state = std::move(state);
+    } catch (...) {
+    }
+  }
+
+  PreviewPlan PreparePreviewForPut(const std::shared_ptr<PublisherHolder>& pub,
+                                   const void* data, size_t size) noexcept {
+    PreviewPlan plan;
+    try {
+      if (!pub || !pub->preview_valid || !pub->preview_state) {
+        return plan;
+      }
+      plan.enabled = true;
+      plan.original_size = size;
+      plan.state = pub->preview_state;
+      z_matching_status_t status{false};
+      if (z_publisher_get_matching_status(z_loan(pub->preview_pub), &status) !=
+              Z_OK ||
+          !status.matching) {
+        return plan;
+      }
+      plan.matching = true;
+      auto& state = *plan.state;
+      const int64_t now_ns = SteadyNowNs();
+      bool due = false;
+      {
+        // Contention loses telemetry metadata only; publishing never blocks.
+        std::unique_lock<std::mutex> lk(state.mutex, std::try_to_lock);
+        if (!lk.owns_lock()) return {};
+        if (!state.had_matching) {
+          state.had_matching = true;
+          state.pending_messages = 0;
+          state.pending_bytes = 0;
+          state.last_preview_ns = 0;
+        }
+        const int64_t last = state.last_preview_ns;
+        const int64_t interval_ns =
+            static_cast<int64_t>(state.preview_ms) * 1000000LL;
+        due = last == 0 || now_ns < last || now_ns - last >= interval_ns;
+      }
+      if (due) {
+        plan.sampled = true;
+        if (size > 0 && data != nullptr) {
+          const size_t copy_len = std::min(size, state.preview_bytes);
+          if (copy_len > 0) {
+            plan.prefix.assign(static_cast<const char*>(data), copy_len);
+          }
+        }
+      }
+    } catch (...) {
+      plan.prefix.clear();
+      plan.sampled = false;
+    }
+    return plan;
+  }
+
+  void FinishPreviewPut(const std::shared_ptr<PublisherHolder>& pub,
+                        PreviewPlan&& plan) noexcept {
+    if (!plan.enabled || !plan.state) return;
+    uint64_t messages = 0;
+    uint64_t total_bytes = 0;
+    bool send = false;
+    try {
+      auto& state = *plan.state;
+      // Non-blocking short state update; contend drops telemetry only.
+      std::unique_lock<std::mutex> lk(state.mutex, std::try_to_lock);
+      if (!lk.owns_lock()) return;
+      if (!plan.matching) {
+        state.had_matching = false;
+        state.pending_messages = 0;
+        state.pending_bytes = 0;
+        state.last_preview_ns = 0;
+        return;
+      }
+      state.had_matching = true;
+      ++state.pending_messages;
+      state.pending_bytes += plan.original_size;
+      if (plan.sampled) {
+        const int64_t now_ns = SteadyNowNs();
+        const int64_t last = state.last_preview_ns;
+        const int64_t interval_ns =
+            static_cast<int64_t>(state.preview_ms) * 1000000LL;
+        if (last == 0 || now_ns < last || now_ns - last >= interval_ns) {
+          messages = state.pending_messages;
+          total_bytes = state.pending_bytes;
+          state.pending_messages = 0;
+          state.pending_bytes = 0;
+          state.last_preview_ns = now_ns;
+          send = true;
+        }
+      }
+    } catch (...) {
+      return;
+    }
+    if (!send || !pub || !pub->preview_valid) return;
+    try {
+      const std::string wire = monitor_preview::Encode(
+          plan.original_size, messages, total_bytes, plan.prefix);
+      z_owned_bytes_t payload;
+      if (z_bytes_copy_from_buf(
+              &payload, reinterpret_cast<const uint8_t*>(wire.data()),
+              wire.size()) != Z_OK) {
+        return;
+      }
+      z_publisher_put_options_t opts;
+      z_publisher_put_options_default(&opts);
+      (void)z_publisher_put(z_loan(pub->preview_pub), z_move(payload), &opts);
+    } catch (...) {
+    }
+  }
+
   std::unordered_map<std::string, TransportQos> channel_qos_;
   std::unordered_map<std::string, uint32_t> pub_qos_refs_;
   mutable std::mutex latch_mtx_;
@@ -1774,6 +2313,32 @@ class ZenohTransportBackend final : public ITransportBackend {
     std::lock_guard<std::mutex> lk(mtx_);
     if (initialized_.load(std::memory_order_acquire)) {
       return true;
+    }
+    auto trim_copy = [](const std::string& s) {
+      size_t start = 0;
+      while (start < s.size() &&
+             std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+      }
+      size_t end = s.size();
+      while (end > start &&
+             std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+      }
+      return s.substr(start, end - start);
+    };
+    const std::string shim_trimmed = trim_copy(config);
+    if (shim_trimmed.empty() || shim_trimmed.front() != '{') {
+      std::stringstream ss(shim_trimmed);
+      std::string token;
+      while (std::getline(ss, token, ';')) {
+        token = trim_copy(token);
+        if (token.empty()) continue;
+        const auto eq = token.find('=');
+        const std::string k =
+            trim_copy(eq == std::string::npos ? token : token.substr(0, eq));
+        if (IsSplitOptionKey(k)) return false;
+      }
     }
     security::TlsConfig tls_cfg;
     std::string tls_err;

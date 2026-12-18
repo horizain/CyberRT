@@ -98,6 +98,10 @@ void PrintUsage(const char* argv0, std::ostream& os) {
         "(1..64, default: 8)\n"
      << "  --max-preview-bytes <N>     Max payload bytes copied per sample "
         "(256..1048576, default: 65536)\n"
+     << "  --zenoh-preview             Read sampled Zenoh preview keys for "
+        "Zenoh channels\n"
+     << "                              (default: off; needs publisher "
+        "monitor_preview=1)\n"
      << "  --no-zenoh                  Disable V11 Zenoh topology beacon\n"
      << "  --no-dds                    Disable legacy DDS TopologyManager\n"
      << "  -h, --help                  Show this help message\n";
@@ -130,6 +134,10 @@ bool ParseArgs(int argc, char** argv, MonitorCliOptions* opts,
     }
     if (arg == "--no-dds") {
       opts->enable_dds = false;
+      continue;
+    }
+    if (arg == "--zenoh-preview") {
+      opts->engine_cfg.zenoh_preview = true;
       continue;
     }
     auto require_non_empty = [&](const std::string& flag,
