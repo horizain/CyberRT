@@ -130,6 +130,7 @@ struct HybridTransportRouter::ScopedChannelEntry {
     RawMessageCallback cb;
     std::shared_ptr<MonitoredSub> monitor;
     std::shared_ptr<std::atomic<bool>> alive;
+    std::shared_ptr<SubscriptionDelivery> delivery;
     uint32_t tl_depth = 0;
   };
 
@@ -574,6 +575,7 @@ HybridTransportRouter::HybridTransportRouter(std::string default_backend,
       default_backend_(std::move(default_backend)) {}
 
 HybridTransportRouter::~HybridTransportRouter() {
+  std::unordered_map<SubscriptionId, std::shared_ptr<MonitoredSub>> monitored;
   {
     std::lock_guard<std::mutex> lk(qos_mtx_);
     qos_stop_ = true;
@@ -582,31 +584,56 @@ HybridTransportRouter::~HybridTransportRouter() {
         kv.second->alive.store(false, std::memory_order_release);
       }
     }
-    monitored_subs_.clear();
+    monitored.swap(monitored_subs_);
   }
   qos_cv_.notify_all();
   if (qos_thread_.joinable()) {
     qos_thread_.join();
   }
+  monitored.clear();
   {
     std::lock_guard<std::mutex> lk(latch_mtx_);
     latch_caches_.clear();
   }
 
   std::vector<std::pair<TransportBackendPtr, std::string>> to_unsub;
+  std::vector<ScopedChannelEntry::SubSlot> removed_slots;
+  std::vector<std::shared_ptr<SubscriptionDelivery>> deliveries;
+  std::unordered_map<std::string, std::shared_ptr<ScopedChannelEntry>> entries;
+  std::unordered_map<SubscriptionId, ScopedSubHandle> handles;
   {
     std::lock_guard<std::mutex> lk(sub_mtx_);
-    for (auto& kv : scoped_channels_) {
-      if (kv.second && kv.second->backend &&
-          kv.second->state == ScopedChannelEntry::State::kActive) {
-        to_unsub.emplace_back(kv.second->backend, kv.second->channel);
+    entries.swap(scoped_channels_);
+    handles.swap(scoped_handles_);
+    for (auto& kv : entries) {
+      auto& entry = kv.second;
+      if (!entry) {
+        continue;
       }
+      if (entry->backend &&
+          entry->state == ScopedChannelEntry::State::kActive) {
+        to_unsub.emplace_back(entry->backend, entry->channel);
+      }
+      std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
+      for (auto& slot : entry->callbacks) {
+        if (slot.alive) {
+          slot.alive->store(false, std::memory_order_release);
+        }
+        if (slot.delivery) {
+          deliveries.push_back(slot.delivery);
+        }
+        removed_slots.push_back(std::move(slot));
+      }
+      entry->callbacks.clear();
+      entry->recent_samples.clear();
+      entry->recent_bytes = 0;
     }
-    scoped_channels_.clear();
-    scoped_handles_.clear();
   }
   for (auto& item : to_unsub) {
     item.first->Unsubscribe(item.second);
+  }
+  for (auto& delivery : deliveries) {
+    delivery->Stop();
   }
 }
 
@@ -1171,7 +1198,16 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
     const std::string& channel, RawMessageCallback callback,
     const TransportQos& qos, QosEventCallback event_cb,
     TransportBackendPtr pinned_backend) {
-  if (channel.empty() || !callback) {
+  return SubscribeScoped(channel, std::move(callback), qos,
+                         std::move(event_cb), std::move(pinned_backend),
+                         DeliveryOptions{});
+}
+
+HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
+    const std::string& channel, RawMessageCallback callback,
+    const TransportQos& qos, QosEventCallback event_cb,
+    TransportBackendPtr pinned_backend, const DeliveryOptions& delivery) {
+  if (channel.empty() || !callback || !delivery.Valid()) {
     return 0;
   }
   if (!Authorize(security::ResourceType::kTopic,
@@ -1182,6 +1218,22 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
                                 : ResolveBackend(channel);
   if (!backend) {
     return 0;
+  }
+
+  std::shared_ptr<SubscriptionDelivery> delivery_handle;
+  RawMessageCallback slot_cb;
+  if (delivery.Enabled()) {
+    delivery_handle =
+        SubscriptionDelivery::Create(delivery, std::move(callback));
+    if (!delivery_handle) {
+      return 0;
+    }
+    slot_cb = [delivery_handle](const void* data, size_t size,
+                                const MessageInfo& info) {
+      delivery_handle->Submit(data, size, info);
+    };
+  } else {
+    slot_cb = std::move(callback);
   }
 
   const std::string key = MakeChannelKey(backend.get(), channel);
@@ -1207,7 +1259,7 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
   const uint32_t tl_depth = qos.IsTransientLocal() ? qos.EffectiveDepth() : 0;
   RawMessageCallback replay_cb_copy;
   if (qos.IsTransientLocal()) {
-    RawMessageCallback inner_cb = callback;
+    RawMessageCallback inner_cb = slot_cb;
     replay_cb_copy = [slot_alive, monitor, inner_cb = std::move(inner_cb)](
                          const void* data, size_t size,
                          const MessageInfo& info) {
@@ -1244,7 +1296,8 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
                 std::max(entry->recent_max_depth, tl_depth);
           }
           entry->callbacks.push_back(ScopedChannelEntry::SubSlot{
-              sub_id, std::move(callback), monitor, slot_alive, tl_depth});
+              sub_id, std::move(slot_cb), monitor, slot_alive, delivery_handle,
+              tl_depth});
         }
         scoped_channels_[key] = entry;
         scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
@@ -1260,7 +1313,8 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
                 std::max(existing->recent_max_depth, tl_depth);
           }
           existing->callbacks.push_back(ScopedChannelEntry::SubSlot{
-              sub_id, std::move(callback), monitor, slot_alive, tl_depth});
+              sub_id, std::move(slot_cb), monitor, slot_alive, delivery_handle,
+              tl_depth});
         }
         scoped_handles_[sub_id] = ScopedSubHandle{key, backend, channel};
         lk.unlock();
@@ -1336,6 +1390,9 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
       }
       const uint64_t now_mono = NowMonoNs();
       for (const auto& slot : snapshot) {
+        if (slot.alive && !slot.alive->load(std::memory_order_acquire)) {
+          continue;
+        }
         if (slot.monitor && slot.monitor->alive.load(std::memory_order_acquire)) {
           slot.monitor->last_msg_mono_ns.store(now_mono,
                                                std::memory_order_release);
@@ -1372,6 +1429,7 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
             ? backend->SubscribeWithQos(channel, qos, std::move(dispatch_cb),
                                         nullptr)
             : backend->Subscribe(channel, std::move(dispatch_cb));
+    std::vector<ScopedChannelEntry::SubSlot> removed_slots;
     {
       std::lock_guard<std::mutex> lk(sub_mtx_);
       if (ok) {
@@ -1383,10 +1441,25 @@ HybridTransportRouter::SubscriptionId HybridTransportRouter::SubscribeScoped(
         if (it != scoped_channels_.end() && it->second == entry) {
           scoped_channels_.erase(it);
         }
+        std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
+        for (auto& slot : entry->callbacks) {
+          if (slot.alive) {
+            slot.alive->store(false, std::memory_order_release);
+          }
+          removed_slots.push_back(std::move(slot));
+        }
+        entry->callbacks.clear();
+        entry->recent_samples.clear();
+        entry->recent_bytes = 0;
       }
     }
     sub_cv_.notify_all();
     if (!ok) {
+      for (auto& slot : removed_slots) {
+        if (slot.delivery) {
+          slot.delivery->Stop();
+        }
+      }
       return 0;
     }
     if (qos.IsTransientLocal() && !native_qos) {
@@ -1415,6 +1488,7 @@ void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
   std::string channel_to_unsub;
   std::string key_to_erase;
   std::shared_ptr<ScopedChannelEntry> unsub_entry;
+  std::vector<ScopedChannelEntry::SubSlot> removed_slots;
   {
     std::unique_lock<std::mutex> lk(sub_mtx_);
     for (;;) {
@@ -1436,21 +1510,20 @@ void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
       bool empty_now = false;
       {
         std::lock_guard<std::mutex> cb_lk(entry->cb_mtx);
-        entry->callbacks.erase(
-            std::remove_if(
-                entry->callbacks.begin(), entry->callbacks.end(),
-                [id](const ScopedChannelEntry::SubSlot& p) {
-                  if (p.id == id) {
-                    if (p.alive) {
-                      p.alive->store(false, std::memory_order_release);
-                    }
-                    return true;
-                  }
-                  return false;
-                }),
-            entry->callbacks.end());
+        auto& cbs = entry->callbacks;
+        for (auto sit = cbs.begin(); sit != cbs.end();) {
+          if (sit->id == id) {
+            if (sit->alive) {
+              sit->alive->store(false, std::memory_order_release);
+            }
+            removed_slots.push_back(std::move(*sit));
+            sit = cbs.erase(sit);
+          } else {
+            ++sit;
+          }
+        }
         uint32_t new_max_depth = 0;
-        for (const auto& slot : entry->callbacks) {
+        for (const auto& slot : cbs) {
           new_max_depth = std::max(new_max_depth, slot.tl_depth);
         }
         entry->recent_max_depth = new_max_depth;
@@ -1463,7 +1536,7 @@ void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
             entry->recent_samples.pop_front();
           }
         }
-        empty_now = entry->callbacks.empty();
+        empty_now = cbs.empty();
       }
       scoped_handles_.erase(hit);
       if (empty_now && entry->state == ScopedChannelEntry::State::kActive) {
@@ -1486,6 +1559,11 @@ void HybridTransportRouter::UnsubscribeScoped(SubscriptionId id) {
       }
     }
     sub_cv_.notify_all();
+  }
+  for (auto& slot : removed_slots) {
+    if (slot.delivery) {
+      slot.delivery->Stop();
+    }
   }
 }
 

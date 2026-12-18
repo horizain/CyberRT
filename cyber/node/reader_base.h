@@ -25,6 +25,7 @@
 
 #include "cyber/common/macros.h"
 #include "cyber/common/util.h"
+#include "cyber/data/delivery_stamp.h"
 #include "cyber/event/perf_event_cache.h"
 #include "cyber/transport/transport.h"
 
@@ -216,13 +217,13 @@ auto ReceiverManager<MessageT>::GetReceiver(
             role_attr, [](const std::shared_ptr<MessageT>& msg,
                           const transport::MessageInfo& msg_info,
                           const proto::RoleAttributes& reader_attr) {
-              (void)msg_info;
-              (void)reader_attr;
               PerfEventCache::Instance()->AddTransportEvent(
                   TransPerf::DISPATCH, reader_attr.channel_id(),
                   msg_info.seq_num());
+              auto stamped = data::StampSample(
+                  msg, msg_info.send_time(), 0, transport::DeliveryOptions{});
               data::DataDispatcher<MessageT>::Instance()->Dispatch(
-                  reader_attr.channel_id(), msg);
+                  reader_attr.channel_id(), stamped);
               PerfEventCache::Instance()->AddTransportEvent(
                   TransPerf::NOTIFY, reader_attr.channel_id(),
                   msg_info.seq_num());

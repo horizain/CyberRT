@@ -32,12 +32,35 @@
 #include "cyber/scheduler/scheduler.h"
 #include "cyber/statistics/statistics.h"
 #include "cyber/time/time.h"
+#include "cyber/transport/backend/subscription_delivery.h"
 
 namespace apollo {
 namespace cyber {
 
 using apollo::cyber::common::GlobalData;
 using apollo::cyber::proto::RoleAttributes;
+
+inline transport::DeliveryOptions MakeComponentReaderDelivery(
+    const proto::ReaderOption& option, bool primary, bool is_reality_mode) {
+  if (!is_reality_mode) {
+    return transport::DeliveryOptions{};
+  }
+  transport::DeliveryOptions delivery =
+      transport::DeliveryOptions::ReaderDefaults();
+  delivery.auto_queue_age = false;
+  delivery.max_queue_age_ms = option.max_queue_age_ms();
+  if (!option.has_max_queue_age_ms() && primary &&
+      option.qos_profile().durability() !=
+          proto::QosDurabilityPolicy::DURABILITY_TRANSIENT_LOCAL &&
+      option.qos_profile().history() !=
+          proto::QosHistoryPolicy::HISTORY_KEEP_ALL) {
+    delivery.max_queue_age_ms = 100;
+  }
+  delivery.lifespan_ms = option.lifespan_ms();
+  delivery.source_clock_offset_ns = option.source_clock_offset_ns();
+  delivery.future_tolerance_ms = option.future_tolerance_ms();
+  return delivery;
+}
 
 /**
  * @brief .
@@ -183,6 +206,9 @@ bool Component<M0, NullType, NullType, NullType>::Initialize(
   reader_cfg.channel_name = config.readers(0).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(0).qos_profile());
   reader_cfg.pending_queue_size = config.readers(0).pending_queue_size();
+  const auto delivery0 =
+      MakeComponentReaderDelivery(config.readers(0), true, is_reality_mode);
+  reader_cfg.delivery = delivery0;
 
   auto role_attr = std::make_shared<proto::RoleAttributes>();
   role_attr->set_node_name(config.name());
@@ -233,7 +259,7 @@ bool Component<M0, NullType, NullType, NullType>::Initialize(
   }
 
   data::VisitorConfig conf = {readers_[0]->DispatchId(),
-                              readers_[0]->PendingQueueSize()};
+                              readers_[0]->PendingQueueSize(), delivery0};
   auto dv = std::make_shared<data::DataVisitor<M0>>(conf);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0>(func, dv);
@@ -272,12 +298,18 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
   reader_cfg.channel_name = config.readers(1).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(1).qos_profile());
   reader_cfg.pending_queue_size = config.readers(1).pending_queue_size();
+  const auto delivery1 =
+      MakeComponentReaderDelivery(config.readers(1), false, is_reality_mode);
+  reader_cfg.delivery = delivery1;
 
   auto reader1 = node_->template CreateReader<M1>(reader_cfg);
 
   reader_cfg.channel_name = config.readers(0).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(0).qos_profile());
   reader_cfg.pending_queue_size = config.readers(0).pending_queue_size();
+  const auto delivery0 =
+      MakeComponentReaderDelivery(config.readers(0), true, is_reality_mode);
+  reader_cfg.delivery = delivery0;
 
   auto role_attr = std::make_shared<proto::RoleAttributes>();
   role_attr->set_node_name(config.name());
@@ -358,9 +390,10 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
   };
 
   std::vector<data::VisitorConfig> config_list;
-  for (auto& reader : readers_) {
-    config_list.emplace_back(reader->DispatchId(), reader->PendingQueueSize());
-  }
+  config_list.emplace_back(readers_[0]->DispatchId(),
+                           readers_[0]->PendingQueueSize(), delivery0);
+  config_list.emplace_back(readers_[1]->DispatchId(),
+                           readers_[1]->PendingQueueSize(), delivery1);
   auto dv = std::make_shared<data::DataVisitor<M0, M1>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1>(func, dv);
@@ -400,18 +433,27 @@ bool Component<M0, M1, M2, NullType>::Initialize(
   reader_cfg.channel_name = config.readers(1).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(1).qos_profile());
   reader_cfg.pending_queue_size = config.readers(1).pending_queue_size();
+  const auto delivery1 =
+      MakeComponentReaderDelivery(config.readers(1), false, is_reality_mode);
+  reader_cfg.delivery = delivery1;
 
   auto reader1 = node_->template CreateReader<M1>(reader_cfg);
 
   reader_cfg.channel_name = config.readers(2).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(2).qos_profile());
   reader_cfg.pending_queue_size = config.readers(2).pending_queue_size();
+  const auto delivery2 =
+      MakeComponentReaderDelivery(config.readers(2), false, is_reality_mode);
+  reader_cfg.delivery = delivery2;
 
   auto reader2 = node_->template CreateReader<M2>(reader_cfg);
 
   reader_cfg.channel_name = config.readers(0).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(0).qos_profile());
   reader_cfg.pending_queue_size = config.readers(0).pending_queue_size();
+  const auto delivery0 =
+      MakeComponentReaderDelivery(config.readers(0), true, is_reality_mode);
+  reader_cfg.delivery = delivery0;
 
   auto role_attr = std::make_shared<proto::RoleAttributes>();
   role_attr->set_node_name(config.name());
@@ -501,9 +543,12 @@ bool Component<M0, M1, M2, NullType>::Initialize(
   };
 
   std::vector<data::VisitorConfig> config_list;
-  for (auto& reader : readers_) {
-    config_list.emplace_back(reader->DispatchId(), reader->PendingQueueSize());
-  }
+  config_list.emplace_back(readers_[0]->DispatchId(),
+                           readers_[0]->PendingQueueSize(), delivery0);
+  config_list.emplace_back(readers_[1]->DispatchId(),
+                           readers_[1]->PendingQueueSize(), delivery1);
+  config_list.emplace_back(readers_[2]->DispatchId(),
+                           readers_[2]->PendingQueueSize(), delivery2);
   auto dv = std::make_shared<data::DataVisitor<M0, M1, M2>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1, M2>(func, dv);
@@ -543,24 +588,36 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
   reader_cfg.channel_name = config.readers(1).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(1).qos_profile());
   reader_cfg.pending_queue_size = config.readers(1).pending_queue_size();
+  const auto delivery1 =
+      MakeComponentReaderDelivery(config.readers(1), false, is_reality_mode);
+  reader_cfg.delivery = delivery1;
 
   auto reader1 = node_->template CreateReader<M1>(reader_cfg);
 
   reader_cfg.channel_name = config.readers(2).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(2).qos_profile());
   reader_cfg.pending_queue_size = config.readers(2).pending_queue_size();
+  const auto delivery2 =
+      MakeComponentReaderDelivery(config.readers(2), false, is_reality_mode);
+  reader_cfg.delivery = delivery2;
 
   auto reader2 = node_->template CreateReader<M2>(reader_cfg);
 
   reader_cfg.channel_name = config.readers(3).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(3).qos_profile());
   reader_cfg.pending_queue_size = config.readers(3).pending_queue_size();
+  const auto delivery3 =
+      MakeComponentReaderDelivery(config.readers(3), false, is_reality_mode);
+  reader_cfg.delivery = delivery3;
 
   auto reader3 = node_->template CreateReader<M3>(reader_cfg);
 
   reader_cfg.channel_name = config.readers(0).channel();
   reader_cfg.qos_profile.CopyFrom(config.readers(0).qos_profile());
   reader_cfg.pending_queue_size = config.readers(0).pending_queue_size();
+  const auto delivery0 =
+      MakeComponentReaderDelivery(config.readers(0), true, is_reality_mode);
+  reader_cfg.delivery = delivery0;
 
   auto role_attr = std::make_shared<proto::RoleAttributes>();
   role_attr->set_node_name(config.name());
@@ -656,9 +713,14 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
   };
 
   std::vector<data::VisitorConfig> config_list;
-  for (auto& reader : readers_) {
-    config_list.emplace_back(reader->DispatchId(), reader->PendingQueueSize());
-  }
+  config_list.emplace_back(readers_[0]->DispatchId(),
+                           readers_[0]->PendingQueueSize(), delivery0);
+  config_list.emplace_back(readers_[1]->DispatchId(),
+                           readers_[1]->PendingQueueSize(), delivery1);
+  config_list.emplace_back(readers_[2]->DispatchId(),
+                           readers_[2]->PendingQueueSize(), delivery2);
+  config_list.emplace_back(readers_[3]->DispatchId(),
+                           readers_[3]->PendingQueueSize(), delivery3);
   auto dv = std::make_shared<data::DataVisitor<M0, M1, M2, M3>>(config_list);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<M0, M1, M2, M3>(func, dv);

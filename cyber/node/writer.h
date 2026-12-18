@@ -30,6 +30,7 @@
 #include "cyber/message/pod_traits.h"
 #include "cyber/node/writer_base.h"
 #include "cyber/service_discovery/topology_manager.h"
+#include "cyber/time/time.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/backend/transport_qos_proto.h"
 #include "cyber/transport/common/identity.h"
@@ -186,6 +187,7 @@ bool Writer<MessageT>::WriteToPlugin(
       plugin_sender_id_,
       plugin_seq_num_.fetch_add(1, std::memory_order_relaxed),
       transport::Identity(false));
+  info.set_send_time(Time::Now().ToNanosecond());
   const std::string& channel = role_attr_.channel_name();
   if constexpr (message::IsPodMessageV<MessageT>) {
     const size_t alloc_size = message::PodWireAllocSize<MessageT>();
@@ -311,6 +313,7 @@ bool Writer<MessageT>::WriteLoaned(transport::LoanedBuffer&& buffer) {
       plugin_sender_id_,
       plugin_seq_num_.fetch_add(1, std::memory_order_relaxed),
       transport::Identity(false));
+  info.set_send_time(Time::Now().ToNanosecond());
   return transport::HybridTransportRouter::Global()->PublishLoanedOnBackend(
       backend, role_attr_.channel_name(), std::move(buffer), info);
 }

@@ -28,6 +28,7 @@
 #include "cyber/message/message_traits.h"
 #include "cyber/node/reader.h"
 #include "cyber/node/writer.h"
+#include "cyber/transport/backend/subscription_delivery.h"
 
 namespace apollo {
 namespace cyber {
@@ -49,7 +50,8 @@ struct ReaderConfig {  ///< configurations for a Reader
       : channel_name(other.channel_name),
         qos_profile(other.qos_profile),
         pending_queue_size(other.pending_queue_size),
-        component_input(other.component_input) {}
+        component_input(other.component_input),
+        delivery(other.delivery) {}
 
   std::string channel_name;       //< channel reads
   proto::QosProfile qos_profile;  //< the qos configuration
@@ -59,6 +61,8 @@ struct ReaderConfig {  ///< configurations for a Reader
    */
   uint32_t pending_queue_size;
   bool component_input = false;  // Defer plugin replay until the DAG is ready.
+  transport::DeliveryOptions delivery =
+      transport::DeliveryOptions::ReaderDefaults();  //< delivery policy
 };
 
 /**
@@ -135,7 +139,9 @@ class NodeChannelImpl {
   auto CreateReader(const proto::RoleAttributes& role_attr,
                     const CallbackFunc<MessageT>& reader_func,
                     uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE,
-                    bool component_input = false)
+                    bool component_input = false,
+                    const transport::DeliveryOptions& delivery =
+                        transport::DeliveryOptions::ReaderDefaults())
       -> std::shared_ptr<Reader<MessageT>>;
 
   template <typename MessageT>
@@ -197,19 +203,27 @@ auto NodeChannelImpl::CreateReader(const ReaderConfig& config,
   proto::RoleAttributes role_attr;
   role_attr.set_channel_name(config.channel_name);
   role_attr.mutable_qos_profile()->CopyFrom(config.qos_profile);
-  return this->template CreateReader<MessageT>(role_attr, reader_func,
-                                               config.pending_queue_size,
-                                               config.component_input);
+  return this->template CreateReader<MessageT>(
+      role_attr, reader_func, config.pending_queue_size, config.component_input,
+      config.delivery);
 }
 
 template <typename MessageT>
 auto NodeChannelImpl::CreateReader(const proto::RoleAttributes& role_attr,
                                    const CallbackFunc<MessageT>& reader_func,
                                    uint32_t pending_queue_size,
-                                   bool component_input)
+                                   bool component_input,
+                                   const transport::DeliveryOptions& delivery)
     -> std::shared_ptr<Reader<MessageT>> {
   if (!role_attr.has_channel_name() || role_attr.channel_name().empty()) {
     AERROR << "Can't create a reader with empty channel name!";
+    return nullptr;
+  }
+  if (!is_reality_mode_ && delivery.Enabled() &&
+      delivery.mode != transport::DeliveryMode::kAuto) {
+    AERROR << "Delivery policy is not supported by blocker IntraReader on "
+              "channel '"
+           << role_attr.channel_name() << "'";
     return nullptr;
   }
 
@@ -226,6 +240,11 @@ auto NodeChannelImpl::CreateReader(const proto::RoleAttributes& role_attr,
   }
 
   RETURN_VAL_IF_NULL(reader_ptr, nullptr);
+  if (!reader_ptr->SetDeliveryOptions(delivery)) {
+    AERROR << "Failed to set delivery options for reader on channel '"
+           << role_attr.channel_name() << "'";
+    return nullptr;
+  }
   if (component_input && is_reality_mode_) {
     RETURN_VAL_IF(!reader_ptr->PrepareComponentInput(), nullptr);
   } else {

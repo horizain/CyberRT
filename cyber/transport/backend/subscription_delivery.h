@@ -1,0 +1,128 @@
+/******************************************************************************
+ * Copyright 2026 The CyberRT V11 Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *****************************************************************************/
+
+#ifndef CYBER_TRANSPORT_BACKEND_SUBSCRIPTION_DELIVERY_H_
+#define CYBER_TRANSPORT_BACKEND_SUBSCRIPTION_DELIVERY_H_
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <thread>
+
+#include "cyber/transport/message/message_info.h"
+
+namespace apollo {
+namespace cyber {
+namespace transport {
+
+enum class DeliveryMode { kInline, kIsolated, kLatest, kAuto };
+
+struct DeliveryStats {
+  std::atomic<uint64_t> received{0};
+  std::atomic<uint64_t> delivered{0};
+  std::atomic<uint64_t> overflow{0};
+  std::atomic<uint64_t> expired{0};
+  std::atomic<uint64_t> dag_expired{0};
+  std::atomic<uint64_t> invalid_time{0};
+  std::atomic<uint64_t> oversize{0};
+  std::atomic<uint64_t> cancelled{0};
+  std::atomic<uint64_t> exceptions{0};
+  std::atomic<uint64_t> pending{0};
+  std::atomic<uint64_t> peak_pending{0};
+  std::atomic<uint64_t> max_queue_ns{0};
+  std::atomic<uint64_t> max_callback_ns{0};
+};
+
+struct DeliveryOptions {
+  DeliveryMode mode = DeliveryMode::kInline;
+  uint32_t capacity = 8;
+  size_t max_bytes = 16u * 1024u * 1024u;
+  uint32_t lifespan_ms = 0;
+  uint32_t max_queue_age_ms = 0;
+  bool auto_queue_age = true;
+  uint32_t future_tolerance_ms = 0;
+  int64_t source_clock_offset_ns = 0;
+  std::shared_ptr<DeliveryStats> stats;
+
+  static DeliveryOptions ReaderDefaults() noexcept {
+    DeliveryOptions options;
+    options.mode = DeliveryMode::kAuto;
+    options.capacity = 64;
+    return options;
+  }
+
+  bool Enabled() const noexcept {
+    return mode != DeliveryMode::kInline || capacity != 8 ||
+           max_bytes != 16u * 1024u * 1024u || lifespan_ms != 0 ||
+           max_queue_age_ms != 0 || future_tolerance_ms != 0 ||
+           source_clock_offset_ns != 0 || stats != nullptr;
+  }
+
+  bool Valid() const noexcept {
+    if (mode != DeliveryMode::kInline && mode != DeliveryMode::kIsolated &&
+        mode != DeliveryMode::kLatest && mode != DeliveryMode::kAuto) {
+      return false;
+    }
+    if (capacity < 1 || capacity > 4096) {
+      return false;
+    }
+    if (max_bytes < 1 || max_bytes > 256u * 1024u * 1024u) {
+      return false;
+    }
+    if (mode == DeliveryMode::kInline && max_queue_age_ms != 0) {
+      return false;
+    }
+    if (lifespan_ms == 0 &&
+        (future_tolerance_ms != 0 || source_clock_offset_ns != 0)) {
+      return false;
+    }
+    return true;
+  }
+};
+
+class SubscriptionDelivery {
+ public:
+  using Callback =
+      std::function<void(const void* data, size_t size, const MessageInfo&)>;
+
+  static std::shared_ptr<SubscriptionDelivery> Create(
+      const DeliveryOptions& options, Callback callback);
+
+  SubscriptionDelivery(const SubscriptionDelivery&) = delete;
+  SubscriptionDelivery& operator=(const SubscriptionDelivery&) = delete;
+  ~SubscriptionDelivery();
+
+  void Submit(const void* data, size_t size, const MessageInfo& info);
+  void Stop();
+
+  static int64_t CurrentIngressNs() noexcept;
+  static size_t WorkerCount() noexcept;
+
+ private:
+  struct State;
+
+  explicit SubscriptionDelivery(std::shared_ptr<State> state);
+
+  std::shared_ptr<State> state_;
+};
+
+}  // namespace transport
+}  // namespace cyber
+}  // namespace apollo
+
+#endif  // CYBER_TRANSPORT_BACKEND_SUBSCRIPTION_DELIVERY_H_

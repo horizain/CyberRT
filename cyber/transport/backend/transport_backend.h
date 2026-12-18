@@ -32,6 +32,7 @@
 #include <deque>
 #include <thread>
 
+#include "cyber/transport/backend/subscription_delivery.h"
 #include "cyber/transport/backend/transport_qos.h"
 #include "cyber/transport/security/security_policy.h"
 #include "cyber/transport/message/message_info.h"
@@ -458,6 +459,12 @@ class HybridTransportRouter {
                                  const TransportQos& qos,
                                  QosEventCallback event_cb = nullptr,
                                  TransportBackendPtr pinned_backend = nullptr);
+  SubscriptionId SubscribeScoped(const std::string& channel,
+                                 RawMessageCallback callback,
+                                 const TransportQos& qos,
+                                 QosEventCallback event_cb,
+                                 TransportBackendPtr pinned_backend,
+                                 const DeliveryOptions& delivery);
   void UnsubscribeScoped(SubscriptionId id);
 
  private:
