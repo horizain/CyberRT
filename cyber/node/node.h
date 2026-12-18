@@ -22,6 +22,7 @@
 #include <string>
 #include <utility>
 
+#include "cyber/node/dynamic_channel.h"
 #include "cyber/node/node_channel_impl.h"
 #include "cyber/node/node_service_impl.h"
 
@@ -122,6 +123,35 @@ class Node {
   auto CreateReader(const proto::RoleAttributes& role_attr,
                     const CallbackFunc<MessageT>& reader_func = nullptr)
       -> std::shared_ptr<cyber::Reader<MessageT>>;
+
+  /**
+   * @brief Create a zero-copy writer for a generated dynamic POD type D on
+   * `channel_name`. Node auto-selection accepts only the registered native
+   * iceoryx2 backend when it advertises zero-copy loans; routed backends
+   * (including Zenoh SHM) and local shims are never selected.
+   *
+   * Loan views are valid only until WriteLoaned(std::move(loan)) or the
+   * loan's destruction; moved-from loans must not be accessed.
+   * @return writer or nullptr if no usable backend or invalid canonical channel
+   */
+  template <typename D>
+  auto CreateDynamicWriter(const std::string& channel_name)
+      -> std::shared_ptr<DynamicWriter<D>>;
+
+  /**
+   * @brief Create and start an inline dynamic POD reader for generated type D
+   * using the same native iceoryx2 zero-copy backend selection as
+   * CreateDynamicWriter. The callback receives a const D::View& that is valid
+   * ONLY during the callback; views must not escape it. Callback exceptions are
+   * contained. Stop()/reader destruction unsubscribes and is idempotent; Stop()
+   * is safe to call from inside the callback (the backend handles its own
+   * in-callback unsubscription).
+   * @return started reader or nullptr if no backend/start failed
+   */
+  template <typename D, typename CallbackT>
+  auto CreateDynamicReader(const std::string& channel_name,
+                           CallbackT&& reader_func)
+      -> std::shared_ptr<DynamicReader<D>>;
 
   /**
    * @brief Create a Service object with specific `service_name`
@@ -250,6 +280,45 @@ auto Node::CreateReader(const std::string& channel_name,
       channel_name, reader_func);
   if (reader != nullptr) {
     readers_.emplace(std::make_pair(channel_name, reader));
+  }
+  return reader;
+}
+
+template <typename D>
+auto Node::CreateDynamicWriter(const std::string& channel_name)
+    -> std::shared_ptr<DynamicWriter<D>> {
+  auto* router = transport::HybridTransportRouter::Global();
+  if (router != nullptr) {
+    router->EnsureEnvLoaded();
+  }
+  auto backend = ResolveDynamicChannelBackend(channel_name);
+  if (backend == nullptr) {
+    return nullptr;
+  }
+  auto writer =
+      std::make_shared<DynamicWriter<D>>(std::move(backend), channel_name);
+  if (!writer->valid()) {
+    return nullptr;
+  }
+  return writer;
+}
+
+template <typename D, typename CallbackT>
+auto Node::CreateDynamicReader(const std::string& channel_name,
+                               CallbackT&& reader_func)
+    -> std::shared_ptr<DynamicReader<D>> {
+  auto* router = transport::HybridTransportRouter::Global();
+  if (router != nullptr) {
+    router->EnsureEnvLoaded();
+  }
+  auto backend = ResolveDynamicChannelBackend(channel_name);
+  if (backend == nullptr) {
+    return nullptr;
+  }
+  auto reader = std::make_shared<DynamicReader<D>>();
+  if (!reader->Start(backend, channel_name,
+                     std::forward<CallbackT>(reader_func))) {
+    return nullptr;
   }
   return reader;
 }

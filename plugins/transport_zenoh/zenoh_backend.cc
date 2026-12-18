@@ -38,6 +38,7 @@
 
 #include "cyber/transport/backend/monitor_preview.h"
 #include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/backend/zenoh_matching.h"
 #include "cyber/transport/security/security_policy.h"
 
 #ifdef CYBER_HAS_ZENOHC
@@ -368,7 +369,13 @@ void DeserializeMetaAttachment(const uint8_t* data, size_t len,
  * publishers, non-blocking POSIX SHM allocation, zero-copy contiguous view
  * reception, and stack-serialized MessageInfo attachments.
  */
-class ZenohTransportBackend final : public ITransportBackend {
+#ifdef CYBER_HAS_ZENOHC
+#define CYBER_ZENOH_MATCHING_BASE , public IZenohMatchingBackend
+#else
+#define CYBER_ZENOH_MATCHING_BASE
+#endif
+class ZenohTransportBackend final : public ITransportBackend
+    CYBER_ZENOH_MATCHING_BASE {
  public:
   static constexpr int kPrimaryLane = 0;
   static constexpr int kBulkLane = 1;
@@ -1028,15 +1035,17 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
 
     std::shared_ptr<PublisherHolder> pub;
+    std::shared_ptr<PublisherHolder> dropped_probe;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (state_ != LifecycleState::kRunning) {
         return false;
       }
-      pub = AcquirePublisherLocked(key, size);
-      if (!pub) {
-        return false;
-      }
+      pub = AcquireDataPublisherLocked(key, size, &dropped_probe);
+    }
+    dropped_probe.reset();
+    if (!pub) {
+      return false;
     }
 
     z_owned_bytes_t payload;
@@ -1106,6 +1115,54 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
     pub.reset();
     return rc == Z_OK;
+  }
+
+  bool GetMatchingStatus(const std::string& channel,
+                         bool* matching) override {
+    if (matching == nullptr) {
+      return false;
+    }
+    *matching = false;
+    try {
+      if (channel.empty() || !initialized_.load(std::memory_order_acquire)) {
+        return false;
+      }
+      const std::string key = NormalizeZenohKeyExpr(channel);
+      if (key.empty()) {
+        return false;
+      }
+
+      std::shared_ptr<PublisherHolder> pub;
+      std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+      if (!initialized_.load(std::memory_order_acquire)) {
+        return false;
+      }
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (state_ != LifecycleState::kRunning) {
+          return false;
+        }
+        pub = AcquirePublisherLocked(key, /*msg_size=*/0,
+                                     /*match_probe=*/true);
+      }
+      if (!pub || !pub->valid) {
+        pub.reset();
+        return false;
+      }
+
+      z_matching_status_t status{false};
+      const z_result_t rc =
+          z_publisher_get_matching_status(z_loan(pub->pub), &status);
+      pub.reset();
+      if (rc != Z_OK) {
+        return false;
+      }
+      *matching = status.matching;
+      return true;
+    } catch (...) {
+      *matching = false;
+      return false;
+    }
   }
 
   bool SupportsZeroCopyLoan() const override {
@@ -1204,15 +1261,17 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
 
     std::shared_ptr<PublisherHolder> pub;
+    std::shared_ptr<PublisherHolder> dropped_probe;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (state_ != LifecycleState::kRunning) {
         return false;
       }
-      pub = AcquirePublisherLocked(key, logical_size);
-      if (!pub) {
-        return false;
-      }
+      pub = AcquireDataPublisherLocked(key, logical_size, &dropped_probe);
+    }
+    dropped_probe.reset();
+    if (!pub) {
+      return false;
     }
 
     std::string latch_copy;
@@ -1599,6 +1658,7 @@ class ZenohTransportBackend final : public ITransportBackend {
     z_owned_publisher_t preview_pub;
     bool valid = false;
     bool preview_valid = false;
+    bool match_probe = false;
     std::shared_ptr<PreviewState> preview_state;
     PublisherHolder() {
       z_internal_null(&pub);
@@ -2098,8 +2158,30 @@ class ZenohTransportBackend final : public ITransportBackend {
     }
   }
 
-  std::shared_ptr<PublisherHolder> AcquirePublisherLocked(const std::string& key,
-                                                         size_t msg_size) noexcept {
+  // `dropped` must be reset by the caller after releasing mtx_.
+  std::shared_ptr<PublisherHolder> AcquireDataPublisherLocked(
+      const std::string& key, size_t msg_size,
+      std::shared_ptr<PublisherHolder>* dropped) noexcept {
+    auto pub = AcquirePublisherLocked(key, msg_size);
+    if (!pub || !pub->match_probe) return pub;
+    const bool fixed_lane = IsPrimaryReservedKey(key) ||
+                            control_pins_.count(key) ||
+                            bulk_pins_.count(key);
+    if (msg_size >= bulk_threshold_ && !fixed_lane) {
+      auto it = publishers_.find(key);
+      if (it != publishers_.end()) {
+        *dropped = std::move(it->second);
+        publishers_.erase(it);
+      }
+      pub = AcquirePublisherLocked(key, msg_size);
+    }
+    if (pub) pub->match_probe = false;
+    return pub;
+  }
+
+  std::shared_ptr<PublisherHolder> AcquirePublisherLocked(
+      const std::string& key, size_t msg_size,
+      bool match_probe = false) noexcept {
     auto it = publishers_.find(key);
     if (it != publishers_.end()) {
       return it->second;
@@ -2160,6 +2242,7 @@ class ZenohTransportBackend final : public ITransportBackend {
         return nullptr;
       }
       holder->valid = true;
+      holder->match_probe = match_probe;
       if (!IsPreviewExcludedKey(key)) {
         MaybeDeclarePreviewPublisherLocked(key, holder.get());
       }
@@ -2577,6 +2660,8 @@ class ZenohTransportBackend final : public ITransportBackend {
   std::unordered_map<std::string, uint32_t> pub_qos_refs_;
 #endif
 };
+
+#undef CYBER_ZENOH_MATCHING_BASE
 
 }  // namespace transport
 }  // namespace cyber

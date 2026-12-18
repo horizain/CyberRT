@@ -143,6 +143,73 @@ target_include_directories(cyber_proto
 target_link_libraries(cyber_proto PUBLIC protobuf::libprotobuf)
 
 # -----------------------------------------------------------------------------
+# Opt-in dynamic POD generator (new schemas only; normal *.proto glob untouched)
+# -----------------------------------------------------------------------------
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyberDynamic.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyberBridge.cmake")
+set(CYBER_PROTOC_GEN_CYBER_EXECUTABLE "" CACHE FILEPATH
+  "Optional prebuilt host protoc-gen-cyber executable (skips building tools/protoc-gen-cyber.cc)")
+
+set(CYBER_DYNAMIC_PLUGIN "")
+if(CYBER_PROTOC_GEN_CYBER_EXECUTABLE)
+  if(NOT EXISTS "${CYBER_PROTOC_GEN_CYBER_EXECUTABLE}")
+    message(FATAL_ERROR
+      "CYBER_PROTOC_GEN_CYBER_EXECUTABLE not found: ${CYBER_PROTOC_GEN_CYBER_EXECUTABLE}")
+  endif()
+  set(CYBER_DYNAMIC_PLUGIN "${CYBER_PROTOC_GEN_CYBER_EXECUTABLE}")
+elseif(NOT CMAKE_CROSSCOMPILING
+       AND TARGET protobuf::libprotoc
+       AND TARGET protobuf::libprotobuf)
+  add_executable(protoc-gen-cyber tools/protoc-gen-cyber.cc)
+  target_link_libraries(protoc-gen-cyber
+    PRIVATE
+      protobuf::libprotoc
+      protobuf::libprotobuf
+  )
+  set_target_properties(protoc-gen-cyber PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools"
+  )
+  install(TARGETS protoc-gen-cyber
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  )
+  set(CYBER_DYNAMIC_PLUGIN protoc-gen-cyber)
+endif()
+
+if(CYBER_DYNAMIC_PLUGIN
+   AND (CYBER_BUILD_TESTS OR CYBER_BUILD_TOOLS
+        OR CYBER_BUILD_BENCHMARK OR CYBER_BUILD_EXAMPLES))
+  cyber_generate_dynamic(
+    TARGET cyber_dynamic_scan
+    TARGET_TYPE STATIC
+    PROTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}"
+    PROTO "${CMAKE_CURRENT_SOURCE_DIR}/examples/dynamic/scan.proto"
+    OUTPUT_DIR "${CYBER_GENERATED_DIR}"
+    PROTOC "${CYBER_PROTOC_EXECUTABLE}"
+    PLUGIN "${CYBER_DYNAMIC_PLUGIN}"
+  )
+  set_target_properties(cyber_dynamic_scan PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+  )
+  message(STATUS "CyberRT dynamic POD generation: enabled (cyber_dynamic_scan)")
+elseif(NOT CYBER_DYNAMIC_PLUGIN)
+  message(STATUS
+    "CyberRT dynamic POD generation: disabled (host protoc-gen-cyber unavailable)")
+endif()
+
+install(FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyberDynamic.cmake"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyberBridge.cmake"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cyber/tools/cyber_bridge/main.cc"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${TARGET_NAME}"
+)
+install(FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyberDynamic.cmake"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyberBridge.cmake"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cyber/tools/cyber_bridge/main.cc"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/CyberRT"
+)
+
+# -----------------------------------------------------------------------------
 # Core & Record libraries
 # -----------------------------------------------------------------------------
 file(GLOB CYBER_CORE_SRCS CONFIGURE_DEPENDS
@@ -301,6 +368,52 @@ if(CYBER_ENABLE_ICEORYX2 OR CYBER_BUILD_TESTS)
   add_subdirectory(plugins/transport_iceoryx2)
 endif()
 
+# Standalone dynamic POD -> Zenoh protobuf outbound bridge binary.
+if(TARGET cyber_dynamic_scan
+   AND CYBER_BUILD_TOOLS
+   AND TARGET cyber_transport_zenoh
+   AND TARGET cyber_transport_iceoryx2)
+  cyber_add_dynamic_bridge(
+    TARGET cyber_bridge
+    HEADER examples/dynamic/scan.cyber.h
+    TYPE dynexample::pod::Scan
+    SCHEMA_TARGET cyber_dynamic_scan
+  )
+  file(RELATIVE_PATH _cyber_bridge_rel_libdir
+    "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+  set_target_properties(cyber_bridge PROPERTIES
+    INSTALL_RPATH "$ORIGIN/${_cyber_bridge_rel_libdir}:$ORIGIN/${_cyber_bridge_rel_libdir}/cyber/plugins"
+    INSTALL_RPATH_USE_LINK_PATH TRUE
+  )
+  install(TARGETS cyber_bridge
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  )
+endif()
+
+# Dynamic POD benchmark executable (shared by tests and benchmarks when the
+# generated sample schema and sources are available).
+if((CYBER_BUILD_TESTS OR CYBER_BUILD_BENCHMARK)
+   AND TARGET cyber_dynamic_scan)
+  add_executable(dynamic_bench tests/dynamic_bench.cc)
+  target_link_libraries(dynamic_bench
+    PRIVATE
+      ${TARGET_NAME}
+      cyber_dynamic_scan
+      Threads::Threads
+  )
+  target_include_directories(dynamic_bench PRIVATE
+    "${CYBER_GENERATED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_features(dynamic_bench PRIVATE cxx_std_20)
+  if(TARGET cyber_transport_zenoh)
+    add_dependencies(dynamic_bench cyber_transport_zenoh)
+  endif()
+  if(TARGET cyber_transport_iceoryx2)
+    add_dependencies(dynamic_bench cyber_transport_iceoryx2)
+  endif()
+endif()
+
 # -----------------------------------------------------------------------------
 # Unit Tests (CTest)
 # -----------------------------------------------------------------------------
@@ -319,6 +432,28 @@ if(CYBER_BUILD_TESTS)
     add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
     set_tests_properties(${TEST_NAME} PROPERTIES ENVIRONMENT "CYBER_PATH=${CMAKE_CURRENT_SOURCE_DIR}/cyber")
   endfunction()
+
+  if(TARGET cyber_dynamic_scan)
+    cyber_add_gtest(dynamic_pod_test tests/dynamic_pod_test.cc)
+    target_link_libraries(dynamic_pod_test PRIVATE cyber_dynamic_scan)
+    target_include_directories(dynamic_pod_test PRIVATE
+      "${CYBER_GENERATED_DIR}"
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    add_dependencies(dynamic_pod_test cyber_dynamic_scan)
+    set_tests_properties(dynamic_pod_test PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(TARGET cyber_dynamic_scan)
+    cyber_add_gtest(dynamic_channel_test tests/dynamic_channel_test.cc)
+    target_link_libraries(dynamic_channel_test PRIVATE cyber_dynamic_scan)
+    target_include_directories(dynamic_channel_test PRIVATE
+      "${CYBER_GENERATED_DIR}"
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    add_dependencies(dynamic_channel_test cyber_dynamic_scan)
+    set_tests_properties(dynamic_channel_test PROPERTIES TIMEOUT 60)
+  endif()
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
      AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
@@ -629,6 +764,36 @@ if(CYBER_BUILD_TESTS)
     TIMEOUT 120
     LABELS "plugin;e2e"
   )
+  find_package(zenohc QUIET)
+  find_package(iceoryx2-cxx QUIET)
+  if(TARGET dynamic_bench
+     AND TARGET cyber_transport_iceoryx2
+     AND TARGET cyber_transport_zenoh
+     AND zenohc_FOUND
+     AND iceoryx2-cxx_FOUND
+     AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+      set(_cyber_dynamic_python "${Python3_EXECUTABLE}")
+    else()
+      find_program(_cyber_dynamic_python NAMES python3 python QUIET)
+    endif()
+    if(_cyber_dynamic_python)
+      add_test(NAME dynamic_ipc
+        COMMAND "${_cyber_dynamic_python}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dynamic_ipc.py"
+                --exe $<TARGET_FILE:dynamic_bench>
+                --iox $<TARGET_FILE:cyber_transport_iceoryx2>
+                --zenoh $<TARGET_FILE:cyber_transport_zenoh>
+                --quick .
+      )
+      set_tests_properties(dynamic_ipc PROPERTIES
+        TIMEOUT 180
+        RESOURCE_LOCK cyber_plugins
+        LABELS "dynamic;plugin;integration"
+      )
+    endif()
+  endif()
 endif()
 
 # -----------------------------------------------------------------------------
@@ -736,7 +901,7 @@ install(DIRECTORY cyber/
 )
 install(DIRECTORY "${CYBER_GENERATED_DIR}/"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-  FILES_MATCHING PATTERN "*.pb.h"
+  FILES_MATCHING PATTERN "*.pb.h" PATTERN "*.cyber.h"
 )
 
 file(COPY cyber/conf/ DESTINATION "${CMAKE_BINARY_DIR}/share/conf/")
