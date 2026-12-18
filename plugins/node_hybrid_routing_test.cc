@@ -326,14 +326,29 @@ TEST_F(NodeHybridRoutingTest, ReentrantShutdownInCallbackDoesNotDeadlock) {
   auto* router = transport::HybridTransportRouter::Global();
   router->AddRoute("/local_reentrant/", "local");
 
-  std::shared_ptr<Reader<proto::Chatter>> reader;
-  std::atomic<int> called{0};
-  reader = std::make_shared<Reader<proto::Chatter>>(
+  struct CompletionState {
+    std::atomic<int> called{0};
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  auto state = std::make_shared<CompletionState>();
+  auto weak_reader =
+      std::make_shared<std::weak_ptr<Reader<proto::Chatter>>>();
+  auto reader = std::make_shared<Reader<proto::Chatter>>(
       MakeAttr("reentrant_sub", "/local_reentrant/ch"),
-      [&](const std::shared_ptr<proto::Chatter>&) {
-        called.fetch_add(1, std::memory_order_release);
-        reader->Shutdown();
+      [state, weak_reader](const std::shared_ptr<proto::Chatter>&) {
+        state->called.fetch_add(1, std::memory_order_release);
+        if (auto r = weak_reader->lock()) {
+          r->Shutdown();
+        }
+        {
+          std::lock_guard<std::mutex> lk(state->mtx);
+          state->done = true;
+        }
+        state->cv.notify_all();
       });
+  *weak_reader = reader;
   ASSERT_TRUE(reader->Init());
 
   auto writer = std::make_shared<Writer<proto::Chatter>>(
@@ -345,8 +360,15 @@ TEST_F(NodeHybridRoutingTest, ReentrantShutdownInCallbackDoesNotDeadlock) {
   ASSERT_TRUE(writer->Write(msg));
   ASSERT_TRUE(writer->Write(msg));
 
-  EXPECT_EQ(called.load(), 1);
+  {
+    std::unique_lock<std::mutex> lk(state->mtx);
+    state->cv.wait_for(lk, std::chrono::seconds(2),
+                       [&]() { return state->done; });
+    EXPECT_TRUE(state->done);
+  }
+  EXPECT_EQ(state->called.load(std::memory_order_acquire), 1);
   writer->Shutdown();
+  reader->Shutdown();
 }
 
 
@@ -357,17 +379,21 @@ TEST_F(NodeHybridRoutingTest, ConcurrentMultiThreadPublishAndReentrantShutdown) 
   for (int iter = 0; iter < 15; ++iter) {
     const std::string ch = "/mt_reentrant/ch_" + std::to_string(iter);
     std::atomic<bool> stop_pubs{false};
-    std::atomic<int> cb_hits{0};
-    std::shared_ptr<Reader<proto::Chatter>> reader;
-    reader = std::make_shared<Reader<proto::Chatter>>(
+    auto state = std::make_shared<std::atomic<int>>(0);
+    auto weak_reader =
+        std::make_shared<std::weak_ptr<Reader<proto::Chatter>>>();
+    auto reader = std::make_shared<Reader<proto::Chatter>>(
         MakeAttr("mt_sub", ch),
-        [&](const std::shared_ptr<proto::Chatter>&) {
-          const int n = cb_hits.fetch_add(1, std::memory_order_relaxed);
-          if (n == 2) {
-            reader->Shutdown();
+        [state, weak_reader](const std::shared_ptr<proto::Chatter>&) {
+          const int n = state->fetch_add(1, std::memory_order_relaxed);
+          if (auto r = weak_reader->lock()) {
+            if (n == 2) {
+              r->Shutdown();
+            }
+            (void)r->GetDelaySec();
           }
-          (void)reader->GetDelaySec();
         });
+    *weak_reader = reader;
     ASSERT_TRUE(reader->Init());
 
     auto writer = std::make_shared<Writer<proto::Chatter>>(

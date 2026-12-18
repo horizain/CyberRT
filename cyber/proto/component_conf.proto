@@ -10,6 +10,10 @@ message ReaderOption {
       2;  // depth: used to define capacity of processed messages
   optional uint32 pending_queue_size = 3
       [default = 1];  // used to define capacity of unprocessed messages
+  optional uint32 max_queue_age_ms = 4 [default = 0];
+  optional uint32 lifespan_ms = 5 [default = 0];
+  optional int64 source_clock_offset_ns = 6 [default = 0];
+  optional uint32 future_tolerance_ms = 7 [default = 0];
 }
 
 message ComponentConfig {

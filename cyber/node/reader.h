@@ -18,6 +18,7 @@
 #define CYBER_NODE_READER_H_
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <limits>
 #include <list>
@@ -35,6 +36,7 @@
 #include "cyber/common/global_data.h"
 #include "cyber/croutine/routine_factory.h"
 #include "cyber/data/data_visitor.h"
+#include "cyber/data/delivery_stamp.h"
 #include "cyber/message/message_traits.h"
 #include "cyber/message/pod_traits.h"
 #include "cyber/node/reader_base.h"
@@ -42,6 +44,7 @@
 #include "cyber/service_discovery/topology_manager.h"
 #include "cyber/statistics/statistics.h"
 #include "cyber/time/time.h"
+#include "cyber/transport/backend/subscription_delivery.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/backend/transport_qos_proto.h"
 #include "cyber/transport/common/identity.h"
@@ -64,6 +67,12 @@ using proto::RoleType;
 const uint32_t DEFAULT_PENDING_QUEUE_SIZE = 1;
 
 namespace detail {
+
+inline int64_t SteadyNowNs() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 // Bounds insert-only DataDispatcher/DataNotifier channel maps by reusing a
 // small per-MessageT pool of stable keys once readers and visitors release them.
@@ -345,6 +354,9 @@ class Reader : public ReaderBase {
     }
   }
 
+  // Configure opt-in sample delivery policy before Init()/PrepareComponentInput.
+  bool SetDeliveryOptions(const transport::DeliveryOptions& options);
+
  protected:
   mutable std::mutex recv_time_mtx_;
   double latest_recv_time_sec_ = -1.0;
@@ -381,6 +393,9 @@ class Reader : public ReaderBase {
   std::string plugin_dispatch_key_;
   std::shared_ptr<PluginSubState> plugin_sub_state_;
   transport::QosEventCallback qos_event_cb_;
+  transport::DeliveryOptions delivery_options_ =
+      transport::DeliveryOptions::ReaderDefaults();
+  bool component_input_ = false;
 
   ChangeConnection change_conn_;
   service_discovery::ChannelManagerPtr channel_manager_ = nullptr;
@@ -416,6 +431,22 @@ Reader<MessageT>::~Reader() {
 }
 
 template <typename MessageT>
+bool Reader<MessageT>::SetDeliveryOptions(
+    const transport::DeliveryOptions& options) {
+  if (!options.Valid()) {
+    AERROR << "Invalid delivery options for reader on channel '"
+           << role_attr_.channel_name() << "'";
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(plugin_mtx_);
+  if (init_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  delivery_options_ = options;
+  return true;
+}
+
+template <typename MessageT>
 void Reader<MessageT>::Enqueue(const std::shared_ptr<MessageT>& msg) {
   {
     std::lock_guard<std::mutex> lk(recv_time_mtx_);
@@ -448,6 +479,7 @@ void Reader<MessageT>::DrainPluginState(
 
 template <typename MessageT>
 bool Reader<MessageT>::PrepareComponentInput() {
+  component_input_ = true;
   if constexpr (message::HasSerializer<MessageT>::value ||
                 message::IsPodMessageV<MessageT>) {
     auto* router = transport::HybridTransportRouter::Global();
@@ -476,6 +508,52 @@ bool Reader<MessageT>::Init() {
     return true;
   }
 
+  transport::DeliveryOptions requested;
+  {
+    std::lock_guard<std::mutex> lk(plugin_mtx_);
+    requested = delivery_options_;
+  }
+  if (requested.Enabled() && !requested.Valid()) {
+    AERROR << "Invalid delivery options for reader on channel '"
+           << role_attr_.channel_name() << "'";
+    init_.store(false, std::memory_order_release);
+    return false;
+  }
+  const bool pure_observe =
+      reader_func_ == nullptr && pod_view_func_ == nullptr;
+  transport::DeliveryOptions effective = requested;
+  if (effective.mode == transport::DeliveryMode::kAuto) {
+    if (effective.auto_queue_age && effective.max_queue_age_ms == 0 &&
+        role_attr_.qos_profile().durability() !=
+            proto::DURABILITY_TRANSIENT_LOCAL &&
+        role_attr_.qos_profile().history() != proto::HISTORY_KEEP_ALL) {
+      effective.max_queue_age_ms = 100;
+    }
+    effective.auto_queue_age = false;
+  }
+  if (effective.Enabled() && !effective.Valid()) {
+    AERROR << "Invalid delivery options for reader on channel '"
+           << role_attr_.channel_name() << "'";
+    init_.store(false, std::memory_order_release);
+    return false;
+  }
+  transport::DeliveryOptions raw_delivery = effective;
+  if (effective.mode == transport::DeliveryMode::kAuto &&
+      (component_input_ || pure_observe)) {
+    raw_delivery.mode = transport::DeliveryMode::kInline;
+    raw_delivery.max_queue_age_ms = 0;
+  }
+  const bool delivery_enabled = raw_delivery.Enabled();
+  if (delivery_enabled && !raw_delivery.Valid()) {
+    AERROR << "Invalid delivery options for reader on channel '"
+           << role_attr_.channel_name() << "'";
+    init_.store(false, std::memory_order_release);
+    return false;
+  }
+  const bool unsupported_explicit_delivery =
+      effective.Enabled() &&
+      effective.mode != transport::DeliveryMode::kAuto;
+
   transport::HybridTransportRouter::Global()->EnsureEnvLoaded();
   auto routed_backend = std::move(prepared_backend_);
   if (!routed_backend) {
@@ -485,6 +563,13 @@ bool Reader<MessageT>::Init() {
   if (routed_backend != nullptr) {
     if constexpr (!message::HasSerializer<MessageT>::value &&
                   !message::IsPodMessageV<MessageT>) {
+      if (unsupported_explicit_delivery) {
+        AERROR << "Channel '" << role_attr_.channel_name()
+               << "' enabled delivery policy but MessageT has no serializer; "
+                  "refusing to fall back to CyberRT default transport";
+        init_.store(false, std::memory_order_release);
+        return false;
+      }
       AWARN << "Channel '" << role_attr_.channel_name()
             << "' routed to plugin backend '" << routed_backend->Name()
             << "' but MessageT has no serializer; falling back to CyberRT "
@@ -535,7 +620,9 @@ bool Reader<MessageT>::Init() {
               if (it != st->active_threads.end() && --it->second <= 0) {
                 st->active_threads.erase(it);
               }
-              if (st->in_flight == 0) {
+              // Shutdown may run from another in-flight callback; DrainPluginState
+              // then waits on this thread's self count, not a zero in_flight.
+              if (st->in_flight == 0 || !st->alive) {
                 st->cv.notify_all();
               }
             }
@@ -543,78 +630,109 @@ bool Reader<MessageT>::Init() {
           cb(ev);
         };
       }
-      auto sub_id = transport::HybridTransportRouter::Global()->SubscribeScoped(
-          role_attr_.channel_name(),
-          [this, state](const void* data, size_t size,
-                        const transport::MessageInfo&) {
-            const auto tid = std::this_thread::get_id();
-            {
-              std::lock_guard<std::mutex> lk(state->mtx);
-              if (!state->alive) {
-                return;
-              }
-              ++state->in_flight;
-              ++state->active_threads[tid];
+      const bool component_path = component_input_ || component_dispatch_id_;
+      auto callback = [this, state, effective, delivery_enabled, component_path](
+                          const void* data, size_t size,
+                          const transport::MessageInfo& info) {
+        int64_t ingress_steady_ns = 0;
+        if (delivery_enabled) {
+          ingress_steady_ns =
+              transport::SubscriptionDelivery::CurrentIngressNs();
+        }
+        if (ingress_steady_ns == 0) {
+          ingress_steady_ns = detail::SteadyNowNs();
+        }
+        const uint64_t send_time_ns = info.send_time();
+        const auto tid = std::this_thread::get_id();
+        {
+          std::lock_guard<std::mutex> lk(state->mtx);
+          if (!state->alive) {
+            return;
+          }
+          ++state->in_flight;
+          ++state->active_threads[tid];
+        }
+        struct InFlightGuard {
+          std::shared_ptr<PluginSubState> s;
+          std::thread::id t;
+          ~InFlightGuard() {
+            std::lock_guard<std::mutex> lk(s->mtx);
+            --s->in_flight;
+            auto it = s->active_threads.find(t);
+            if (it != s->active_threads.end() && --it->second == 0) {
+              s->active_threads.erase(it);
             }
-            struct InFlightGuard {
-              std::shared_ptr<PluginSubState> s;
-              std::thread::id t;
-              ~InFlightGuard() {
-                std::lock_guard<std::mutex> lk(s->mtx);
-                --s->in_flight;
-                auto it = s->active_threads.find(t);
-                if (it != s->active_threads.end() && --it->second == 0) {
-                  s->active_threads.erase(it);
-                }
-                if (s->in_flight == 0 || !s->alive) {
-                  s->cv.notify_all();
-                }
-              }
-            } guard{state, tid};
+            if (s->in_flight == 0 || !s->alive) {
+              s->cv.notify_all();
+            }
+          }
+        } guard{state, tid};
 
-            if constexpr (message::IsPodMessageV<MessageT>) {
-              const bool dispatched = message::DispatchPodView<MessageT>(
-                  data, size, [this](const MessageT& view, bool) {
-                    if (this->pod_view_func_ != nullptr) {
-                      {
-                        std::lock_guard<std::mutex> lk(this->recv_time_mtx_);
-                        this->second_to_lastest_recv_time_sec_ =
-                            this->latest_recv_time_sec_;
-                        this->latest_recv_time_sec_ = Time::Now().ToSecond();
-                      }
-                      this->pod_view_received_.store(true,
-                                                     std::memory_order_release);
-                      this->pod_view_func_(view);
+        if constexpr (message::IsPodMessageV<MessageT>) {
+          const bool dispatched = message::DispatchPodView<MessageT>(
+              data, size,
+              [this, ingress_steady_ns, send_time_ns, effective,
+               component_path](const MessageT& view, bool) {
+                if (this->pod_view_func_ != nullptr) {
+                  {
+                    std::lock_guard<std::mutex> lk(this->recv_time_mtx_);
+                    this->second_to_lastest_recv_time_sec_ =
+                        this->latest_recv_time_sec_;
+                    this->latest_recv_time_sec_ = Time::Now().ToSecond();
+                  }
+                  this->pod_view_received_.store(true,
+                                                 std::memory_order_release);
+                  this->pod_view_func_(view);
+                } else {
+                  auto msg = std::make_shared<MessageT>(view);
+                  this->Enqueue(msg);
+                  if (this->reader_func_ != nullptr) {
+                    if (component_path) {
+                      this->reader_func_(data::StampSample(
+                          msg, send_time_ns, ingress_steady_ns, effective));
                     } else {
-                      auto msg = std::make_shared<MessageT>(view);
-                      this->Enqueue(msg);
-                      if (this->reader_func_ != nullptr) {
-                        this->reader_func_(msg);
-                      }
+                      this->reader_func_(msg);
                     }
-                  });
-              if (!dispatched) {
-                AWARN_EVERY(100)
-                    << "Dropped invalid/mismatched POD frame on channel '"
-                    << this->role_attr_.channel_name() << "' (size=" << size
-                    << ")";
-              }
+                  }
+                }
+              });
+          if (!dispatched) {
+            AWARN_EVERY(100)
+                << "Dropped invalid/mismatched POD frame on channel '"
+                << this->role_attr_.channel_name() << "' (size=" << size
+                << ")";
+          }
+        } else {
+          if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            return;
+          }
+          auto msg = std::make_shared<MessageT>();
+          if (!message::ParseFromArray(data, static_cast<int>(size),
+                                       msg.get())) {
+            return;
+          }
+          this->Enqueue(msg);
+          if (this->reader_func_ != nullptr) {
+            if (component_path) {
+              this->reader_func_(data::StampSample(
+                  msg, send_time_ns, ingress_steady_ns, effective));
             } else {
-              if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
-                return;
-              }
-              auto msg = std::make_shared<MessageT>();
-              if (!message::ParseFromArray(data, static_cast<int>(size),
-                                           msg.get())) {
-                return;
-              }
-              this->Enqueue(msg);
-              if (this->reader_func_ != nullptr) {
-                this->reader_func_(msg);
-              }
+              this->reader_func_(msg);
             }
-          },
-          qos, std::move(qos_cb_copy), routed_backend);
+          }
+        }
+      };
+      auto* router = transport::HybridTransportRouter::Global();
+      transport::HybridTransportRouter::SubscriptionId sub_id = 0;
+      if (delivery_enabled) {
+        sub_id = router->SubscribeScoped(
+            role_attr_.channel_name(), std::move(callback), qos,
+            std::move(qos_cb_copy), routed_backend, raw_delivery);
+      } else {
+        sub_id = router->SubscribeScoped(
+            role_attr_.channel_name(), std::move(callback), qos,
+            std::move(qos_cb_copy), routed_backend);
+      }
 
       if (sub_id == 0) {
         {
@@ -679,6 +797,14 @@ bool Reader<MessageT>::Init() {
     }
   }
 
+  if (unsupported_explicit_delivery) {
+    AERROR << "Delivery policy enabled on channel '"
+           << role_attr_.channel_name()
+           << "' but no routed plugin/local transport backend is available";
+    init_.store(false, std::memory_order_release);
+    return false;
+  }
+
   auto statistics_center = statistics::Statistics::Instance();
   if (!statistics_center->RegisterChanVar(role_attr_)) {
     AWARN << "Failed to register reader var!";
@@ -724,8 +850,10 @@ bool Reader<MessageT>::Init() {
   }
   auto sched = scheduler::Instance();
   croutine_name_ = role_attr_.node_name() + "_" + role_attr_.channel_name();
+  const transport::DeliveryOptions& visitor_policy =
+      component_input_ ? effective : raw_delivery;
   auto dv = std::make_shared<data::DataVisitor<MessageT>>(
-      role_attr_.channel_id(), pending_queue_size_);
+      role_attr_.channel_id(), pending_queue_size_, visitor_policy);
   croutine::RoutineFactory factory =
       croutine::CreateRoutineFactory<MessageT>(std::move(func), dv);
   if (!sched->CreateTask(factory, croutine_name_)) {

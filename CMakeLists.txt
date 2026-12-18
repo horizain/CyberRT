@@ -342,6 +342,15 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_coro_executor_test cyber/scheduler/coro_executor_test.cc)
   cyber_add_gtest(cyber_timer_rt_test cyber/timer/rt_timer_test.cc)
   cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
+  cyber_add_gtest(cyber_subscription_delivery_test cyber/transport/backend/subscription_delivery_test.cc)
+  set_tests_properties(cyber_subscription_delivery_test PROPERTIES TIMEOUT 30)
+  cyber_add_gtest(cyber_reader_delivery_test plugins/reader_delivery_test.cc)
+  set_tests_properties(cyber_reader_delivery_test PROPERTIES
+    TIMEOUT 30
+    RESOURCE_LOCK cyber_plugins
+  )
+  add_executable(cyber_delivery_stress EXCLUDE_FROM_ALL tests/delivery_stress.cc)
+  target_link_libraries(cyber_delivery_stress PRIVATE ${TARGET_NAME})
   cyber_add_gtest(cyber_transport_loaned_message_test cyber/transport/shm/loaned_message_test.cc)
   cyber_add_gtest(cyber_record_mcap_test cyber/record/mcap_writer_test.cc)
   cyber_add_gtest(cyber_ros2_jazzy_converters_test cyber/ros_bridge/jazzy_converters_test.cc)

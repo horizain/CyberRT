@@ -402,6 +402,8 @@ cyber_recorder convert -f input.record -o output.mcap -z zstd
 
 `cyber_monitor` 的 Zenoh 流控与采样预览（`--zenoh-preview` 需发布端显式开启 `monitor_preview=1`）详见 [Zenoh 流控与采样预览指南](docs/zenoh_flow_control.md)。
 
+订阅端默认异步投递、DAG 过期检查、TTL 与端到端验证详见 [订阅端隔离投递与 TTL 指南](docs/reader_delivery.md)。
+
 ### Linux 跨 UID 同组 SHM 共享（opt-in）
 默认权限不变；仅当环境中显式设置 `CYBER_SHM_GROUP_ACCESS=1` 时，新建的 `MappingLock`、`PosixSegment`、`XsiSegment` 与 `FutexNotifier` 才使用 `0660`（仅对新建 fd 执行 `fchmod`，不改 umask，也不修改已有对象）。同组进程需使用相同有效 gid（如通过 `sg` / `newgrp` 或 `setgid`），并各自设置该环境变量；对象无 world 写权限。启用前遗留的 `0600` 或组不可写对象需由原属主或 root 手动清理后重启。非属主同组进程可读写和附加，但不能扩容或删除旧对象（`Recreate` 会失败并保留旧映射），扩容、`shm_unlink` 与 `ipcrm` 清理须由对象属主执行。
 
