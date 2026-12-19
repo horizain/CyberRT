@@ -56,34 +56,86 @@ uint64_t NowMonotonicNs() {
          static_cast<uint64_t>(ts.tv_nsec);
 }
 
-// Parse field 20 (num_threads) from /proc/<pid>/stat after the last ')'.
-// Field 3 (state) is token 1 after ')'; field 20 (num_threads) is token 18.
-bool ParseNumThreadsFromStat(const char* after_rparen, long* num_threads) {
+// Parse field 20 (num_threads, token 18 after ')') and field 22 (starttime,
+// token 20 after ')') from /proc/<pid>/stat after the last ')'.
+void ParseStatFields(const char* after_rparen, long* num_threads,
+                     bool* has_num_threads, uint64_t* start_time_ticks,
+                     bool* has_start_time) {
+  *has_num_threads = false;
+  *has_start_time = false;
   const char* p = after_rparen;
-  for (int token = 1; token <= 18; ++token) {
+  for (int token = 1; token <= 20; ++token) {
     while (*p == ' ' || *p == '\t') {
       ++p;
     }
     if (*p == '\0') {
-      return false;
+      return;
     }
     if (token == 18) {
       char* end = nullptr;
       long val = std::strtol(p, &end, 10);
-      if (end == p) {
-        return false;
+      if (end != p) {
+        *num_threads = val;
+        *has_num_threads = true;
       }
-      *num_threads = val;
-      return true;
+    } else if (token == 20) {
+      char* end = nullptr;
+      unsigned long long val = std::strtoull(p, &end, 10);
+      if (end != p) {
+        *start_time_ticks = static_cast<uint64_t>(val);
+        *has_start_time = true;
+      }
+      return;
     }
     while (*p != '\0' && *p != ' ' && *p != '\t') {
       ++p;
     }
   }
-  return false;
 }
 
-bool IsProcessDeadOrZombie(int32_t pid) {
+uint64_t ReadProcessStartTimeTicks(int32_t pid) {
+  if (pid <= 0) {
+    return 0;
+  }
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+  FILE* fp = std::fopen(path, "r");
+  if (fp == nullptr) {
+    return 0;
+  }
+  char buf[512];
+  size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+  std::fclose(fp);
+  if (n == 0) {
+    return 0;
+  }
+  buf[n] = '\0';
+  const char* rparen = std::strrchr(buf, ')');
+  if (rparen == nullptr || rparen[1] != ' ') {
+    return 0;
+  }
+  long num_threads = 0;
+  bool has_threads = false;
+  uint64_t start_ticks = 0;
+  bool has_start = false;
+  ParseStatFields(rparen + 1, &num_threads, &has_threads, &start_ticks,
+                  &has_start);
+  return has_start ? start_ticks : 0;
+}
+
+uint64_t CurrentProcessStartTimeTicks(int32_t self_pid) {
+  static std::atomic<int32_t> cached_pid{0};
+  static std::atomic<uint64_t> cached_ticks{0};
+  if (cached_pid.load(std::memory_order_acquire) == self_pid) {
+    return cached_ticks.load(std::memory_order_relaxed);
+  }
+  const uint64_t ticks = ReadProcessStartTimeTicks(self_pid);
+  cached_ticks.store(ticks, std::memory_order_relaxed);
+  cached_pid.store(self_pid, std::memory_order_release);
+  return ticks;
+}
+
+bool IsProcessDeadOrZombie(int32_t pid, uint64_t expected_start_time_ticks = 0) {
   if (pid <= 0) {
     return false;
   }
@@ -94,7 +146,7 @@ bool IsProcessDeadOrZombie(int32_t pid) {
     // On EPERM (cross-user process), fall through to /proc/<pid>/stat instead
     // of blindly assuming the process is alive or dead.
   }
-  // Check /proc/<pid>/stat for Zombie ('Z') or Dead ('X'/'x') state.
+  // Check /proc/<pid>/stat for Zombie ('Z'), Dead ('X'/'x'), or PID reuse.
   char path[64];
   std::snprintf(path, sizeof(path), "/proc/%d/stat", pid);
   FILE* fp = std::fopen(path, "r");
@@ -115,14 +167,21 @@ bool IsProcessDeadOrZombie(int32_t pid) {
     if (state == 'X' || state == 'x') {
       return true;
     }
+    long num_threads = 1;
+    bool has_threads = false;
+    uint64_t actual_start_ticks = 0;
+    bool has_start = false;
+    ParseStatFields(rparen + 1, &num_threads, &has_threads, &actual_start_ticks,
+                    &has_start);
     if (state == 'Z') {
       // A multithreaded process whose main thread called pthread_exit() reports
       // 'Z' in /proc/<pid>/stat while worker threads remain alive (num_threads
       // > 1). Only treat 'Z' as dead when num_threads <= 1.
-      long num_threads = 1;
-      if (ParseNumThreadsFromStat(rparen + 1, &num_threads)) {
-        return num_threads <= 1;
-      }
+      return has_threads ? (num_threads <= 1) : true;
+    }
+    if (expected_start_time_ticks != 0 && has_start &&
+        actual_start_ticks != expected_start_time_ticks) {
+      // PID has been recycled by a newer process since the lock was acquired.
       return true;
     }
   }
@@ -135,7 +194,7 @@ const int32_t Block::kRWLockFree = 0;
 const int32_t Block::kWriteExclusive = -1;
 const int32_t Block::kMaxTryLockTimes = 5;
 
-Block::Block() : msg_size_(0), msg_info_size_(0), reader_pids_{} {}
+Block::Block() : msg_size_(0), msg_info_size_(0), reader_pids_{}, reader_start_time_ticks_{} {}
 
 Block::~Block() {}
 
@@ -151,7 +210,9 @@ bool Block::TryRecoverDeadWriter() {
     return false;
   }
 
-  if (!IsProcessDeadOrZombie(owner_pid)) {
+  const uint64_t expected_start =
+      writer_start_time_ticks_.load(std::memory_order_acquire);
+  if (!IsProcessDeadOrZombie(owner_pid, expected_start)) {
     return false;
   }
 
@@ -168,6 +229,7 @@ bool Block::TryRecoverDeadWriter() {
   generation_.fetch_add(1, std::memory_order_relaxed);
   msg_size_ = 0;
   msg_info_size_ = 0;
+  writer_start_time_ticks_.store(0, std::memory_order_release);
   lock_time_ns_.store(0, std::memory_order_release);
   lock_state_.store(PackLockState(kRWLockFree, 0), std::memory_order_release);
   AWARN << "Recovered SHM block write lock from dead/zombie writer pid="
@@ -187,18 +249,26 @@ uint32_t Block::TryRecoverDeadReaders() {
     if (owner == 0 || owner == self_pid) {
       continue;
     }
-    bool already_live = false;
-    for (uint32_t j = 0; j < live_count; ++j) {
-      if (live_pids[j] == owner) {
-        already_live = true;
-        break;
+    // Only use reader_start_time_ticks_ for committed (positive) PID slots;
+    // negative PIDs are in-flight reservations whose start_ticks may not be
+    // published yet.
+    const uint64_t expected_start =
+        (pid > 0) ? reader_start_time_ticks_[i].load(std::memory_order_acquire)
+                  : 0ULL;
+    if (expected_start == 0) {
+      bool already_live = false;
+      for (uint32_t j = 0; j < live_count; ++j) {
+        if (live_pids[j] == owner) {
+          already_live = true;
+          break;
+        }
+      }
+      if (already_live) {
+        continue;
       }
     }
-    if (already_live) {
-      continue;
-    }
-    if (!IsProcessDeadOrZombie(owner)) {
-      if (live_count < kMaxTrackedReaders) {
+    if (!IsProcessDeadOrZombie(owner, expected_start)) {
+      if (expected_start == 0 && live_count < kMaxTrackedReaders) {
         live_pids[live_count++] = owner;
       }
       continue;
@@ -255,7 +325,11 @@ bool Block::TryLockForWriteImpl(bool allow_recovery, int32_t self_pid) {
       continue;
     }
     const int32_t owner = std::abs(pid);
-    if (!allow_recovery || owner == self_pid || !IsProcessDeadOrZombie(owner)) {
+    const uint64_t expected_start =
+        (pid > 0) ? reader_start_time_ticks_[i].load(std::memory_order_acquire)
+                  : 0ULL;
+    if (!allow_recovery || owner == self_pid ||
+        !IsProcessDeadOrZombie(owner, expected_start)) {
       lock_state_.store(PackLockState(kRWLockFree, 0),
                         std::memory_order_release);
       return false;
@@ -275,6 +349,8 @@ bool Block::TryLockForWriteImpl(bool allow_recovery, int32_t self_pid) {
   }
 
   generation_.fetch_add(1, std::memory_order_relaxed);
+  writer_start_time_ticks_.store(CurrentProcessStartTimeTicks(self_pid),
+                                 std::memory_order_release);
   lock_time_ns_.store(NowMonotonicNs(), std::memory_order_release);
   return true;
 }
@@ -311,7 +387,14 @@ bool Block::TryLockForRead() {
           reader_pids_[idx].store(0, std::memory_order_release);
           return false;
         }
-        reader_pids_[idx].store(self_pid, std::memory_order_seq_cst);
+        reader_start_time_ticks_[idx].store(
+            CurrentProcessStartTimeTicks(self_pid), std::memory_order_release);
+        int32_t reserved = -self_pid;
+        if (!reader_pids_[idx].compare_exchange_strong(
+                reserved, self_pid, std::memory_order_seq_cst,
+                std::memory_order_relaxed)) {
+          return false;
+        }
         return true;
       }
     }
@@ -330,6 +413,7 @@ void Block::ReleaseWriteLock() {
   const int32_t self_pid = static_cast<int32_t>(getpid());
   uint64_t expected = PackLockState(kWriteExclusive, self_pid);
   if (lock_state_.load(std::memory_order_relaxed) == expected) {
+    writer_start_time_ticks_.store(0, std::memory_order_release);
     lock_time_ns_.store(0, std::memory_order_release);
   }
   if (!lock_state_.compare_exchange_strong(expected,
@@ -356,6 +440,7 @@ void Block::ReleaseReadLock() {
 }
 
 void Block::SimulateDeadWriterLockForTest(int32_t dead_pid) {
+  writer_start_time_ticks_.store(0, std::memory_order_release);
   lock_state_.store(PackLockState(kWriteExclusive, dead_pid),
                     std::memory_order_release);
   lock_time_ns_.store(NowMonotonicNs(), std::memory_order_release);
@@ -371,6 +456,34 @@ void Block::SimulateDeadReaderLockForTest(int32_t dead_pid) {
     if (reader_pids_[i].compare_exchange_strong(empty, dead_pid,
                                                 std::memory_order_acq_rel,
                                                 std::memory_order_relaxed)) {
+      reader_start_time_ticks_[i].store(0, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+void Block::SimulateReusedPidWriterLockForTest(
+    int32_t pid, uint64_t stale_start_time_ticks) {
+  writer_start_time_ticks_.store(stale_start_time_ticks,
+                                 std::memory_order_release);
+  lock_state_.store(PackLockState(kWriteExclusive, pid),
+                    std::memory_order_release);
+  lock_time_ns_.store(NowMonotonicNs(), std::memory_order_release);
+}
+
+void Block::SimulateReusedPidReaderLockForTest(
+    int32_t pid, uint64_t stale_start_time_ticks) {
+  if (UnpackLockNum(lock_state_.load(std::memory_order_acquire)) ==
+      kWriteExclusive) {
+    return;
+  }
+  for (uint32_t i = 0; i < kMaxTrackedReaders; ++i) {
+    int32_t empty = 0;
+    if (reader_pids_[i].compare_exchange_strong(empty, pid,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+      reader_start_time_ticks_[i].store(stale_start_time_ticks,
+                                        std::memory_order_release);
       return;
     }
   }

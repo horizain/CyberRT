@@ -454,6 +454,42 @@ TEST(BlockRecoveryTest, RecoverReadLockAfterReaderSigkillAndZombie) {
   munmap(mem, sizeof(Block));
 }
 
+
+TEST(BlockRecoveryTest, RecoverReusedPidWriterAndReaderLocks) {
+  // Spawn a live child process to simulate a recycled PID whose /proc/<pid>/stat
+  // starttime differs from the stale starttime recorded by a crashed holder.
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    while (true) {
+      pause();
+    }
+    _exit(0);
+  }
+  struct ScopedChild {
+    pid_t pid;
+    ~ScopedChild() {
+      if (pid > 0) {
+        kill(pid, SIGKILL);
+        int status = 0;
+        waitpid(pid, &status, 0);
+      }
+    }
+  } child_guard{child};
+
+  Block block;
+  // Stale starttime = 1 tick cannot match a freshly forked child process.
+  block.SimulateReusedPidWriterLockForTest(static_cast<int32_t>(child), 1ULL);
+  EXPECT_TRUE(block.TryRecoverDeadWriter());
+  EXPECT_TRUE(block.TryLockForWrite());
+  block.ReleaseWriteLock();
+
+  block.SimulateReusedPidReaderLockForTest(static_cast<int32_t>(child), 1ULL);
+  EXPECT_EQ(block.TryRecoverDeadReaders(), 1u);
+  EXPECT_TRUE(block.TryLockForWrite());
+  block.ReleaseWriteLock();
+}
+
 TEST(PosixSegmentTest, RejectsOversizedPayloadAbove32MiB) {
   const uint64_t ch_id = 910000ULL + static_cast<uint64_t>(getpid());
   ScopedShmUnlink cleanup(ch_id);

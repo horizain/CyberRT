@@ -266,3 +266,54 @@ jobs:
             tail -n 20 /tmp/native_ctest.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  build-asan-ubsan:
+    name: Build ASan + UBSan (Edge Zero-DDS) + Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update --fix-missing
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache \
+            libprotobuf-dev protobuf-compiler libprotoc-dev \
+            libgoogle-glog-dev libgflags-dev nlohmann-json3-dev \
+            uuid-dev libeigen3-dev libgtest-dev libgmock-dev \
+            libncurses-dev libtinyxml2-dev libzstd-dev liblz4-dev
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -G Ninja -S . -B build/asan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCYBER_ENABLE_DDS=OFF \
+            -DCYBER_ENABLE_ZENOH=ON \
+            -DCYBER_ENABLE_ICEORYX2=ON \
+            -DCYBER_BUILD_TESTS=ON \
+            -DCYBER_BUILD_TOOLS=OFF \
+            -DCYBER_BUILD_EXAMPLES=OFF \
+            -DCYBER_BUILD_BENCHMARK=OFF \
+            -DCYBER_BUNDLE_CHRONY=OFF
+          cmake --build build/asan -j$(nproc)
+
+      - name: Run Unit Tests under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          ctest --test-dir build/asan --output-on-failure --timeout 120 \
+            -E "compile_budget|benchmark_gate|mixed_benchmark|reader_timing|chaos" \
+            | tee /tmp/asan_ctest.log
+          {
+            echo "## ASan + UBSan 内存安全与未定义行为门禁"
+            echo '```text'
+            tail -n 20 /tmp/asan_ctest.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -447,10 +447,20 @@ class ZenohTransportBackend final : public ITransportBackend
       if (zc_config_from_str(&zcfg, trimmed.c_str()) != Z_OK) {
         return false;
       }
-      // Respect explicit shared_memory setting in JSON5 if disabled.
-      if (trimmed.find("shared_memory") != std::string::npos &&
-          trimmed.find("false") != std::string::npos) {
-        use_shm = false;
+      // Respect explicit transport/shared_memory/enabled setting in JSON5.
+      {
+        z_owned_string_t shm_cfg;
+        z_internal_null(&shm_cfg);
+        if (zc_config_get_from_str(z_loan(zcfg),
+                                   "transport/shared_memory/enabled",
+                                   &shm_cfg) == Z_OK) {
+          std::string val(z_string_data(z_loan(shm_cfg)),
+                          z_string_len(z_loan(shm_cfg)));
+          z_drop(z_move(shm_cfg));
+          if (Trim(val) == "false") {
+            use_shm = false;
+          }
+        }
       }
       // Detect and validate TLS settings if present in JSON5 config.
       if (trimmed.find("tls") != std::string::npos) {
@@ -594,8 +604,13 @@ class ZenohTransportBackend final : public ITransportBackend
         } else if (k == "express") {
           express_ = !(v == "0" || v == "false");
         } else if (k == "congestion") {
-          congestion_ = (v == "block") ? Z_CONGESTION_CONTROL_BLOCK
-                                       : Z_CONGESTION_CONTROL_DROP;
+          if (v == "block") {
+            congestion_ = Z_CONGESTION_CONTROL_BLOCK;
+          } else if (v == "drop") {
+            congestion_ = Z_CONGESTION_CONTROL_DROP;
+          } else {
+            return false;
+          }
         } else if (k == "monitor_preview") {
           if (!ParseStringBool(v, &kv_monitor_preview)) return false;
         } else if (k == "preview_ms") {
@@ -1280,8 +1295,15 @@ class ZenohTransportBackend final : public ITransportBackend
       return false;
     }
     if (logical_size != cap) {
+      std::vector<uint8_t> tmp;
+      if (raw_data != nullptr && logical_size > 0) {
+        tmp.assign(raw_data, raw_data + logical_size);
+      }
+      state->consumed = true;
+      state.reset();
       life_lk.unlock();
-      return Publish(channel, raw_data, logical_size, info);
+      return Publish(channel, tmp.empty() ? nullptr : tmp.data(), tmp.size(),
+                     info);
     }
 
     std::shared_ptr<PublisherHolder> pub;

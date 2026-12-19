@@ -44,32 +44,36 @@ set_target_properties(cyber_recorder PROPERTIES
   INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 
-# cyber_channel cyber_launch cyber_node cyber_service
-file(COPY
-  cyber_channel/cyber_channel.py
-  DESTINATION ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/
-)
+# cyber_launch (pure stdlib Python)
 file(COPY
   cyber_launch/cyber_launch.py
   DESTINATION ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/
 )
-file(COPY
-  cyber_node/cyber_node.py
-  DESTINATION ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/
-)
-file(COPY
-  cyber_service/cyber_service.py
-  DESTINATION ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/
-)
+file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/cyber_launch.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/cyber_launch)
+
+# Legacy Python-binding tools (only staged when CYBER_BUILD_PYTHON=ON)
+if(CYBER_BUILD_PYTHON)
+  file(COPY
+    cyber_channel/cyber_channel.py
+    DESTINATION ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/
+  )
+  file(COPY
+    cyber_node/cyber_node.py
+    DESTINATION ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/
+  )
+  file(COPY
+    cyber_service/cyber_service.py
+    DESTINATION ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/
+  )
+  file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/cyber_channel.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/cyber_channel)
+  file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node)
+  file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service)
+endif()
+
 file(COPY
   cyber_tools_auto_complete.bash
   DESTINATION ${CMAKE_BINARY_DIR}
 )
-
-file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/cyber_channel.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/cyber_channel)
-file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/cyber_launch.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/cyber_launch)
-file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node)
-file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service.py ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service)
 
 install(TARGETS cyber_monitor cyber_recorder
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

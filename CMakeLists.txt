@@ -985,6 +985,11 @@ install(DIRECTORY "${CYBER_GENERATED_DIR}/"
 file(COPY cyber/conf/ DESTINATION "${CMAKE_BINARY_DIR}/share/conf/")
 install(DIRECTORY "${CMAKE_BINARY_DIR}/share/conf/" DESTINATION share/conf)
 
+if(DEFINED Python3_VERSION_MAJOR AND DEFINED Python3_VERSION_MINOR)
+  set(CYBER_PYTHON_SITE_VER "${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}")
+else()
+  set(CYBER_PYTHON_SITE_VER "3")
+endif()
 configure_file("setup.bash.in" "${CMAKE_BINARY_DIR}/setup.bash" @ONLY)
 configure_file("setup.zsh.in" "${CMAKE_BINARY_DIR}/setup.zsh" @ONLY)
 install(FILES "${CMAKE_BINARY_DIR}/setup.zsh" "${CMAKE_BINARY_DIR}/setup.bash" DESTINATION .)

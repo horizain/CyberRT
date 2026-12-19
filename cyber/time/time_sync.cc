@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace apollo::cyber {
 namespace {
@@ -73,7 +74,10 @@ std::string_view ResolveDirView() {
 bool ReadFromShm(const uint64_t* words, Sample* out) {
   constexpr size_t kWordCount = kShmSize / sizeof(uint64_t);
   uint64_t raw[kWordCount];
-  for (int attempt = 0; attempt < 4; ++attempt) {
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (attempt >= 4) {
+      std::this_thread::yield();
+    }
     const uint64_t s1 = __atomic_load_n(&words[1], __ATOMIC_ACQUIRE);
     if (s1 == 0 || (s1 & 1ULL) != 0) {
       continue;

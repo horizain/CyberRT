@@ -480,10 +480,10 @@ class V11Watchdog {
     }
 
     {
-      std::lock_guard<std::mutex> lk(mtx_);
+      std::unique_lock<std::mutex> lk(mtx_);
       if (stop_) {
         running_ = false;
-        lk.~lock_guard();
+        lk.unlock();
         router->UnsubscribeScoped(sid);
         return false;
       }

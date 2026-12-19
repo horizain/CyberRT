@@ -3,9 +3,22 @@ add_library(_cyber_wrapper SHARED
 )
 
 # Extract major and minor versions
-string(REPLACE "." ";" VERSION_LIST "${Python_VERSION}")
+set(_CYBER_PY_VER "${Python3_VERSION}")
+if(NOT _CYBER_PY_VER)
+  set(_CYBER_PY_VER "${Python_VERSION}")
+endif()
+string(REPLACE "." ";" VERSION_LIST "${_CYBER_PY_VER}")
 list(GET VERSION_LIST 0 PYTHON_VERSION_MAJOR)
 list(GET VERSION_LIST 1 PYTHON_VERSION_MINOR)
+set(_CYBER_PY_LIBS "${Python3_LIBRARIES}")
+if(NOT _CYBER_PY_LIBS)
+  set(_CYBER_PY_LIBS "${Python_LIBRARIES}")
+endif()
+set(_CYBER_PY_INC "${Python3_INCLUDE_DIRS}")
+if(NOT _CYBER_PY_INC)
+  set(_CYBER_PY_INC "${Python_INCLUDE_DIRS}")
+endif()
+include_directories(${_CYBER_PY_INC})
 
 # Define PY_SSIZE_T_CLEAN if Python version is 3.9 or greater
 if(PYTHON_VERSION_MAJOR GREATER_EQUAL 3 AND PYTHON_VERSION_MINOR GREATER_EQUAL 9)
@@ -15,7 +28,7 @@ endif()
 target_link_libraries(_cyber_wrapper
   ${TARGET_NAME}
   # ${CYBER_PYTHON_LIB}
-  ${Python_LIBRARIES}
+  ${_CYBER_PY_LIBS}
 )
 add_library(py_cyber ALIAS _cyber_wrapper)
 
@@ -25,7 +38,7 @@ add_library(_cyber_record_wrapper SHARED
 target_link_libraries(_cyber_record_wrapper
   ${TARGET_NAME}
   # ${CYBER_PYTHON_LIB}
-  ${Python_LIBRARIES}
+  ${_CYBER_PY_LIBS}
 )
 add_library(py_record ALIAS _cyber_record_wrapper)
 
@@ -35,7 +48,7 @@ add_library(_cyber_time_wrapper SHARED
 target_link_libraries(_cyber_time_wrapper
   ${TARGET_NAME}
   # ${CYBER_PYTHON_LIB}
-  ${Python_LIBRARIES}
+  ${_CYBER_PY_LIBS}
 )
 add_library(py_time ALIAS _cyber_time_wrapper)
 
@@ -45,7 +58,7 @@ add_library(_cyber_parameter_wrapper SHARED
 target_link_libraries(_cyber_parameter_wrapper
   ${TARGET_NAME}
   # ${CYBER_PYTHON_LIB}
-  ${Python_LIBRARIES}
+  ${_CYBER_PY_LIBS}
 )
 add_library(py_parameter ALIAS _cyber_parameter_wrapper)
 
