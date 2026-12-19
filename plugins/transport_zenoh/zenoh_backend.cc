@@ -1358,6 +1358,8 @@ class ZenohTransportBackend final : public ITransportBackend
   }
 
  private:
+  struct PublisherHolder;
+
   class BoundPublisherHandle final : public IPublisherHandle {
    public:
     BoundPublisherHandle(ZenohTransportBackend* owner,

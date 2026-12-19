@@ -510,6 +510,8 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   }
 
  private:
+  struct PubEntry;
+
   class BoundPublisherHandle final : public IPublisherHandle {
    public:
     BoundPublisherHandle(Iceoryx2TransportBackend* owner,
