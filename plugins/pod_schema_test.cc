@@ -2168,15 +2168,59 @@ TEST(PodSchemaTest, Tier3RejectsOpaqueSentinelAndHonorsQueryBudget) {
   reg->ClearForTest();
 
   auto schema = message::BuildPodSchemaDesc<pod_test_types::ImuPod>();
+  std::string schema_json;
+  ASSERT_TRUE(message::SerializePodSchemaJson(schema, &schema_json));
   auto forged = schema;
   forged.layout_hash = message::kPodOpaqueLayoutHash;
   std::string forged_json;
-  ASSERT_TRUE(message::SerializePodSchemaJson(forged, &forged_json));
+  EXPECT_FALSE(message::SerializePodSchemaJson(forged, &forged_json));
   message::PodSchemaDesc parsed;
-  EXPECT_FALSE(message::DeserializePodSchemaJson(forged_json, &parsed));
+
+  std::string opaque_json = schema_json;
+  const std::string hash_key = "\"layout_hash\"";
+  std::size_t key_pos = opaque_json.find(hash_key);
+  ASSERT_NE(key_pos, std::string::npos);
+  std::size_t quote_pos = opaque_json.find('"', key_pos + hash_key.size());
+  ASSERT_NE(quote_pos, std::string::npos);
+  std::size_t quote_end = opaque_json.find('"', quote_pos + 1);
+  ASSERT_NE(quote_end, std::string::npos);
+  opaque_json.replace(quote_pos + 1, quote_end - quote_pos - 1,
+                      message::FormatPodHexU64(message::kPodOpaqueLayoutHash));
+  EXPECT_FALSE(message::DeserializePodSchemaJson(opaque_json, &parsed));
+
+  std::string empty_json = schema_json;
+  const std::string fields_key = "\"fields\"";
+  std::size_t fields_pos = empty_json.find(fields_key);
+  ASSERT_NE(fields_pos, std::string::npos);
+  std::size_t arr_begin = empty_json.find('[', fields_pos + fields_key.size());
+  ASSERT_NE(arr_begin, std::string::npos);
+  std::size_t arr_end = arr_begin;
+  int depth = 0;
+  bool in_string = false;
+  for (; arr_end < empty_json.size(); ++arr_end) {
+    char c = empty_json[arr_end];
+    if (in_string) {
+      if (c == '\\') {
+        ++arr_end;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+    } else if (c == '[') {
+      ++depth;
+    } else if (c == ']' && --depth == 0) {
+      break;
+    }
+  }
+  ASSERT_LT(arr_end, empty_json.size());
+  empty_json.replace(arr_begin, arr_end - arr_begin + 1, "[]");
+  EXPECT_FALSE(message::DeserializePodSchemaJson(empty_json, &parsed));
+
   forged.fields.clear();
-  ASSERT_TRUE(message::SerializePodSchemaJson(forged, &forged_json));
-  EXPECT_FALSE(message::DeserializePodSchemaJson(forged_json, &parsed));
+  EXPECT_FALSE(message::SerializePodSchemaJson(forged, &forged_json));
   EXPECT_FALSE(reg->Register(forged, false));
   EXPECT_FALSE(reg->CacheRemote(forged));
 

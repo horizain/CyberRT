@@ -185,7 +185,16 @@ bool DeserializePodSchemaJson(std::string_view json_str, PodSchemaDesc* out);
 
 // Recomputes layout fingerprint dynamically from a PodSchemaDesc (matches the
 // cached per-type ComputePodLayoutHash including measured field offsets).
+// Returns 0 for incomplete/partial schemas (e.g. a struct field without nested
+// field descriptions).
 uint64_t ComputePodSchemaLayoutHash(const PodSchemaDesc& schema);
+
+// Validates a complete POD field schema (identity, field bounds/widths,
+// alignments, recursion depth, and layout fingerprint agreement). Implemented
+// in pod_schema.cc.
+bool ValidatePodFieldSchema(const PodSchemaDesc& schema,
+                            uint64_t* computed_layout = nullptr,
+                            std::string* error = nullptr);
 
 // Optional customization hook specialized via CYBER_POD_SCHEMA_CUSTOMIZE(Type)
 // to attach enum/bitflag labels, hex hints, or manually describe non-aggregate
@@ -295,37 +304,121 @@ void PopulateStructFields(const T& sample, std::vector<PodFieldDesc>* out) {
 
 }  // namespace pod_schema_detail
 
+namespace pod_schema_detail {
+
+struct PodSchemaBuildResult {
+  PodSchemaDesc schema;
+  bool customizer_ok = true;
+};
+
+template <typename T>
+inline bool PodSchemaRootIdentityMatchesTraits(const PodSchemaDesc& schema) {
+  return schema.schema_format_version == kPodSchemaFormatVersion &&
+         schema.name == PodMessageTraits<T>::kName &&
+         schema.version == PodMessageTraits<T>::kVersion &&
+         schema.type_hash == PodMessageTraits<T>::kTypeHash &&
+         schema.size == static_cast<uint32_t>(sizeof(T)) &&
+         schema.align == static_cast<uint32_t>(alignof(T)) &&
+         schema.little_endian ==
+             (std::endian::native == std::endian::little);
+}
+
+template <typename T>
+PodSchemaBuildResult BuildPodSchemaResult() {
+  static_assert(IsPodMessageV<T>,
+                "T must be registered via CYBER_DEFINE_POD_MESSAGE");
+  PodSchemaBuildResult result;
+  PodSchemaDesc& schema = result.schema;
+  schema.schema_format_version = kPodSchemaFormatVersion;
+  schema.name = PodMessageTraits<T>::kName;
+  schema.version = PodMessageTraits<T>::kVersion;
+  schema.type_hash = PodMessageTraits<T>::kTypeHash;
+  schema.size = static_cast<uint32_t>(sizeof(T));
+  schema.align = static_cast<uint32_t>(alignof(T));
+  schema.little_endian = (std::endian::native == std::endian::little);
+
+  const uint64_t reflected_hash =
+      pod_reflect::ComputePodLayoutHash<T>(schema.version);
+  if constexpr (pod_reflect::kCanAutoReflectV<T>) {
+    const T& sample = pod_reflect::GetPodReflectSample<T>();
+    PopulateStructFields<T, 0>(sample, &schema.fields);
+  }
+
+  if constexpr (PodLayoutPolicy<T>::kCustomized) {
+    schema.layout_hash = reflected_hash;
+    bool ok = true;
+    try {
+      PodSchemaCustomizer<T>::Apply(&schema);
+      if (!PodSchemaRootIdentityMatchesTraits<T>(schema) ||
+          schema.fields.empty()) {
+        ok = false;
+      } else {
+        schema.layout_hash = 0;
+        uint64_t computed = 0;
+        if (!ValidatePodFieldSchema(schema, &computed, nullptr) ||
+            computed == 0 || computed == kPodOpaqueLayoutHash) {
+          ok = false;
+        } else {
+          schema.layout_hash = computed;
+        }
+      }
+    } catch (...) {
+      ok = false;
+    }
+    if (!ok) {
+      // Reserved marker makes invalid customized schemas fail registration /
+      // serialization instead of masquerading as a legacy opaque schema.
+      schema.layout_hash = kPodOpaqueLayoutHash;
+      result.customizer_ok = false;
+    }
+  } else if constexpr (pod_reflect::kHasIncompletePodLayoutV<T>) {
+    // Keep outer fields for diagnostics; never promote partial layout to a
+    // complete fingerprint.
+    schema.layout_hash = 0;
+  } else {
+    schema.layout_hash = reflected_hash;
+  }
+  return result;
+}
+
+template <typename T>
+inline const PodSchemaBuildResult& GetStaticPodSchemaBuildResult() {
+  static const PodSchemaBuildResult kBuilt = BuildPodSchemaResult<T>();
+  return kBuilt;
+}
+
+}  // namespace pod_schema_detail
+
+// Resolves the effective layout fingerprint for a customized type (called by
+// the PodLayoutPolicy specialization emitted by CYBER_POD_SCHEMA_CUSTOMIZE).
+// Only a fully validated customized schema yields a usable nonzero layout.
+template <typename T>
+inline PodLayoutResolution ResolveCustomizedPodLayout(
+    uint32_t version) {
+  PodLayoutResolution out;
+  const pod_schema_detail::PodSchemaBuildResult& built =
+      pod_schema_detail::GetStaticPodSchemaBuildResult<T>();
+  if (built.customizer_ok && built.schema.version == version &&
+      built.schema.layout_hash != 0 &&
+      built.schema.layout_hash != kPodOpaqueLayoutHash) {
+    out.usable = true;
+    out.layout_hash = built.schema.layout_hash;
+  }
+  return out;
+}
+
 // Builds a complete PodSchemaDesc for a registered POD type T using pure C++20
 // compile-time reflection + target-compiler byte offsets + optional customizer.
 template <typename T>
 inline PodSchemaDesc BuildPodSchemaDesc() {
   static_assert(IsPodMessageV<T>, "T must be registered via CYBER_DEFINE_POD_MESSAGE");
-  PodSchemaDesc schema;
-  schema.schema_format_version = kPodSchemaFormatVersion;
-  schema.name = PodMessageTraits<T>::kName;
-  schema.version = PodMessageTraits<T>::kVersion;
-  schema.type_hash = PodMessageTraits<T>::kTypeHash;
-  schema.layout_hash = PodMessageTraits<T>::kLayoutHash;
-  schema.size = static_cast<uint32_t>(sizeof(T));
-  schema.align = static_cast<uint32_t>(alignof(T));
-  schema.little_endian = (std::endian::native == std::endian::little);
-
-  if constexpr (pod_reflect::kCanAutoReflectV<T>) {
-    const T& sample = pod_reflect::GetPodReflectSample<T>();
-    pod_schema_detail::PopulateStructFields<T, 0>(sample, &schema.fields);
-  }
-
-  PodSchemaCustomizer<T>::Apply(&schema);
-  if (schema.layout_hash == 0 && !schema.fields.empty()) {
-    schema.layout_hash = ComputePodSchemaLayoutHash(schema);
-  }
-  return schema;
+  return pod_schema_detail::GetStaticPodSchemaBuildResult<T>().schema;
 }
 
 template <typename T>
 inline const PodSchemaDesc& GetStaticPodSchema() {
-  static const PodSchemaDesc kSchema = BuildPodSchemaDesc<T>();
-  return kSchema;
+  static_assert(IsPodMessageV<T>, "T must be registered via CYBER_DEFINE_POD_MESSAGE");
+  return pod_schema_detail::GetStaticPodSchemaBuildResult<T>().schema;
 }
 
 // =============================================================================
@@ -450,7 +543,6 @@ class PodSchemaRegistry {
   std::unordered_map<uint64_t, TypeBucket> schemas_;
 
   std::mutex persist_mtx_;
-  std::unordered_set<std::string> persisted_files_;
 
   std::mutex rpc_mtx_;
   std::condition_variable rpc_cv_;
@@ -486,6 +578,13 @@ inline void RegisterPodTypeSchema(
   template <>                                                                  \
   struct PodSchemaCustomizer<Type> {                                           \
     static void Apply(PodSchemaDesc* schema);                                  \
+  };                                                                           \
+  template <>                                                                  \
+  struct PodLayoutPolicy<Type> {                                               \
+    static constexpr bool kCustomized = true;                                  \
+    static PodLayoutResolution Resolve(uint32_t version) {                     \
+      return ResolveCustomizedPodLayout<Type>(version);                        \
+    }                                                                          \
   };                                                                           \
   }                                                                            \
   }                                                                            \

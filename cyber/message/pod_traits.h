@@ -121,6 +121,50 @@ static_assert(std::is_standard_layout_v<PodWireHeader>);
 // Contract: Type MUST NOT contain raw pointers, file descriptors, or process-
 // local handles (C++20 traits cannot generically inspect nested pointer fields).
 
+struct PodLayoutResolution {
+  uint64_t layout_hash = 0;
+  bool usable = false;
+};
+
+// Per-type default layout policy. Automatic types stay on the lightweight
+// reflection path; CYBER_POD_SCHEMA_CUSTOMIZE specializes this to route
+// through the validated manual schema builder in pod_schema.h. Keeping the
+// policy separate from PodMessageTraits avoids static-init ordering between the
+// traits definition and a later customizer specialization.
+template <typename T>
+struct PodLayoutPolicy {
+  static constexpr bool kCustomized = false;
+
+  static PodLayoutResolution Resolve(uint32_t version) {
+    using Clean = std::remove_cv_t<T>;
+    PodLayoutResolution out;
+    if constexpr (pod_reflect::kHasIncompletePodLayoutV<Clean>) {
+      out.usable = false;
+      out.layout_hash = 0;
+    } else {
+      out.usable = true;
+      out.layout_hash = pod_reflect::ComputePodLayoutHash<Clean>(version);
+    }
+    return out;
+  }
+};
+
+namespace pod_traits_detail {
+
+template <typename T>
+inline const PodLayoutResolution& GetPodLayoutResolution() noexcept {
+  static const PodLayoutResolution kResolution = []() noexcept {
+    try {
+      return PodLayoutPolicy<T>::Resolve(PodMessageTraits<T>::kVersion);
+    } catch (...) {
+      return PodLayoutResolution{};
+    }
+  }();
+  return kResolution;
+}
+
+}  // namespace pod_traits_detail
+
 template <typename T>
 inline constexpr bool IsPodMessageV =
     PodMessageTraits<T>::enabled && std::is_trivially_copyable_v<T> &&
@@ -169,7 +213,8 @@ inline void WritePodHeader(uint8_t* base, size_t offset) noexcept {
   hdr.payload_size = static_cast<uint32_t>(sizeof(T));
   hdr.payload_offset = static_cast<uint16_t>(offset);
   hdr.flags = NativePodEndianFlag();
-  const uint64_t layout_hash = PodMessageTraits<T>::kLayoutHash;
+  const uint64_t layout_hash =
+      pod_traits_detail::GetPodLayoutResolution<T>().layout_hash;
   hdr.reserved =
       (layout_hash == 0) ? kPodOpaqueLayoutHash : layout_hash;
   std::memcpy(base, &hdr, sizeof(PodWireHeader));
@@ -181,6 +226,9 @@ inline void WritePodHeader(uint8_t* base, size_t offset) noexcept {
 template <typename T>
 inline T* InitPodInBuffer(uint8_t* base, size_t capacity) noexcept {
   static_assert(IsPodMessageV<T>, "T must be registered as a POD message");
+  if (!pod_traits_detail::GetPodLayoutResolution<T>().usable) {
+    return nullptr;
+  }
   size_t offset = 0;
   if (!ComputeAlignedPodOffset<T>(base, capacity, &offset)) {
     return nullptr;
@@ -197,6 +245,9 @@ template <typename T>
 inline bool WritePodInBuffer(uint8_t* base, size_t capacity,
                              const T& msg) noexcept {
   static_assert(IsPodMessageV<T>, "T must be registered as a POD message");
+  if (!pod_traits_detail::GetPodLayoutResolution<T>().usable) {
+    return false;
+  }
   size_t offset = 0;
   if (!ComputeAlignedPodOffset<T>(base, capacity, &offset)) {
     return false;
@@ -234,6 +285,10 @@ inline const T* StartLifetimeAsConst(const void* p) noexcept {
 // any layout ABI change must bump the version.
 template <typename T>
 inline bool PodHeaderMatches(const PodWireHeader& hdr) noexcept {
+  const auto& resolution = pod_traits_detail::GetPodLayoutResolution<T>();
+  if (!resolution.usable) {
+    return false;
+  }
   if (hdr.magic != kPodWireMagic || hdr.flags != NativePodEndianFlag() ||
       hdr.version != PodMessageTraits<T>::kVersion ||
       hdr.type_hash != PodMessageTraits<T>::kTypeHash ||
@@ -244,7 +299,7 @@ inline bool PodHeaderMatches(const PodWireHeader& hdr) noexcept {
   if (hdr.reserved == 0) {
     return true;
   }
-  const uint64_t expected = PodMessageTraits<T>::kLayoutHash;
+  const uint64_t expected = resolution.layout_hash;
   if (hdr.reserved == kPodOpaqueLayoutHash) {
     return expected == 0;
   }
@@ -393,9 +448,8 @@ class LoanedPod {
     static constexpr uint64_t kTypeHash = PodSchemaHash(                       \
         CanonicalPodTypeName<Type>(), sizeof(Type), alignof(Type),             \
         static_cast<uint32_t>(Version));                                       \
-    static inline const uint64_t kLayoutHash =                                    \
-        pod_reflect::ComputePodLayoutHash<Type>(                               \
-            static_cast<uint32_t>(Version));                                   \
+    static inline const uint64_t kLayoutHash =                                 \
+        pod_traits_detail::GetPodLayoutResolution<Type>().layout_hash;         \
   };                                                                           \
   }                                                                            \
   }                                                                            \

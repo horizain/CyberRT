@@ -44,7 +44,8 @@ using nlohmann::json;
 inline constexpr size_t kMaxPodSchemaJsonBytes = 256 * 1024;  // 256 KiB
 inline constexpr size_t kMaxFieldsPerStruct = 256;
 inline constexpr size_t kMaxTotalFields = 2048;
-inline constexpr size_t kMaxDimsPerField = 8;
+inline constexpr size_t kMaxDimsPerField =
+    pod_reflect::kMaxPodArrayDimensions;
 inline constexpr size_t kMaxEnumValuesPerField = 256;
 inline constexpr size_t kMaxFieldNameLen = 256;
 
@@ -153,8 +154,11 @@ bool ParseU32Field(const json& obj, const char* key, uint32_t* out) {
 
 bool SerializeFieldToJson(const PodFieldDesc& f, size_t depth, json* out) {
   if (depth > pod_reflect::kMaxReflectDepth || f.name.empty() ||
-      f.name.size() > kMaxFieldNameLen) {
+      f.name.size() > kMaxFieldNameLen)
     return false;
+  if (f.dims.size() > kMaxDimsPerField) return false;
+  for (uint32_t d : f.dims) {
+    if (d == 0) return false;
   }
   json jf;
   jf["name"] = f.name;
@@ -223,6 +227,107 @@ bool IsValidElemSizeForType(PodFieldType type, uint32_t elem_size) noexcept {
   return false;
 }
 
+bool IsPowerOfTwo(uint32_t v) noexcept {
+  return v != 0 && (v & (v - 1)) == 0;
+}
+
+// Recursively detects partial struct fields (kStruct with empty nested_fields)
+// and fields whose array rank exceeds the shared pod_numeric/reflect limit.
+bool HasIncompletePodFields(const std::vector<PodFieldDesc>& fields,
+                            size_t depth) {
+  if (depth > pod_reflect::kMaxReflectDepth) return true;
+  for (const auto& f : fields) {
+    if (f.dims.size() > kMaxDimsPerField) return true;
+    if (f.type == PodFieldType::kStruct) {
+      if (f.nested_fields.empty()) return true;
+      if (HasIncompletePodFields(f.nested_fields, depth + 1)) return true;
+    } else if (!f.nested_fields.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool FailSchema(std::string* error, std::string msg) {
+  if (error != nullptr) *error = std::move(msg);
+  return false;
+}
+
+bool ValidatePodFieldList(const std::vector<PodFieldDesc>& fields,
+                          uint64_t parent_size, size_t depth,
+                          std::string* error) {
+  if (depth > pod_reflect::kMaxReflectDepth) {
+    return FailSchema(error, "schema nesting too deep");
+  }
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const PodFieldDesc& f = fields[i];
+    if (f.name.empty()) {
+      return FailSchema(error, "schema field has empty name");
+    }
+    if (f.name.size() > kMaxFieldNameLen) {
+      return FailSchema(error, "schema field name is too long");
+    }
+    for (size_t j = 0; j < i; ++j) {
+      if (fields[j].name == f.name) {
+        return FailSchema(error, "ambiguous duplicate schema field name");
+      }
+    }
+    if (!IsPowerOfTwo(f.align) || f.align > kMaxPodAlignment) {
+      return FailSchema(error, "schema field alignment is not a power of two");
+    }
+    if (f.elem_size == 0 || !IsValidElemSizeForType(f.type, f.elem_size)) {
+      return FailSchema(error, "schema field width does not match type");
+    }
+    if (f.dims.size() > kMaxDimsPerField) {
+      return FailSchema(error, "schema field has too many array dimensions");
+    }
+    uint64_t elems = 1;
+    for (uint32_t d : f.dims) {
+      if (d == 0) return FailSchema(error, "schema array dimension is zero");
+      if (elems > std::numeric_limits<uint64_t>::max() / d) {
+        return FailSchema(error, "schema array dimension overflow");
+      }
+      elems *= d;
+    }
+    if (f.elem_size > std::numeric_limits<uint64_t>::max() / elems ||
+        elems * f.elem_size != f.size) {
+      return FailSchema(error,
+                        "schema field size does not match its dimensions");
+    }
+    if (f.offset > parent_size || f.size > parent_size - f.offset) {
+      return FailSchema(error, "schema field exceeds parent bounds");
+    }
+    if (f.type == PodFieldType::kStruct) {
+      if (f.nested_fields.empty()) {
+        return FailSchema(error, "partial struct schema field '" + f.name +
+                                     "' has no nested fields");
+      }
+      if (!ValidatePodFieldList(f.nested_fields, f.elem_size, depth + 1,
+                                error)) {
+        return false;
+      }
+    } else if (!f.nested_fields.empty()) {
+      return FailSchema(error, "non-struct schema field has nested fields");
+    }
+  }
+  return true;
+}
+
+bool ValidateSchemaStructure(const PodSchemaDesc& schema,
+                             std::string* error) {
+  if (schema.schema_format_version != kPodSchemaFormatVersion) {
+    return FailSchema(error, "unsupported POD schema format version");
+  }
+  if (schema.name.empty() || schema.type_hash == 0 || schema.size == 0) {
+    return FailSchema(error, "POD schema missing name/type_hash/size");
+  }
+  if (!IsPowerOfTwo(schema.align) || schema.align > kMaxPodAlignment) {
+    return FailSchema(error, "schema alignment is not a power of two");
+  }
+  if (schema.fields.empty()) return true;
+  return ValidatePodFieldList(schema.fields, schema.size, 0, error);
+}
+
 bool DeserializeFieldsFromJson(const json& arr, uint32_t enclosing_size,
                                size_t depth, size_t* total_fields,
                                std::vector<PodFieldDesc>* out) {
@@ -276,21 +381,31 @@ bool DeserializeFieldsFromJson(const json& arr, uint32_t enclosing_size,
       if (!jd.is_array() || jd.size() > kMaxDimsPerField) return false;
       uint64_t total_elems = 1;
       for (const auto& dim_val : jd) {
-        if (!dim_val.is_number_unsigned() && !dim_val.is_number_integer()) {
+        uint32_t d = 0;
+        if (dim_val.is_number_unsigned()) {
+          const uint64_t uv = dim_val.get<uint64_t>();
+          if (uv == 0 || uv > std::numeric_limits<uint32_t>::max()) {
+            return false;
+          }
+          d = static_cast<uint32_t>(uv);
+        } else if (dim_val.is_number_integer()) {
+          const int64_t dv = dim_val.get<int64_t>();
+          if (dv <= 0 || dv > std::numeric_limits<uint32_t>::max()) {
+            return false;
+          }
+          d = static_cast<uint32_t>(dv);
+        } else {
           return false;
         }
-        const int64_t dv = dim_val.get<int64_t>();
-        if (dv <= 0 || dv > std::numeric_limits<uint32_t>::max()) return false;
-        const uint32_t d = static_cast<uint32_t>(dv);
         if (total_elems > (UINT64_MAX / d)) return false;
         total_elems *= d;
         f.dims.push_back(d);
       }
       if (total_elems > (UINT64_MAX / f.elem_size) ||
-          total_elems * f.elem_size > f.size) {
+          total_elems * f.elem_size != f.size) {
         return false;
       }
-    } else if (f.elem_size > f.size) {
+    } else if (f.elem_size != f.size) {
       return false;
     }
 
@@ -312,10 +427,14 @@ bool DeserializeFieldsFromJson(const json& arr, uint32_t enclosing_size,
           return false;
         }
         PodEnumValue ev;
-        if (ev_j.at("value").is_number_integer()) {
+        if (ev_j.at("value").is_number_unsigned()) {
+          const uint64_t uv = ev_j.at("value").get<uint64_t>();
+          if (uv > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return false;
+          }
+          ev.value = static_cast<int64_t>(uv);
+        } else if (ev_j.at("value").is_number_integer()) {
           ev.value = ev_j.at("value").get<int64_t>();
-        } else if (ev_j.at("value").is_number_unsigned()) {
-          ev.value = static_cast<int64_t>(ev_j.at("value").get<uint64_t>());
         } else {
           return false;
         }
@@ -325,12 +444,15 @@ bool DeserializeFieldsFromJson(const json& arr, uint32_t enclosing_size,
       }
     }
 
-    if (item.contains("fields")) {
-      if (f.type != PodFieldType::kStruct) return false;
+    if (f.type == PodFieldType::kStruct) {
+      if (!item.contains("fields")) return false;
       if (!DeserializeFieldsFromJson(item.at("fields"), f.elem_size, depth + 1,
                                      total_fields, &f.nested_fields)) {
         return false;
       }
+      if (f.nested_fields.empty()) return false;
+    } else if (item.contains("fields")) {
+      return false;
     }
 
     out->push_back(std::move(f));
@@ -470,6 +592,7 @@ void NormalizeMissingSchemaLayout(PodSchemaDesc* schema) {
 
 bool ValidateParsedSchemaLayout(PodSchemaDesc* schema,
                                 std::string* conflict_out) {
+  if (schema == nullptr) return false;
   if (schema->layout_hash == kPodOpaqueLayoutHash) {
     if (conflict_out) {
       *conflict_out = "reserved opaque layout fingerprint is not a valid "
@@ -478,8 +601,38 @@ bool ValidateParsedSchemaLayout(PodSchemaDesc* schema,
     }
     return false;
   }
-  if (schema->fields.empty()) return true;
+  std::string err;
+  if (!ValidateSchemaStructure(*schema, &err)) {
+    if (conflict_out) *conflict_out = std::move(err);
+    return false;
+  }
+  if (schema->fields.empty()) {
+    if (schema->layout_hash != 0) {
+      if (conflict_out) {
+        *conflict_out = "empty fields schema carries non-zero layout "
+                        "fingerprint 0x" +
+                        FormatPodHexU64(schema->layout_hash) + " for type " +
+                        schema->name + " v" + std::to_string(schema->version);
+      }
+      return false;
+    }
+    return true;
+  }
+  if (HasIncompletePodFields(schema->fields, 0)) {
+    if (conflict_out) {
+      *conflict_out = "partial/incomplete POD schema layout for type " +
+                      schema->name + " v" + std::to_string(schema->version);
+    }
+    return false;
+  }
   const uint64_t recomputed = ComputePodSchemaLayoutHash(*schema);
+  if (recomputed == 0 || recomputed == kPodOpaqueLayoutHash) {
+    if (conflict_out) {
+      *conflict_out = "schema field layout fingerprint is not usable for type " +
+                      schema->name + " v" + std::to_string(schema->version);
+    }
+    return false;
+  }
   if (schema->layout_hash != 0 && schema->layout_hash != recomputed) {
     if (conflict_out) {
       *conflict_out = "schema field layout fingerprint mismatch (stored 0x" +
@@ -494,10 +647,30 @@ bool ValidateParsedSchemaLayout(PodSchemaDesc* schema,
   return true;
 }
 
+bool FileMatchesSchema(const std::filesystem::path& path,
+                       const std::string& json_str) {
+  std::string raw;
+  if (!ReadWholeFileBounded(path, kMaxPodSchemaJsonBytes, &raw)) return false;
+  if (raw == json_str) return true;
+  PodSchemaDesc parsed;
+  if (!DeserializePodSchemaJson(raw, &parsed)) return false;
+  std::string canonical;
+  if (!SerializePodSchemaJson(parsed, &canonical)) return false;
+  return canonical == json_str;
+}
+
+bool EnsureSchemaFile(const std::filesystem::path& path,
+                      const std::string& json_str) {
+  if (FileMatchesSchema(path, json_str)) return true;
+  if (AtomicWriteFile(path, json_str)) return true;
+  return FileMatchesSchema(path, json_str);
+}
+
 }  // namespace
 
 uint64_t ComputePodSchemaLayoutHash(const PodSchemaDesc& schema) {
   if (schema.fields.empty()) return 0ull;
+  if (HasIncompletePodFields(schema.fields, 0)) return 0ull;
   uint64_t h = 14695981039346656037ull;
   pod_reflect::MixU64(h, static_cast<uint64_t>(schema.version));
   MixFieldsDynamic(h, schema.size, schema.align, schema.fields, 0);
@@ -506,11 +679,47 @@ uint64_t ComputePodSchemaLayoutHash(const PodSchemaDesc& schema) {
   return h;
 }
 
+bool ValidatePodFieldSchema(const PodSchemaDesc& schema,
+                            uint64_t* computed_layout, std::string* error) {
+  if (computed_layout != nullptr) *computed_layout = 0;
+  if (error != nullptr) error->clear();
+  if (schema.schema_format_version != kPodSchemaFormatVersion) {
+    return FailSchema(error, "unsupported POD schema format version");
+  }
+  if (schema.fields.empty() || schema.size == 0) {
+    return FailSchema(error, "schema has no fields or zero size");
+  }
+  if (schema.name.empty() || schema.type_hash == 0) {
+    return FailSchema(error, "POD schema missing name/type_hash/size");
+  }
+  if (schema.layout_hash == kPodOpaqueLayoutHash) {
+    return FailSchema(error, "schema uses reserved opaque layout fingerprint");
+  }
+  if (!ValidateSchemaStructure(schema, error)) return false;
+  const uint64_t recomputed = ComputePodSchemaLayoutHash(schema);
+  if (recomputed == 0 || recomputed == kPodOpaqueLayoutHash) {
+    return FailSchema(error, "schema layout fingerprint is invalid");
+  }
+  if (schema.layout_hash != 0 && schema.layout_hash != recomputed) {
+    if (error != nullptr) {
+      *error = "schema field layout fingerprint mismatch (stored 0x" +
+               FormatPodHexU64(schema.layout_hash) + " vs recomputed 0x" +
+               FormatPodHexU64(recomputed) + ")";
+    }
+    return false;
+  }
+  if (computed_layout != nullptr) *computed_layout = recomputed;
+  return true;
+}
+
 bool SerializePodSchemaJson(const PodSchemaDesc& schema, std::string* out) {
   if (out == nullptr || schema.name.empty() || schema.type_hash == 0 ||
       schema.size == 0) {
     return false;
   }
+  if (schema.layout_hash == kPodOpaqueLayoutHash) return false;
+  if (schema.fields.empty() && schema.layout_hash != 0) return false;
+  if (!ValidateSchemaStructure(schema, nullptr)) return false;
   json root;
   root["schema_format"] = schema.schema_format_version;
   root["name"] = schema.name;
@@ -598,6 +807,8 @@ bool DeserializePodSchemaJson(std::string_view json_str, PodSchemaDesc* out) {
                                  &total_fields, &parsed.fields)) {
     return false;
   }
+  if (!ValidateSchemaStructure(parsed, nullptr)) return false;
+  if (parsed.fields.empty() && parsed.layout_hash != 0) return false;
   NormalizeMissingSchemaLayout(&parsed);
 
   *out = std::move(parsed);
@@ -796,41 +1007,20 @@ void PodSchemaRegistry::PersistLocalFileOnce(const PodSchemaDesc& schema) {
   const std::string dir = LocalCacheDir();
   if (dir.empty()) return;
 
-  const std::string key = dir + "/" + FormatPodHexU64(schema.type_hash) + "_" +
-                          FormatPodHexU64(schema.layout_hash) + ".json";
-  const std::filesystem::path exact_path(key);
-  {
-    std::lock_guard<std::mutex> lk(persist_mtx_);
-    if (persisted_files_.count(key) != 0) {
-      std::error_code ec;
-      const auto st = std::filesystem::symlink_status(exact_path, ec);
-      if (!ec && std::filesystem::is_regular_file(st)) {
-        return;
-      }
-    }
-  }
-
+  std::lock_guard<std::mutex> lk(persist_mtx_);
   std::string json_str;
   if (!SerializePodSchemaJson(schema, &json_str)) return;
 
-  // Content-addressed exact file: if already present (possibly written by
-  // another UID in a sticky 01777 /dev/shm dir), avoid redundant rename.
-  std::error_code ec;
-  const bool exact_exists =
-      std::filesystem::is_regular_file(std::filesystem::symlink_status(exact_path, ec)) &&
-      !ec;
-  const bool persisted = exact_exists || AtomicWriteFile(exact_path, json_str);
-  if (persisted) {
-    // Also write `<type_hash>_latest.json` for legacy wire frames without
-    // layout_hash (best-effort in multi-user sticky dirs).
-    const std::filesystem::path latest_path =
-        std::filesystem::path(dir) /
-        (FormatPodHexU64(schema.type_hash) + "_latest.json");
-    (void)AtomicWriteFile(latest_path, json_str);
+  const std::filesystem::path base(dir);
+  const std::string hex_type = FormatPodHexU64(schema.type_hash);
+  const std::filesystem::path exact_path =
+      base / (hex_type + "_" + FormatPodHexU64(schema.layout_hash) + ".json");
+  const std::filesystem::path latest_path = base / (hex_type + "_latest.json");
 
-    std::lock_guard<std::mutex> lk(persist_mtx_);
-    persisted_files_.insert(key);
-  }
+  (void)EnsureSchemaFile(exact_path, json_str);
+  // Keep the legacy latest fallback correct even when the exact path is
+  // read-only/sticky and cannot be replaced.
+  (void)EnsureSchemaFile(latest_path, json_str);
 }
 
 PodSchemaLookupResult PodSchemaRegistry::LookupInMemory(
@@ -1276,10 +1466,6 @@ void PodSchemaRegistry::ClearForTest() {
   {
     std::unique_lock<std::shared_mutex> lk(mtx_);
     schemas_.clear();
-  }
-  {
-    std::lock_guard<std::mutex> lk(persist_mtx_);
-    persisted_files_.clear();
   }
 }
 
