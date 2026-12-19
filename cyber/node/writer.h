@@ -18,6 +18,7 @@
 #define CYBER_NODE_WRITER_H_
 
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -57,6 +58,10 @@ class Writer : public WriterBase {
   virtual bool Write(const std::shared_ptr<MessageT>& msg_ptr);
 
   bool SupportsZeroCopyLoan() const;
+  // Initialization only. Borrow and touch one maximum-sized native sample,
+  // then return it without sending a message or advancing the sequence.
+  // This does not guarantee peer discovery, pool residency or future loans.
+  bool PrepareLoan(size_t max_bytes);
   transport::LoanedBuffer LoanRaw(size_t size);
   bool WriteLoaned(transport::LoanedBuffer&& buffer);
 
@@ -319,6 +324,20 @@ bool Writer<MessageT>::SupportsZeroCopyLoan() const {
     return pub_handle->SupportsZeroCopyLoan();
   }
   return backend != nullptr && backend->SupportsZeroCopyLoan();
+}
+
+template <typename MessageT>
+bool Writer<MessageT>::PrepareLoan(size_t max_bytes) {
+  if (max_bytes == 0 || !SupportsZeroCopyLoan()) {
+    return false;
+  }
+  auto sample = LoanRaw(max_bytes);
+  if (!sample.valid() || !sample.is_zero_copy() ||
+      sample.size() < max_bytes || sample.capacity() < max_bytes) {
+    return false;
+  }
+  std::memset(sample.data(), 0, max_bytes);
+  return true;
 }
 
 template <typename MessageT>

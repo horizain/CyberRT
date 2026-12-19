@@ -2,6 +2,23 @@
 
 All notable changes to CyberRT V11 (`v11-dev`) are documented in this file.
 
+## [Unreleased] — v11.0.0-rc2 candidates
+
+### Changes since RC1
+
+- #46–#51 and follow-up fixes through `b8ac335` cover ARM64 deployment, offline health checks, component routing, SHM growth and lease recovery, QoS ordering, coroutine migration and plugin shutdown. Group SHM access requires explicit opt-in.
+- #52–#55 add separate Zenoh bulk and control sessions, monitor previews, slow-reader isolation, delivery TTL checks and PTP/Chrony clock diagnostics.
+- `df40224` and #56–#58 add POD schema discovery, layout checks, dynamic Protobuf bridging, monitor trends and offline POD decoding in the recorder. Update includes for headers that dropped the `v11_` prefix.
+- #59 introduces transport ABI 6 with bound publishers, v4 sharded SHM notifications, stack and memory preparation, timer groups and asynchronous logging. Coordinate notification protocol changes across processes.
+
+### RC2 fixes and verification
+
+- Preserve retained notifications after ring wrap and share one deadline across block retries. Count overflows, overwritten positions, incomplete positions and expired receive budgets separately. Add explicit v3 migration and read-only `cyber_v11_ctl shm check`.
+- Wake sleeping coroutines at their earliest deadline and rotate ready peers of equal priority in Classic and Choreography.
+- Serialize timer worker shutdown and restart. Dispatch group callbacks without allocating a ready vector or consuming undispatched one-shots.
+- Add `Writer::PrepareLoan`, full-size probe acknowledgements, per-stream sequence accounting and planned-time control latency. The SHM gate defaults to complete delivery.
+- Version the core SONAME, package native transport dependencies and install binding-dependent CLI tools only with Python support. Rebuild C++ consumers and follow the [upgrade and rollback guide](docs/RC2_ACCEPTANCE.md).
+
 ## [v11.0.0-rc1] - 2026-12-16
 
 ### Highlights

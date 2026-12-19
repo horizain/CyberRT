@@ -26,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -358,6 +359,19 @@ class Reader : public ReaderBase {
   bool SetDeliveryOptions(const transport::DeliveryOptions& options);
 
  protected:
+  // Match NodeChannelImpl even when IntraReader is constructed directly.
+  // Check and claim initialization under the same lock as SetDeliveryOptions.
+  bool CheckIntraReaderDelivery(bool* already_initialized) {
+    std::lock_guard<std::mutex> lk(plugin_mtx_);
+    if (delivery_options_.Enabled() &&
+        (delivery_options_.mode != transport::DeliveryMode::kAuto ||
+         delivery_options_.trace_timing)) {
+      return false;
+    }
+    *already_initialized = init_.exchange(true);
+    return true;
+  }
+
   mutable std::mutex recv_time_mtx_;
   double latest_recv_time_sec_ = -1.0;
   double second_to_lastest_recv_time_sec_ = -1.0;
@@ -522,7 +536,8 @@ bool Reader<MessageT>::Init() {
   const bool pure_observe =
       reader_func_ == nullptr && pod_view_func_ == nullptr;
   transport::DeliveryOptions effective = requested;
-  if (effective.mode == transport::DeliveryMode::kAuto) {
+  if (effective.mode == transport::DeliveryMode::kAuto ||
+      effective.mode == transport::DeliveryMode::kDedicated) {
     if (effective.auto_queue_age && effective.max_queue_age_ms == 0 &&
         role_attr_.qos_profile().durability() !=
             proto::DURABILITY_TRANSIENT_LOCAL &&
@@ -552,7 +567,8 @@ bool Reader<MessageT>::Init() {
   }
   const bool unsupported_explicit_delivery =
       effective.Enabled() &&
-      effective.mode != transport::DeliveryMode::kAuto;
+      (effective.mode != transport::DeliveryMode::kAuto ||
+       effective.trace_timing);
 
   transport::HybridTransportRouter::Global()->EnsureEnvLoaded();
   auto routed_backend = std::move(prepared_backend_);
@@ -631,9 +647,10 @@ bool Reader<MessageT>::Init() {
         };
       }
       const bool component_path = component_input_ || component_dispatch_id_;
-      auto callback = [this, state, effective, delivery_enabled, component_path](
-                          const void* data, size_t size,
-                          const transport::MessageInfo& info) {
+      auto receive = [this, state, effective, delivery_enabled, component_path](
+                         const void* data, size_t size,
+                         const transport::MessageInfo& info,
+                         std::shared_ptr<MessageT> owned) {
         int64_t ingress_steady_ns = 0;
         if (delivery_enabled) {
           ingress_steady_ns =
@@ -673,6 +690,9 @@ bool Reader<MessageT>::Init() {
               data, size,
               [this, ingress_steady_ns, send_time_ns, effective,
                component_path](const MessageT& view, bool) {
+                if (effective.trace_timing) {
+                  transport::SubscriptionDelivery::MarkParsed();
+                }
                 if (this->pod_view_func_ != nullptr) {
                   {
                     std::lock_guard<std::mutex> lk(this->recv_time_mtx_);
@@ -706,10 +726,16 @@ bool Reader<MessageT>::Init() {
           if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
             return;
           }
-          auto msg = std::make_shared<MessageT>();
-          if (!message::ParseFromArray(data, static_cast<int>(size),
-                                       msg.get())) {
-            return;
+          auto msg = std::move(owned);
+          if (!msg) {
+            msg = std::make_shared<MessageT>();
+            if (!message::ParseFromArray(data, static_cast<int>(size),
+                                         msg.get())) {
+              return;
+            }
+          }
+          if (effective.trace_timing) {
+            transport::SubscriptionDelivery::MarkParsed();
           }
           this->Enqueue(msg);
           if (this->reader_func_ != nullptr) {
@@ -722,6 +748,17 @@ bool Reader<MessageT>::Init() {
           }
         }
       };
+      transport::SubscriptionDelivery::Callback callback;
+      if constexpr (std::is_same_v<MessageT, message::RawMessage>) {
+        callback = transport::SubscriptionDelivery::OwnedRawCallback{
+            std::move(receive)};
+      } else {
+        callback = [receive = std::move(receive)](
+                       const void* data, size_t size,
+                       const transport::MessageInfo& info) {
+          receive(data, size, info, nullptr);
+        };
+      }
       auto* router = transport::HybridTransportRouter::Global();
       transport::HybridTransportRouter::SubscriptionId sub_id = 0;
       if (delivery_enabled) {

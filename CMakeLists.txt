@@ -265,6 +265,10 @@ add_library(${TARGET_NAME} SHARED
   ${CYBER_CORE_SRCS}
   ${CYBER_RECORD_SRCS}
 )
+set_target_properties(${TARGET_NAME} PROPERTIES
+  VERSION "${PROJECT_VERSION}"
+  SOVERSION "${PROJECT_VERSION_MAJOR}"
+)
 add_library(cyber::cyber ALIAS ${TARGET_NAME})
 add_library(cyber::core ALIAS ${TARGET_NAME})
 add_library(cyber::record ALIAS ${TARGET_NAME})
@@ -483,10 +487,17 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_transport_identity_test cyber/transport/common/identity_test.cc)
   cyber_add_gtest(cyber_transport_message_info_test cyber/transport/message/message_info_test.cc)
   cyber_add_gtest(cyber_statistics_metrics_test cyber/statistics/metrics_test.cc)
+  cyber_add_gtest(cyber_frame_ledger_test cyber/benchmark/frame_ledger_test.cc)
+  cyber_add_gtest(cyber_frame_trace_test cyber/benchmark/frame_trace_test.cc)
+  target_sources(cyber_frame_trace_test PRIVATE
+    cyber/benchmark/perception_workload_test.cc
+    cyber/benchmark/timer_reference_test.cc
+  )
   cyber_add_gtest(cyber_transport_futex_recovery_test cyber/transport/shm/futex_recovery_test.cc)
   cyber_add_gtest(cyber_transport_arena_safety_test cyber/transport/shm/arena_safety_test.cc)
   cyber_add_gtest(cyber_scheduler_rt_test cyber/scheduler/rt_scheduler_test.cc)
   cyber_add_gtest(cyber_scheduler_classic_test cyber/scheduler/scheduler_classic_test.cc)
+  cyber_add_gtest(cyber_scheduler_choreo_test cyber/scheduler/scheduler_choreo_test.cc)
   cyber_add_gtest(cyber_data_dispatcher_test cyber/data/data_dispatcher_test.cc)
   cyber_add_gtest(cyber_croutine_test cyber/croutine/croutine_test.cc)
   cyber_add_gtest(cyber_async_logger_test cyber/logger/async_logger_test.cc)
@@ -494,7 +505,10 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_timer_rt_test cyber/timer/rt_timer_test.cc)
   cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
   cyber_add_gtest(cyber_subscription_delivery_test cyber/transport/backend/subscription_delivery_test.cc)
-  set_tests_properties(cyber_subscription_delivery_test PROPERTIES TIMEOUT 30)
+  cyber_add_gtest(cyber_dedicated_delivery_test cyber/transport/backend/dedicated_delivery_test.cc)
+  cyber_add_gtest(cyber_thread_settings_test cyber/transport/backend/thread_settings_test.cc)
+  set_tests_properties(cyber_subscription_delivery_test cyber_dedicated_delivery_test
+                       cyber_thread_settings_test PROPERTIES TIMEOUT 30)
   cyber_add_gtest(cyber_reader_delivery_test plugins/reader_delivery_test.cc)
   set_tests_properties(cyber_reader_delivery_test PROPERTIES
     TIMEOUT 30
@@ -506,6 +520,7 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_record_mcap_test cyber/record/mcap_writer_test.cc)
   cyber_add_gtest(cyber_ros2_jazzy_converters_test cyber/ros_bridge/jazzy_converters_test.cc)
   cyber_add_gtest(cyber_transport_plugin_dlopen_test plugins/plugin_dlopen_test.cc)
+  target_sources(cyber_transport_plugin_dlopen_test PRIVATE plugins/transport_iceoryx2/rx_thread_test.cc)
   add_dependencies(cyber_transport_plugin_dlopen_test cyber_transport_zenoh cyber_transport_iceoryx2)
   target_compile_definitions(cyber_transport_plugin_dlopen_test PRIVATE
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
@@ -776,13 +791,53 @@ if(CYBER_BUILD_TESTS)
   )
   find_package(zenohc QUIET)
   find_package(iceoryx2-cxx QUIET)
+  if(NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME cyber_reader_timing_test
+        COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/reader_timing_test.py")
+      add_test(NAME cyber_mixed_benchmark_timeout_test
+        COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/mixed_benchmark_timeout_test.py")
+      set_tests_properties(cyber_mixed_benchmark_timeout_test PROPERTIES TIMEOUT 30)
+      add_test(NAME cyber_shm_preflight
+        COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/shm_preflight.py"
+                $<TARGET_FILE:cyber_v11_ctl>)
+      if(TARGET cyber_v11_bench)
+        add_test(NAME cyber_benchmark_gate
+          COMMAND "${Python3_EXECUTABLE}" -B
+                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark_gate.py"
+                  $<TARGET_FILE:cyber_v11_bench>)
+      endif()
+      if(TARGET cyber_mixed_isolation_bench AND zenohc_FOUND AND iceoryx2-cxx_FOUND
+         AND TARGET cyber_transport_iceoryx2 AND TARGET cyber_transport_zenoh)
+        add_test(NAME cyber_mixed_benchmark_gate
+          COMMAND "${Python3_EXECUTABLE}" -B
+                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/mixed_benchmark.py"
+                  --exe $<TARGET_FILE:cyber_mixed_isolation_bench>
+                  --iox $<TARGET_FILE:cyber_transport_iceoryx2>
+                  --zenoh $<TARGET_FILE:cyber_transport_zenoh>
+                  --smoke)
+        add_test(NAME cyber_reader_timing_integration
+          COMMAND "${Python3_EXECUTABLE}" -B
+                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/reader_timing_integration.py"
+                  --exe $<TARGET_FILE:cyber_mixed_isolation_bench>
+                  --iox $<TARGET_FILE:cyber_transport_iceoryx2>
+                  --zenoh $<TARGET_FILE:cyber_transport_zenoh>)
+        set_tests_properties(cyber_mixed_benchmark_gate cyber_reader_timing_integration PROPERTIES
+          TIMEOUT 100 RESOURCE_LOCK cyber_plugins LABELS "plugin;integration;benchmark"
+          ENVIRONMENT "CYBER_PATH=${CMAKE_CURRENT_SOURCE_DIR}/cyber")
+      endif()
+    endif()
+  endif()
   if(TARGET dynamic_bench
      AND TARGET cyber_transport_iceoryx2
      AND TARGET cyber_transport_zenoh
      AND zenohc_FOUND
      AND iceoryx2-cxx_FOUND
      AND NOT CMAKE_CROSSCOMPILING)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
       set(_cyber_dynamic_python "${Python3_EXECUTABLE}")
     else()
@@ -813,7 +868,20 @@ include(InstallRequiredSystemLibraries)
 set(CPACK_GENERATOR DEB)
 set(CPACK_SOURCE_GENERATOR TGZ ZIP)
 set(CPACK_PACKAGE_NAME "${TARGET_NAME}")
+set(CPACK_PACKAGE_CONTACT "CyberRT maintainers <33680273+horizain@users.noreply.github.com>"
+    CACHE STRING "Maintainer contact for CyberRT binary packages")
+if(CYBER_BUILD_TOOLS)
+  # cyber_launch and cyber_timesync use only the Python standard library.
+  list(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS "python3")
+endif()
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CYBER_PACKAGE_PRERELEASE "rc2" CACHE STRING
+    "Binary package prerelease label, empty for a final release")
+if(CYBER_PACKAGE_PRERELEASE)
+  set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}-${CYBER_PACKAGE_PRERELEASE}")
+  # Debian sorts 11.0.0~rc2 before 11.0.0. Keep the ELF and CMake versions numeric.
+  set(CPACK_DEBIAN_PACKAGE_VERSION "${PROJECT_VERSION}~${CYBER_PACKAGE_PRERELEASE}")
+endif()
 set(CPACK_PACKAGE_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
 set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
 set(CPACK_PACKAGE_VERSION_PATCH "${PROJECT_VERSION_PATCH}")

@@ -17,11 +17,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -30,12 +32,14 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
 #include <dirent.h>
 #endif
 
+#include "cyber/message/raw_message.h"
 #include "cyber/transport/backend/subscription_delivery.h"
 #include "cyber/transport/backend/transport_backend.h"
 
@@ -359,6 +363,134 @@ TEST(SubscriptionDeliveryTest, IsolatedFifoBoundedEvictionAndOwnership) {
   EXPECT_EQ(opts.stats->delivered.load(), 3u);
   EXPECT_EQ(opts.stats->pending.load(), 0u);
   EXPECT_EQ(opts.stats->cancelled.load(), 0u);
+}
+
+using RawPtr = std::shared_ptr<message::RawMessage>;
+using OwnedRawCallback = SubscriptionDelivery::OwnedRawCallback;
+
+TEST(SubscriptionDeliveryTest, OwnedRawBestFitKeepsRetainedSmallFramesSmall) {
+  DeliveryOptions opts;
+  opts.mode = DeliveryMode::kIsolated;
+  opts.stats = std::make_shared<DeliveryStats>();
+  // Grow past the first allocation, retain a tiny frame, then request both
+  // cached sizes. Both buffers fit the fourth request, only one is best-fit.
+  constexpr std::array<size_t, 5> sizes{65536, 98304, 37, 65536, 98304};
+  std::array<std::promise<RawPtr>, sizes.size()> frames;
+  auto delivery = SubscriptionDelivery::Create(
+      opts, OwnedRawCallback{[&](const void* data, size_t,
+                                 const MessageInfo& info, RawPtr msg) {
+        ASSERT_NE(msg, nullptr);
+        EXPECT_EQ(data, msg->message.data());
+        frames.at(info.seq_num()).set_value(std::move(msg));
+      }});
+  ASSERT_NE(delivery, nullptr);
+
+  RawPtr retained;
+  std::weak_ptr<message::RawMessage> first;
+  std::array<uintptr_t, sizes.size()> addresses{};
+  // Only the tiny sample stays pinned. All other last releases occur here.
+  for (size_t i = 0; i < frames.size(); ++i) {
+    SCOPED_TRACE(i);
+    MessageInfo info;
+    info.set_seq_num(i);
+    const std::string payload(sizes[i], static_cast<char>('a' + i));
+    auto ready = frames[i].get_future();
+    delivery->Submit(payload.data(), payload.size(), info);
+    ASSERT_EQ(ready.wait_for(2s), std::future_status::ready);
+    auto msg = ready.get();
+    ASSERT_NE(msg, nullptr);
+    EXPECT_EQ(msg->message, payload);
+    EXPECT_EQ(msg->timestamp, 0u);
+    EXPECT_EQ(opts.stats->raw_buffer_reuses.load(), i < 3 ? 0u : i - 2);
+    EXPECT_EQ(opts.stats->raw_payload_allocations.load(), std::min<size_t>(i + 1, 3));
+    addresses[i] = reinterpret_cast<uintptr_t>(msg->message.data());
+    msg->timestamp = i + 1;
+    if (i == 0) first = msg;
+    if (i == 2) retained = msg;
+  }
+  delivery->Stop();
+  EXPECT_TRUE(first.expired());
+  EXPECT_EQ(addresses[0], addresses[3]);
+  EXPECT_EQ(addresses[1], addresses[4]);
+  ASSERT_NE(retained, nullptr);
+  EXPECT_LE(retained->message.capacity(), 256u);
+  EXPECT_EQ(retained->message, std::string(37, 'c'));
+  EXPECT_EQ(retained->timestamp, 3u);
+}
+
+TEST(SubscriptionDeliveryTest, OwnedRawDirectCallMasksAndRestoresInlineTiming) {
+  using Delivery = SubscriptionDelivery;
+  DeliveryOptions opts;
+  opts.trace_timing = true;
+  opts.stats = std::make_shared<DeliveryStats>();
+  const OwnedRawCallback direct{
+      [](const void*, size_t, const MessageInfo&, RawPtr msg) {
+        EXPECT_EQ(msg, nullptr);
+        EXPECT_EQ(Delivery::CurrentIngressNs(), 0);
+        EXPECT_EQ(Delivery::CurrentTiming().ingress_ns, 0);
+        Delivery::MarkParsed();
+        EXPECT_EQ(Delivery::CurrentTiming().parsed_ns, 0);
+        throw std::runtime_error("nested");
+      }};
+  auto outer = Delivery::Create(
+      opts, OwnedRawCallback{[&](const void* data, size_t size,
+                                 const MessageInfo& info, RawPtr msg) {
+        EXPECT_EQ(msg, nullptr);
+        const auto ingress = Delivery::CurrentIngressNs();
+        EXPECT_GT(ingress, 0);
+        EXPECT_THROW(direct(data, size, info), std::runtime_error);
+        EXPECT_EQ(Delivery::CurrentIngressNs(), ingress);
+        EXPECT_EQ(Delivery::CurrentTiming().ingress_ns, ingress);
+        EXPECT_EQ(Delivery::CurrentTiming().parsed_ns, 0);
+      }});
+  ASSERT_NE(outer, nullptr);
+  outer->Submit("x", 1, MessageInfo{});
+  EXPECT_EQ(opts.stats->delivered.load(), 1u);
+  EXPECT_EQ(opts.stats->raw_handoffs.load(), 0u);
+  EXPECT_EQ(Delivery::CurrentIngressNs(), 0);
+}
+
+TEST(SubscriptionDeliveryTest, OwnedRawLatestCountsOnlySurvivingBuffers) {
+  DeliveryOptions opts;
+  opts.mode = DeliveryMode::kLatest;
+  opts.lifespan_ms = 60000;
+  opts.stats = std::make_shared<DeliveryStats>();
+  const auto& stats = opts.stats;
+  const std::string payload(512, 'x');
+  std::shared_ptr<SubscriptionDelivery> delivery;
+  auto submit = [&](uint64_t seq, uint64_t stamp) {
+    MessageInfo info;
+    info.set_seq_num(seq);
+    info.set_send_time(stamp);
+    delivery->Submit(payload.data(), payload.size(), info);
+  };
+  auto receive = [&](const void*, size_t, const MessageInfo& info, RawPtr msg) {
+    ASSERT_NE(msg, nullptr);
+    if (info.seq_num() != 0) {
+      EXPECT_EQ(info.seq_num(), 4u);
+      return;
+    }
+    // Reentrant submits cannot dispatch until this callback returns.
+    // 3 and 4 reuse evicted buffers. Only 4 survives the stale submit.
+    for (uint64_t i = 1; i <= 4; ++i) submit(i, WallNowNs());
+    submit(5, 1);
+    EXPECT_EQ(stats->pending.load(), 1u);
+    EXPECT_EQ(stats->raw_buffer_reuses.load(), 0u);
+    EXPECT_EQ(stats->raw_handoffs.load(), 1u);
+  };
+  delivery = SubscriptionDelivery::Create(opts, OwnedRawCallback{receive});
+  ASSERT_NE(delivery, nullptr);
+  submit(0, WallNowNs());
+  EXPECT_TRUE(WaitAtomicEq(stats->delivered, 2));
+  delivery->Stop();
+  EXPECT_EQ(stats->overflow.load(), 3u);
+  EXPECT_EQ(stats->expired.load(), 1u);
+  EXPECT_EQ(stats->raw_handoffs.load(), 2u);
+  EXPECT_EQ(stats->raw_handoff_bytes.load(), 2 * payload.size());
+  // The initial callback, first queued frame, and first replacement all
+  // allocate. Later replacements use storage returned by the eviction.
+  EXPECT_EQ(stats->raw_payload_allocations.load(), 3u);
+  EXPECT_EQ(stats->raw_buffer_reuses.load(), 1u);
 }
 
 TEST(SubscriptionDeliveryTest, LatestKeepsNewestWithoutCancellingRunning) {

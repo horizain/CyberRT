@@ -14,7 +14,10 @@
  * limitations under the License.
  *****************************************************************************/
 
-#include <algorithm>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <thread>
 
 #include "gtest/gtest.h"
 
@@ -44,41 +47,52 @@ TEST(SchedulerChoreoTest, choreo) {
   ctx->Shutdown();
 }
 
-TEST(SchedulerChoreoTest, sched_choreo) {
-  GlobalData::Instance()->SetProcessGroup("example_sched_choreography");
-  auto sched = dynamic_cast<SchedulerChoreography*>(scheduler::Instance());
-  cyber::Init("SchedulerChoreoTest");
-  std::shared_ptr<CRoutine> cr = std::make_shared<CRoutine>(func);
-  cr->set_id(GlobalData::RegisterTaskName("sched_choreo"));
-  cr->set_name("sched_choreo");
-  EXPECT_TRUE(sched->DispatchTask(cr));
+TEST(SchedulerChoreoTest, DispatchPublishesFinalRouteAndRejectsDuplicates) {
+  using namespace std::chrono_literals;
+  using croutine::RoutineState;
+  GlobalData::Instance()->SetProcessGroup("compute_sched_choreography");
+  auto* sched = dynamic_cast<SchedulerChoreography*>(scheduler::Instance());
+  ASSERT_NE(sched, nullptr);
 
-  std::shared_ptr<CRoutine> cr1 = std::make_shared<CRoutine>(func);
-  cr1->set_id(GlobalData::RegisterTaskName("sched_choreo1"));
-  cr1->set_name("sched_choreo1");
-  cr1->set_processor_id(0);
-  EXPECT_TRUE(sched->DispatchTask(cr1));
+  auto resumed = std::make_shared<std::promise<void>>();
+  auto cr = std::make_shared<CRoutine>([resumed] {
+    CRoutine::Yield(RoutineState::DATA_WAIT);
+    resumed->set_value();
+  });
+  cr->set_name("sched_choreo_pool");
+  cr->set_id(GlobalData::RegisterTaskName(cr->name()));
+  cr->set_priority(MAX_PRIO);
+  cr->set_group_name("unassigned");
+  ASSERT_TRUE(sched->DispatchTask(cr));
+  EXPECT_EQ(cr->priority(), MAX_PRIO - 1);
+  EXPECT_EQ(cr->group_name(), DEFAULT_GROUP_NAME);
 
-  auto& croutines =
-      ClassicContext::cr_group_[DEFAULT_GROUP_NAME].at(cr->priority());
-  std::vector<std::string> cr_names;
-  for (auto& croutine : croutines) {
-    cr_names.emplace_back(croutine->name());
+  // A configured name would overwrite both fields before the duplicate
+  // check if the scheduler applied the route before accepting the id.
+  auto pinned = std::make_shared<CRoutine>(func);
+  pinned->set_name("velodyne_128_convert");
+  pinned->set_id(cr->id());
+  pinned->set_priority(3);
+  EXPECT_FALSE(sched->DispatchTask(pinned));
+  EXPECT_EQ(pinned->priority(), 3u);
+  EXPECT_EQ(pinned->processor_id(), -1);
+  pinned->set_id(GlobalData::RegisterTaskName(pinned->name()));
+  ASSERT_TRUE(sched->DispatchTask(pinned));
+  EXPECT_EQ(pinned->priority(), 11u);
+  EXPECT_EQ(pinned->processor_id(), 0);
+
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (cr->state() != RoutineState::DATA_WAIT &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
   }
-  auto itr = std::find(cr_names.begin(), cr_names.end(), cr->name());
-  EXPECT_NE(itr, cr_names.end());
-
-  itr = std::find(cr_names.begin(), cr_names.end(), cr1->name());
-  EXPECT_EQ(itr, cr_names.end());
-
-  sched->RemoveTask(cr->name());
-  croutines = ClassicContext::cr_group_[DEFAULT_GROUP_NAME].at(cr->priority());
-  cr_names.clear();
-  for (auto& croutine : croutines) {
-    cr_names.emplace_back(croutine->name());
-  }
-  itr = std::find(cr_names.begin(), cr_names.end(), cr->name());
-  EXPECT_EQ(itr, cr_names.end());
+  EXPECT_EQ(cr->state(), RoutineState::DATA_WAIT);
+  EXPECT_TRUE(sched->NotifyTask(cr->id()));
+  EXPECT_EQ(resumed->get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_TRUE(sched->RemoveTask(cr->name()));
+  EXPECT_FALSE(sched->NotifyTask(cr->id()));
+  EXPECT_TRUE(sched->RemoveTask(pinned->name()));
+  scheduler::CleanUp();
 }
 
 }  // namespace scheduler

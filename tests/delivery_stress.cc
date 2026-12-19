@@ -243,12 +243,14 @@ void PrintUsage(const char* prog) {
   std::fprintf(
       stderr,
       "Usage: %s peer|client plugin_path kv_config seconds "
-      "inline|isolated|latest|auto slow_ms [lifespan_ms=0] "
+      "inline|isolated|latest|auto|dedicated slow_ms [lifespan_ms=0] "
       "[receiver_minus_sender_ns=0] [queue_ms=0] [dag_stall_ms=0]\n"
       "  auto: Reader defaults on both peer subscriptions (slow probe "
       "callback and fast component_input DataVisitor); no explicit mode/"
       "capacity/queue options. Nonzero lifespan_ms/queue_ms override TTL/"
       "queue age while keeping mode=auto.\n"
+      "  dedicated: a dedicated fast component input and the isolated slow "
+      "callback baseline. Both retain their explicit queue depths.\n"
       "  DAG expiry trigger: e.g. `peer ... 10 auto 60 0 0 0 500` and "
       "`client ... 10 auto 60 0 0 0 500` makes the first measured fast "
       "scheduled callback (phase=measure, seq=1) sleep once for dag_stall_ms "
@@ -282,11 +284,13 @@ bool ParseArgs(int argc, char** argv, Config* cfg) {
     cfg->mode = transport::DeliveryMode::kIsolated;
   } else if (cfg->mode_name == "latest") {
     cfg->mode = transport::DeliveryMode::kLatest;
+  } else if (cfg->mode_name == "dedicated") {
+    cfg->mode = transport::DeliveryMode::kDedicated;
   } else if (cfg->mode_name == "auto") {
     cfg->mode = transport::DeliveryMode::kAuto;
   } else {
     std::fprintf(stderr,
-                 "ERROR: mode must be inline|isolated|latest|auto\n");
+                 "ERROR: mode must be inline|isolated|latest|auto|dedicated\n");
     return false;
   }
   if (!ParseRange(argv[6], 0, 3600000, &v)) {
@@ -334,11 +338,24 @@ std::string PidSuffix() {
 }
 
 Clock::duration WarmupDuration(int seconds) {
-  const double s =
-      std::min(2.0, std::max(0.2, static_cast<double>(seconds) * 0.2));
-  return std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(s));
+  return std::chrono::milliseconds(200 * std::clamp(seconds, 1, 10));
 }
+
+// The last wake-up may already be past the end of the interval. Counting
+// skipped ticks only inside the publish loop would lose that entire tail.
+// An attempted write failure is a separate metric and is never a skip.
+constexpr uint64_t Planned(int seconds, uint32_t period_ms) {
+  return (static_cast<uint64_t>(seconds) * 1000 + period_ms - 1) / period_ms;
+}
+
+constexpr uint64_t Missed(uint64_t planned, uint64_t attempted) {
+  return planned > attempted ? planned - attempted : 0;
+}
+
+static_assert(Planned(3, kBulkPeriodMs) == 2);
+static_assert(Missed(Planned(1, kProbePeriodMs), 49) == 1);
+static_assert(Missed(Planned(1, kProbePeriodMs), 0) == 50);
+static_assert(Missed(Planned(1, kProbePeriodMs), 50) == 0);
 
 // auto baseline: peer and client run with mode=auto and lifespan_ms=queue_ms=0,
 // e.g. `peer ... 10 auto 60 0 0 0 0` and `client ... 10 auto 60 0 0 0 0`.
@@ -467,7 +484,6 @@ struct LoadTxStats {
   std::atomic<uint64_t> attempted{0};
   std::atomic<uint64_t> sent{0};
   std::atomic<uint64_t> fail{0};
-  std::atomic<uint64_t> missed_periods{0};
   std::atomic<uint64_t> max_write_ns{0};
 };
 
@@ -486,7 +502,6 @@ void RunLoadPublisher(const std::shared_ptr<Writer<RawMessage>>& writer,
       const auto skipped =
           static_cast<uint64_t>((now - next) / period);
       if (skipped > 0) {
-        stats->missed_periods.fetch_add(skipped, std::memory_order_relaxed);
         next += period * static_cast<Clock::duration::rep>(skipped);
         if (next >= end) break;
       }
@@ -649,8 +664,13 @@ int RunPeer(const Config& cfg) {
     return 1;
   }
 
+  // Keep the slow Reader identical to the isolated baseline. Only the fast
+  // component's transport-to-visitor delivery gets a dedicated worker.
+  const bool dedicated = cfg.mode == transport::DeliveryMode::kDedicated;
+  const auto slow_mode =
+      dedicated ? transport::DeliveryMode::kIsolated : cfg.mode;
   const auto slow_delivery = BuildPeerDeliveryOptions(
-      cfg, cfg.mode, kSlowCapacity, slow_stats);
+      cfg, slow_mode, kSlowCapacity, slow_stats);
   if (!slow_delivery.Valid()) {
     std::fprintf(stderr,
                  "ERROR: invalid slow delivery options for mode=%s queue_ms=%u\n",
@@ -658,8 +678,8 @@ int RunPeer(const Config& cfg) {
     return 1;
   }
   const transport::DeliveryMode fast_mode =
-      cfg.mode == transport::DeliveryMode::kAuto
-          ? transport::DeliveryMode::kAuto
+      (dedicated || cfg.mode == transport::DeliveryMode::kAuto)
+          ? cfg.mode
           : transport::DeliveryMode::kIsolated;
   const auto fast_delivery = BuildPeerDeliveryOptions(
       cfg, fast_mode, kFastCapacity, fast_stats);
@@ -863,15 +883,13 @@ int RunPeer(const Config& cfg) {
   check(medium_snap.duplicates > 0, "medium_duplicates");
   check(medium_snap.gaps > 0, "medium_gaps");
   const uint64_t expected_medium =
-      (static_cast<uint64_t>(cfg.seconds) * 1000 + kMediumPeriodMs - 1) /
-      kMediumPeriodMs;
+      Planned(cfg.seconds, kMediumPeriodMs);
   check(medium_snap.received != expected_medium, "medium_missing");
   check(bulk_snap.bad > 0, "bulk_bad");
   check(bulk_snap.duplicates > 0, "bulk_duplicates");
   check(bulk_snap.gaps > 0, "bulk_gaps");
   const uint64_t expected_bulk =
-      (static_cast<uint64_t>(cfg.seconds) * 1000 + kBulkPeriodMs - 1) /
-      kBulkPeriodMs;
+      Planned(cfg.seconds, kBulkPeriodMs);
   check(bulk_snap.received != expected_bulk, "bulk_missing");
 
   std::printf(
@@ -1100,7 +1118,6 @@ int RunClient(const Config& cfg) {
   uint64_t measure_attempts = 0;
   uint64_t measure_sent = 0;
   uint64_t measure_fail = 0;
-  uint64_t missed_periods = 0;
 
   while (true) {
     if (next >= meas_end) break;
@@ -1112,9 +1129,6 @@ int RunClient(const Config& cfg) {
       const auto skipped =
           static_cast<uint64_t>((now - next) / period);
       if (skipped > 0) {
-        if (next >= meas_start) {
-          missed_periods += skipped;
-        }
         next += period * static_cast<Clock::duration::rep>(skipped);
         if (next >= meas_end) break;
         now = Clock::now();
@@ -1188,19 +1202,27 @@ int RunClient(const Config& cfg) {
   const uint64_t rtt_p99 = PercentileNs(rtts, 99);
   const uint64_t rtt_max =
       rtts.empty() ? 0 : *std::max_element(rtts.begin(), rtts.end());
+  const auto expected = Planned(cfg.seconds, kProbePeriodMs);
+  const auto missed_periods = Missed(expected, measure_attempts);
+  const auto medium_attempts = medium_tx->attempted.load(std::memory_order_relaxed);
+  const auto bulk_attempts = bulk_tx->attempted.load(std::memory_order_relaxed);
   const auto medium_sent = medium_tx->sent.load(std::memory_order_relaxed);
   const auto medium_fail = medium_tx->fail.load(std::memory_order_relaxed);
   const auto medium_missed =
-      medium_tx->missed_periods.load(std::memory_order_relaxed);
+      Missed(Planned(cfg.seconds, kMediumPeriodMs), medium_attempts);
   const auto bulk_sent = bulk_tx->sent.load(std::memory_order_relaxed);
   const auto bulk_fail = bulk_tx->fail.load(std::memory_order_relaxed);
   const auto bulk_missed =
-      bulk_tx->missed_periods.load(std::memory_order_relaxed);
+      Missed(Planned(cfg.seconds, kBulkPeriodMs), bulk_attempts);
 
   std::vector<std::string> fails;
   auto check = [&fails](bool is_bad, const char* name) {
     if (is_bad) fails.emplace_back(name);
   };
+  check(measure_attempts > expected ||
+            medium_attempts > Planned(cfg.seconds, kMediumPeriodMs) ||
+            bulk_attempts > Planned(cfg.seconds, kBulkPeriodMs),
+        "extra_attempts");
   check(measure_attempts == 0, "probe_not_sent");
   check(measure_fail > 0, "probe_write_fail");
   check(received == 0, "probe_zero_replies");
@@ -1229,7 +1251,7 @@ int RunClient(const Config& cfg) {
   std::printf(
       "PROBE sent=%llu attempts=%llu fail=%llu received=%llu missing=%llu "
       "duplicates=%llu bad=%llu mismatched=%llu missed_periods=%llu "
-      "write_max_ns=%llu hs_attempts=%llu warmup_received=%llu\n",
+      "write_max_ns=%llu hs_attempts=%llu warmup_received=%llu expected=%llu\n",
       static_cast<unsigned long long>(measure_sent),
       static_cast<unsigned long long>(measure_attempts),
       static_cast<unsigned long long>(measure_fail),
@@ -1241,7 +1263,8 @@ int RunClient(const Config& cfg) {
       static_cast<unsigned long long>(missed_periods),
       static_cast<unsigned long long>(probe_write_max_ns),
       static_cast<unsigned long long>(hs_attempts),
-      static_cast<unsigned long long>(warmup_received));
+      static_cast<unsigned long long>(warmup_received),
+      static_cast<unsigned long long>(expected));
   std::printf(
       "RTT samples=%zu p50_ns=%llu p95_ns=%llu p99_ns=%llu max_ns=%llu\n",
       rtts.size(), static_cast<unsigned long long>(rtt_p50),
@@ -1252,8 +1275,7 @@ int RunClient(const Config& cfg) {
       "LOAD role=client channel=%s size=%zu attempted=%llu sent=%llu fail=%llu "
       "missed_periods=%llu write_max_ns=%llu\n",
       kMediumCh, kMediumSize,
-      static_cast<unsigned long long>(
-          medium_tx->attempted.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(medium_attempts),
       static_cast<unsigned long long>(medium_sent),
       static_cast<unsigned long long>(medium_fail),
       static_cast<unsigned long long>(medium_missed),
@@ -1263,8 +1285,7 @@ int RunClient(const Config& cfg) {
       "LOAD role=client channel=%s size=%zu attempted=%llu sent=%llu fail=%llu "
       "missed_periods=%llu write_max_ns=%llu\n",
       kBulkCh, kBulkSize,
-      static_cast<unsigned long long>(
-          bulk_tx->attempted.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(bulk_attempts),
       static_cast<unsigned long long>(bulk_sent),
       static_cast<unsigned long long>(bulk_fail),
       static_cast<unsigned long long>(bulk_missed),

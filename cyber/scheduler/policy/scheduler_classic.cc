@@ -132,28 +132,28 @@ bool SchedulerClassic::DispatchTask(const std::shared_ptr<CRoutine>& cr) {
     if (id_cr_.find(cr->id()) != id_cr_.end()) {
       return false;
     }
+    // NotifyProcessor reads the group under this lock. Publish only after
+    // assigning the routing information, including on concurrent dispatch.
+    const auto conf = cr_confs_.find(cr->name());
+    if (conf != cr_confs_.end()) {
+      const auto& task = conf->second;
+      cr->set_priority(task.prio());
+      cr->set_group_name(task.group_name());
+    } else {
+      cr->set_group_name(classic_conf_.groups(0).name());
+    }
+
+    if (cr->priority() >= MAX_PRIO) {
+      AWARN << cr->name() << " prio is greater than MAX_PRIO[ << " << MAX_PRIO
+            << "].";
+      cr->set_priority(MAX_PRIO - 1);
+    }
+
     id_cr_[cr->id()] = cr;
-  }
-
-  if (cr_confs_.find(cr->name()) != cr_confs_.end()) {
-    ClassicTask task = cr_confs_[cr->name()];
-    cr->set_priority(task.prio());
-    cr->set_group_name(task.group_name());
-  } else {
-    // croutine that not exist in conf
-    cr->set_group_name(classic_conf_.groups(0).name());
-  }
-
-  if (cr->priority() >= MAX_PRIO) {
-    AWARN << cr->name() << " prio is greater than MAX_PRIO[ << " << MAX_PRIO
-          << "].";
-    cr->set_priority(MAX_PRIO - 1);
   }
 
   // Enqueue task.
   ClassicContext::Enqueue(cr);
-
-  ClassicContext::Notify(cr->group_name());
   return true;
 }
 

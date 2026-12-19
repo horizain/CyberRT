@@ -17,14 +17,16 @@
 #ifndef CYBER_TIMER_RT_TIMER_H_
 #define CYBER_TIMER_RT_TIMER_H_
 
+#include <pthread.h>
+
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +54,33 @@ struct RtThreadConfig {
 // calling thread. Returns true if all requested settings succeeded.
 bool ApplyRtThreadConfig(const RtThreadConfig& cfg);
 
+namespace timer_internal {
+
+// The owning timer's lifecycle mutex serializes Start/Stop and descriptor
+// changes. A callback may itself request Stop while another thread joins it.
+class Worker {
+ public:
+  bool running() const {
+    return state_.load(std::memory_order_acquire) == State::kRunning;
+  }
+  bool PrepareStartLocked(std::unique_lock<std::mutex>& lock);
+  bool StartLocked(std::function<void()> loop);
+  // Returns true to the caller responsible for descriptor cleanup.
+  bool StopLocked(std::unique_lock<std::mutex>& lock, int wake_fd);
+
+ private:
+  enum class State { kIdle, kRunning, kStopping };
+  std::atomic<State> state_{State::kIdle};
+  std::function<void()> loop_;
+  pthread_t thread_{};
+  bool joinable_ = false;
+  bool joining_ = false;
+  uint64_t completed_joins_ = 0;
+  std::condition_variable joined_;
+};
+
+}  // namespace timer_internal
+
 // High-precision CLOCK_MONOTONIC timerfd periodic/one-shot real-time timer.
 // Always uses monotonic wall time (unaffected by mock/sim Clock mode) and is
 // RAII-scoped (not managed by cyber::Clear()).
@@ -69,6 +98,9 @@ class RtTimer {
   // Updates thread config for the next Start() call.
   void SetThreadConfig(const RtThreadConfig& cfg);
 
+  // Idempotent while running. Returns false while a previous worker is
+  // stopping. External Stop waits for callbacks, callback Stop never joins.
+  // A throwing callback ends this run. A subsequent Start can restart it.
   bool Start();
   void Stop();
 
@@ -78,7 +110,7 @@ class RtTimer {
   }
 
  private:
-  void RunLoop(int timer_fd, int stop_fd, RtThreadConfig thread_cfg);
+  void RunLoop(int timer_fd, int stop_fd, const RtThreadConfig& thread_cfg);
   void CloseFdsLocked();
 
   uint64_t period_us_ = 0;
@@ -87,12 +119,10 @@ class RtTimer {
   RtThreadConfig thread_cfg_;
   int timer_fd_ = -1;
   int stop_fd_ = -1;
-  uint64_t generation_ = 0;
-  std::atomic<bool> running_{false};
   std::atomic<uint64_t> ticks_{0};
   std::atomic<uint64_t> overruns_{0};
   std::mutex lifecycle_mtx_;
-  std::thread worker_;
+  timer_internal::Worker worker_;
 };
 
 // Multiplexed real-time timer group backed by a single epoll loop monitoring
@@ -100,7 +130,8 @@ class RtTimer {
 // Always uses monotonic wall time (unaffected by mock/sim Clock mode) and is
 // RAII-scoped (not managed by cyber::Clear()). Fired oneshot timers remain
 // registered (inactive) until RemoveTimer() or destruction so GetStats() can
-// still query their counts.
+// still query their counts. Timers ready in one epoll batch run in order of
+// increasing period (epoll order on ties). Callbacks are non-preemptive.
 class RtTimerGroup {
  public:
   using TimerId = uint64_t;
@@ -118,9 +149,12 @@ class RtTimerGroup {
   // Registers a new timer (safe before or after Start()). Returns 0 on failure.
   TimerId AddTimer(uint64_t period_us, std::function<void()> callback,
                    bool oneshot = false);
-  // Removes a timer (safe from external threads or from inside a callback).
+  // Safe from external threads and callbacks. A callback already claimed
+  // by the worker may still run. Stop waits for such callbacks externally.
   bool RemoveTimer(TimerId id);
 
+  // Same restart and callback Stop contract as RtTimer. A throwing callback
+  // suspends only its own periodic timer until the next Stop/Start cycle.
   bool Start();
   void Stop();
 
@@ -134,8 +168,6 @@ class RtTimerGroup {
     uint64_t period_us = 0;
     bool oneshot = false;
     std::function<void()> callback;
-    std::atomic<bool> active{true};
-    std::atomic<bool> removed{false};
     std::atomic<uint64_t> ticks{0};
     std::atomic<uint64_t> overruns{0};
   };
@@ -143,20 +175,18 @@ class RtTimerGroup {
   bool EnsureInfraLocked();
   bool ArmTimerFd(int fd, uint64_t period_us, bool oneshot);
   void DisarmTimerFd(int fd);
-  void RunLoop(int epfd, RtThreadConfig thread_cfg);
-  void WakeWorkerLocked();
+  void RunLoop(int epfd, const RtThreadConfig& thread_cfg);
   void DisarmAllLocked();
+  void CloseTimerLocked(TimerEntry& entry);
   void CloseAllLocked();
 
   RtThreadConfig thread_cfg_;
   int epoll_fd_ = -1;
   int wake_fd_ = -1;
-  uint64_t generation_ = 0;
-  std::atomic<bool> running_{false};
   std::atomic<uint64_t> next_id_{1};
   mutable std::mutex mtx_;
   std::unordered_map<TimerId, std::shared_ptr<TimerEntry>> entries_;
-  std::thread worker_;
+  timer_internal::Worker worker_;
 };
 
 }  // namespace cyber

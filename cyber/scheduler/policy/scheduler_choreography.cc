@@ -139,39 +139,35 @@ bool SchedulerChoreography::DispatchTask(const std::shared_ptr<CRoutine>& cr) {
   }
   std::lock_guard<std::mutex> lg(wrapper->Mutex());
 
-  // Assign sched cfg to tasks according to configuration.
-  if (cr_confs_.find(cr->name()) != cr_confs_.end()) {
-    ChoreographyTask taskconf = cr_confs_[cr->name()];
-    cr->set_priority(taskconf.prio());
-
-    if (taskconf.has_processor()) {
-      cr->set_processor_id(taskconf.processor());
-    }
-  }
-
+  uint32_t pid;
   {
     WriteLockGuard<AtomicRWLock> lk(id_cr_lock_);
     if (id_cr_.find(cr->id()) != id_cr_.end()) {
       return false;
     }
+    // NotifyProcessor can read the route as soon as this id becomes visible.
+    // Never reconfigure an already-dispatched routine on a duplicate call.
+    const auto it = cr_confs_.find(cr->name());
+    if (it != cr_confs_.end()) {
+      cr->set_priority(it->second.prio());
+      if (it->second.has_processor()) {
+        cr->set_processor_id(it->second.processor());
+      }
+    }
+    pid = cr->processor_id();
+    if (pid >= proc_num_) {
+      if (cr->priority() >= MAX_PRIO) {
+        AWARN << cr->name() << " priority exceeds the pool limit";
+        cr->set_priority(MAX_PRIO - 1);
+      }
+      cr->set_group_name(DEFAULT_GROUP_NAME);
+    }
     id_cr_[cr->id()] = cr;
   }
 
-  // Enqueue task.
-  uint32_t pid = cr->processor_id();
   if (pid < proc_num_) {
-    // Enqueue task to Choreo Policy.
     static_cast<ChoreographyContext*>(pctxs_[pid].get())->Enqueue(cr);
   } else {
-    // Check if task prio is reasonable.
-    if (cr->priority() >= MAX_PRIO) {
-      AWARN << cr->name() << " prio great than MAX_PRIO.";
-      cr->set_priority(MAX_PRIO - 1);
-    }
-
-    cr->set_group_name(DEFAULT_GROUP_NAME);
-
-    // Enqueue task to pool runqueue.
     ClassicContext::Enqueue(cr);
   }
   return true;

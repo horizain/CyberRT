@@ -17,23 +17,29 @@
 #include "cyber/transport/backend/subscription_delivery.h"
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #if defined(__linux__)
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
+#include "cyber/message/raw_message.h"
+#include "cyber/transport/backend/callback_thread.h"
 #include "cyber/transport/backend/delivery_time.h"
 
 namespace apollo {
@@ -51,29 +57,115 @@ namespace {
 constexpr uint64_t kSlowCallbackNs = 3000000ULL;
 
 thread_local int64_t g_ingress_ns = 0;
+thread_local DeliveryTiming* g_timing = nullptr;
+
+#if defined(__linux__)
+// Save the originating policy before applying a dedicated worker's overrides.
+// A callback can itself be the first user of the shared pool. In that case,
+// bootstrap the pool with the original settings without retuning the callback
+// thread or prestarting idle workers on dedicated-only subscriptions.
+struct PoolOrigin {
+  cpu_set_t cpus{};
+  int policy = 0;
+  sched_param param{};
+
+  int Capture() noexcept {
+    const auto tid = pthread_self();
+    const int rc = pthread_getaffinity_np(tid, sizeof(cpus), &cpus);
+    return rc ? rc : pthread_getschedparam(tid, &policy, &param);
+  }
+
+  bool Restore() const noexcept {
+    const auto tid = pthread_self();
+    return pthread_setschedparam(tid, policy, &param) == 0 &&
+           pthread_setaffinity_np(tid, sizeof(cpus), &cpus) == 0;
+  }
+};
+
+thread_local std::optional<PoolOrigin> g_pool_origin;
+#endif
+
+int CurrentCpu() noexcept {
+#if defined(__linux__)
+  return sched_getcpu();
+#else
+  return -1;
+#endif
+}
+
+int CurrentTid() noexcept {
+#if defined(__linux__)
+  return static_cast<int>(::syscall(SYS_gettid));
+#else
+  return -1;
+#endif
+}
+
 std::atomic<size_t> g_worker_count{0};
 
 struct IngressScope {
   int64_t saved;
 
-  explicit IngressScope(int64_t ingress_ns) noexcept : saved(g_ingress_ns) {
+  DeliveryTiming* saved_timing;
+
+  IngressScope(int64_t ingress_ns, DeliveryTiming* timing) noexcept
+      : saved(g_ingress_ns), saved_timing(g_timing) {
     g_ingress_ns = ingress_ns;
+    g_timing = timing;
   }
 
-  ~IngressScope() { g_ingress_ns = saved; }
+  ~IngressScope() {
+    g_ingress_ns = saved;
+    g_timing = saved_timing;
+  }
 };
 
 struct DeliveryStateBase {
   virtual ~DeliveryStateBase() = default;
+  virtual void Stop() = 0;
   virtual void ProcessOne(
       const std::shared_ptr<DeliveryStateBase>& self) = 0;
 };
 
 }  // namespace
 
+std::thread StartCallbackThread(std::function<void()> body) {
+#if defined(__linux__)
+  return std::thread([body = std::move(body), origin = g_pool_origin] {
+    g_pool_origin = origin;
+    body();
+  });
+#else
+  return std::thread(std::move(body));
+#endif
+}
+
+int ApplyCallbackThreadSettings(ThreadSettings settings) noexcept {
+#if defined(__linux__)
+  if (settings.Enabled() && !g_pool_origin) {
+    if (int rc = g_pool_origin.emplace().Capture()) {
+      g_pool_origin.reset();
+      return rc;
+    }
+  }
+#endif
+  return settings.ApplyToCurrent();
+}
+
+void SubscriptionDelivery::OwnedRawCallback::operator()(
+    const void* data, size_t size, const MessageInfo& info) const {
+  // Direct (no delivery object) callbacks may run synchronously inside a
+  // different traced callback. Never expose that outer sample's timestamps.
+  IngressScope scope(0, nullptr);
+  invoke(data, size, info, nullptr);
+}
+
 struct SubscriptionDelivery::State : DeliveryStateBase {
   struct Item {
     std::unique_ptr<uint8_t[]> buf;
+    std::unique_ptr<message::RawMessage> raw;
+    bool reused_raw = false;
+    DeliveryTiming timing;
     std::unique_ptr<Item> next_evicted;
     size_t cap = 0;
     size_t size = 0;
@@ -113,15 +205,117 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
   std::deque<std::unique_ptr<Item>> queue;
   std::mutex pool_mtx;
   std::vector<std::unique_ptr<Item>> free_items;
+  // Only used by asynchronous Reader<RawMessage> subscriptions. Each
+  // subscription has its own cache. Queued or externally held messages
+  // never enter it until their last shared owner releases them.
+  std::array<std::unique_ptr<message::RawMessage>, kMaxRecycledItems> raw_cache;
+  size_t raw_cached = 0;
+  bool owned_raw = false;
+  std::weak_ptr<State> recycle_owner;
   size_t recycled_bytes = 0;
   bool pool_closed = false;
   size_t bytes = 0;
   bool accepting = true;
   bool scheduled = false;
+  std::thread dedicated;
+  bool worker_ready = false;
+  bool worker_joined = true;
+  std::thread::id worker_id;
+  std::thread::id releasing_id;
+  int worker_error = 0;
   bool callback_released = false;
   int slow_score = 0;
   bool slow = false;
   std::vector<std::thread::id> active;
+
+  ~State() override {
+    // Last handle destroyed inside its own callback. RunDedicated's shared
+    // reference kept the state alive until this thread finished its work.
+    if (dedicated.joinable()) dedicated.detach();
+  }
+
+#if defined(__linux__)
+  const pid_t owner_pid = getpid();
+#endif
+
+  bool InheritedDedicated() const noexcept {
+#if defined(__linux__)
+    return opts.mode == DeliveryMode::kDedicated && getpid() != owner_pid;
+#else
+    return false;
+#endif
+  }
+
+  void Stop() override;
+
+  size_t CacheLimit() const noexcept {
+    return std::min<size_t>(
+        opts.max_bytes,
+        std::min<size_t>(std::max<size_t>(opts.max_bytes / 4, 4096u),
+                         kMaxRecycledBytesCap));
+  }
+
+  void ReturnRaw(std::unique_ptr<message::RawMessage> msg) noexcept {
+    if (!accepting_fast.load(std::memory_order_acquire)) return;
+    const size_t cap = msg->message.capacity();
+    if (cap > CacheLimit() ||
+        (cap > kShrinkThresholdBytes && msg->message.size() < cap / 2)) {
+      return;
+    }
+    msg->timestamp = 0;
+    msg->message.clear();
+    std::lock_guard<std::mutex> lk(pool_mtx);
+    if (pool_closed || raw_cached >= raw_cache.size() ||
+        raw_cached >= opts.capacity || recycled_bytes + cap > CacheLimit()) {
+      return;
+    }
+    raw_cache[raw_cached++] = std::move(msg);
+    recycled_bytes += cap;
+  }
+
+  bool CopyRaw(Item* item, const void* data, size_t size) noexcept {
+    if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return false;
+    }
+    try {
+      std::unique_ptr<message::RawMessage> msg;
+      {
+        std::lock_guard<std::mutex> lk(pool_mtx);
+        // An application may retain a tiny message indefinitely. Never let
+        // it pin a large previous frame's allocation. Bounded best-fit search
+        // also avoids growing a smaller buffer and counting it as a hit.
+        size_t best = raw_cached;
+        size_t ceiling = std::max<size_t>(256, size * 2);
+        for (size_t i = 0; i < raw_cached; ++i) {
+          const size_t cap = raw_cache[i]->message.capacity();
+          if (cap >= size && cap <= ceiling) {
+            best = i;
+            ceiling = cap;
+          }
+        }
+        if (best != raw_cached) {
+          msg = std::move(raw_cache[best]);
+          --raw_cached;
+          if (best != raw_cached) raw_cache[best] = std::move(raw_cache[raw_cached]);
+          recycled_bytes -= msg->message.capacity();
+        }
+      }
+      const bool cached = static_cast<bool>(msg);
+      if (!msg) msg = std::make_unique<message::RawMessage>();
+      const auto previous = reinterpret_cast<uintptr_t>(msg->message.data());
+      // Parse once, directly from the borrowed transport sample into the
+      // final, mutable string. No sample pointer escapes Submit().
+      if (!msg->ParseFromArray(data, static_cast<int>(size))) return false;
+      const bool same = previous == reinterpret_cast<uintptr_t>(msg->message.data());
+      if (!same) IncField(&DeliveryStats::raw_payload_allocations);
+      item->reused_raw = cached && same;
+      item->raw = std::move(msg);
+      item->size = size;
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
 
   std::unique_ptr<Item> AcquireItem() noexcept {
     {
@@ -142,6 +336,9 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
       return;
     }
     item->next_evicted.reset();
+    // Expiration and eviction never need a shared_ptr control block.
+    if (item->raw) ReturnRaw(std::move(item->raw));
+    item->reused_raw = false;
     if (item->cap > kShrinkThresholdBytes && item->size * 2 < item->cap) {
       item->buf.reset();
       item->cap = 0;
@@ -149,10 +346,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
     item->size = 0;
     const size_t max_items =
         std::min<size_t>(static_cast<size_t>(opts.capacity), kMaxRecycledItems);
-    const size_t max_pool_bytes = std::min<size_t>(
-        opts.max_bytes,
-        std::min<size_t>(std::max<size_t>(opts.max_bytes / 4, 4096u),
-                         kMaxRecycledBytesCap));
+    const size_t max_pool_bytes = CacheLimit();
     std::lock_guard<std::mutex> lk(pool_mtx);
     if (pool_closed || !accepting_fast.load(std::memory_order_acquire) ||
         free_items.size() >= max_items ||
@@ -169,9 +363,12 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
 
   void DrainPool() noexcept {
     std::vector<std::unique_ptr<Item>> dropped;
+    decltype(raw_cache) dropped_raw;
     {
       std::lock_guard<std::mutex> lk(pool_mtx);
       pool_closed = true;
+      raw_cache.swap(dropped_raw);
+      raw_cached = 0;
       dropped.swap(free_items);
       recycled_bytes = 0;
     }
@@ -248,13 +445,38 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
 
   uint64_t Invoke(const std::shared_ptr<Callback>& cb, const void* data,
                   size_t size, const MessageInfo& info,
-                  int64_t ingress_ns) noexcept {
+                  int64_t ingress_ns, DeliveryTiming* timing,
+                  std::unique_ptr<message::RawMessage> owner = nullptr,
+                  bool reused = false) noexcept {
     const int64_t start = SteadyNowNs();
     bool ok = true;
     if (cb && *cb) {
-      IngressScope ingress_scope(ingress_ns);
+      IngressScope ingress_scope(ingress_ns, timing);
       try {
-        (*cb)(data, size, info);
+        if (owner) {
+          // The queue holds unique ownership through the TTL checks. Only
+          // surviving samples acquire shared ownership, on the worker.
+          std::shared_ptr<message::RawMessage> raw(
+              owner.release(), [weak = recycle_owner](
+                                   message::RawMessage* p) noexcept {
+                std::unique_ptr<message::RawMessage> buffer(p);
+                if (auto state = weak.lock()) {
+                  state->ReturnRaw(std::move(buffer));
+                }
+              });
+          if (reused) IncField(&DeliveryStats::raw_buffer_reuses);
+          IncField(&DeliveryStats::raw_handoffs);
+          if (stats) {
+            stats->raw_handoff_bytes.fetch_add(size, std::memory_order_relaxed);
+          }
+          const void* bytes = raw->message.data();
+          cb->target<OwnedRawCallback>()->invoke(bytes, size, info,
+                                                 std::move(raw));
+        } else if (owned_raw) {
+          cb->target<OwnedRawCallback>()->invoke(data, size, info, nullptr);
+        } else {
+          (*cb)(data, size, info);
+        }
       } catch (...) {
         ok = false;
         IncField(&DeliveryStats::exceptions);
@@ -271,6 +493,8 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
     return static_cast<uint64_t>(elapsed);
   }
 
+  bool StartDedicated(const std::shared_ptr<State>& self);
+  void RunDedicated(const std::shared_ptr<State>& self);
   void ProcessOne(const std::shared_ptr<DeliveryStateBase>& self) override;
   bool EnqueueReady(const std::shared_ptr<DeliveryStateBase>& self,
                     bool slow_queue);
@@ -285,10 +509,33 @@ class DeliveryPool {
     return *pool;
   }
 
+  bool TrackDedicated(const std::shared_ptr<DeliveryStateBase>& owner) {
+    if (IsInheritedChild()) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (stopping_ || !RegisterShutdownLocked()) return false;
+    std::erase_if(dedicated_, [](const auto& ptr) { return ptr.expired(); });
+    dedicated_.emplace_back(owner);
+    return true;
+  }
+
   bool EnsureStarted() noexcept {
     if (IsInheritedChild()) {
       return false;
     }
+#if defined(__linux__)
+    if (g_pool_origin && !g_worker_count.load(std::memory_order_acquire)) {
+      bool ready = false;
+      try {
+        std::thread bootstrap([this, &ready, origin = *g_pool_origin] {
+          ready = origin.Restore() && EnsureStarted();
+        });
+        bootstrap.join();
+      } catch (...) {
+        return false;
+      }
+      return ready;
+    }
+#endif
     std::lock_guard<std::mutex> lk(mtx_);
     if (stopping_) {
       return false;
@@ -296,7 +543,7 @@ class DeliveryPool {
     if (started_) {
       return worker_count_ > 0;
     }
-    if (std::atexit(&DeliveryPool::AtExit) != 0) {
+    if (!RegisterShutdownLocked()) {
       worker_count_ = 0;
       g_worker_count.store(0, std::memory_order_release);
       return false;
@@ -382,6 +629,13 @@ class DeliveryPool {
 
   static void AtExit() noexcept { Instance().Shutdown(); }
 
+  bool RegisterShutdownLocked() noexcept {
+    if (!exit_registered_) {
+      exit_registered_ = std::atexit(&DeliveryPool::AtExit) == 0;
+    }
+    return exit_registered_;
+  }
+
   bool IsInheritedChild() const noexcept {
 #if defined(__linux__)
     return static_cast<long>(::getpid()) != owner_pid_;
@@ -409,12 +663,14 @@ class DeliveryPool {
       return;
     }
     size_t self_index = static_cast<size_t>(-1);
+    decltype(dedicated_) live;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (stopping_) {
         return;
       }
       stopping_ = true;
+      live.swap(dedicated_);
       fast_queue_.clear();
       slow_queue_.clear();
       const auto self = std::this_thread::get_id();
@@ -427,6 +683,10 @@ class DeliveryPool {
     }
     fast_cv_.notify_all();
     regular_cv_.notify_all();
+    // Never wait for callbacks while holding the pool lock.
+    for (const auto& weak : live) {
+      if (auto state = weak.lock()) state->Stop();
+    }
     for (size_t i = 0; i < workers_.size(); ++i) {
       auto& worker = workers_[i];
       if (!worker.joinable() || i == self_index) {
@@ -496,6 +756,8 @@ class DeliveryPool {
   std::deque<std::weak_ptr<DeliveryStateBase>> fast_queue_;
   std::deque<std::weak_ptr<DeliveryStateBase>> slow_queue_;
   std::vector<std::thread> workers_;
+  std::vector<std::weak_ptr<DeliveryStateBase>> dedicated_;
+  bool exit_registered_ = false;
   size_t worker_count_ = 0;
   uint32_t fair_toggle_ = 0;
   bool fast_worker_waiting_ = false;
@@ -507,6 +769,40 @@ class DeliveryPool {
 };
 
 }  // namespace
+
+bool SubscriptionDelivery::State::StartDedicated(
+    const std::shared_ptr<State>& self) {
+  std::unique_lock<std::mutex> lk(mtx);
+  dedicated = StartCallbackThread([self] { self->RunDedicated(self); });
+  worker_id = dedicated.get_id();
+  worker_joined = false;
+  cv.wait(lk, [this] { return worker_ready; });
+  if (worker_error != 0) {
+    std::fprintf(stderr, "CyberRT delivery thread setup failed (errno %d)\n",
+                 worker_error);
+    return false;
+  }
+  return true;
+}
+
+void SubscriptionDelivery::State::RunDedicated(
+    const std::shared_ptr<State>& self) {
+#if defined(__linux__)
+  (void)pthread_setname_np(pthread_self(), "cyber-dedicated");
+#endif
+  const int error = ApplyCallbackThreadSettings(opts.worker_thread);
+  std::unique_lock<std::mutex> lk(mtx);
+  worker_error = error;
+  worker_ready = true;
+  cv.notify_all();
+  while (error == 0 && accepting) {
+    cv.wait(lk, [this] { return !accepting || !queue.empty(); });
+    if (!accepting) break;
+    lk.unlock();
+    ProcessOne(self);
+    lk.lock();
+  }
+}
 
 void SubscriptionDelivery::State::ProcessOne(
     const std::shared_ptr<DeliveryStateBase>& self) {
@@ -521,6 +817,7 @@ void SubscriptionDelivery::State::ProcessOne(
     }
     item = std::move(s.queue.front());
     s.queue.pop_front();
+    if (s.opts.trace_timing) item->timing.dequeued_ns = SteadyNowNs();
     s.bytes -= item->size;
     s.SyncPending();
     s.active.push_back(std::this_thread::get_id());
@@ -563,7 +860,9 @@ void SubscriptionDelivery::State::ProcessOne(
     invoked = cb && *cb;
     callback_elapsed = s.Invoke(
         cb, item->size == 0 ? nullptr : item->buf.get(),
-        item->size, item->info, item->ingress_steady_ns);
+        item->size, item->info, item->ingress_steady_ns,
+        o.trace_timing ? &item->timing : nullptr, std::move(item->raw),
+        item->reused_raw);
   }
   cb.reset();
   s.RecycleItem(std::move(item));
@@ -573,6 +872,12 @@ void SubscriptionDelivery::State::ProcessOne(
   {
     std::lock_guard<std::mutex> lk(s.mtx);
     s.RemoveSelfActiveLocked();
+    if (o.mode == DeliveryMode::kDedicated) {
+      // The dedicated worker drains this queue directly. Never submit a
+      // second consumer to the shared pool, even when the callback is slow.
+      if (!s.accepting) s.cv.notify_all();
+      return;
+    }
     if (invoked) {
       s.UpdateSlowLocked(callback_elapsed);
     }
@@ -622,16 +927,25 @@ std::shared_ptr<SubscriptionDelivery> SubscriptionDelivery::Create(
       effective.mode = DeliveryMode::kIsolated;
     }
     if (effective.mode != DeliveryMode::kInline &&
+        effective.mode != DeliveryMode::kDedicated &&
         !DeliveryPool::Instance().EnsureStarted()) {
       return nullptr;
     }
     auto state = std::make_shared<State>();
     state->opts = effective;
     state->stats = effective.stats;
+    state->owned_raw = callback.target<OwnedRawCallback>() != nullptr;
+    if (state->owned_raw) state->recycle_owner = state;
     state->callback = std::make_shared<Callback>(std::move(callback));
     state->active.reserve(4);
-    return std::shared_ptr<SubscriptionDelivery>(
-        new SubscriptionDelivery(std::move(state)));
+    auto result = std::shared_ptr<SubscriptionDelivery>(
+        new SubscriptionDelivery(state));
+    if (effective.mode == DeliveryMode::kDedicated &&
+        (!state->StartDedicated(state) ||
+         !DeliveryPool::Instance().TrackDedicated(state))) {
+      return nullptr;
+    }
+    return result;
   } catch (...) {
     return nullptr;
   }
@@ -642,7 +956,7 @@ SubscriptionDelivery::SubscriptionDelivery(std::shared_ptr<State> state)
 
 SubscriptionDelivery::~SubscriptionDelivery() {
   auto st = state_;
-  if (!st) {
+  if (!st || st->InheritedDedicated()) {
     return;
   }
   {
@@ -661,6 +975,14 @@ int64_t SubscriptionDelivery::CurrentIngressNs() noexcept {
   return g_ingress_ns;
 }
 
+DeliveryTiming SubscriptionDelivery::CurrentTiming() noexcept {
+  return g_timing ? *g_timing : DeliveryTiming{};
+}
+
+void SubscriptionDelivery::MarkParsed() noexcept {
+  if (g_timing) g_timing->parsed_ns = SteadyNowNs();
+}
+
 size_t SubscriptionDelivery::WorkerCount() noexcept {
   return g_worker_count.load(std::memory_order_acquire);
 }
@@ -671,12 +993,14 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
   auto st = state_;
   State& s = *st;
   const DeliveryOptions& o = s.opts;
+  const int ingress_cpu = o.trace_timing ? CurrentCpu() : -1;
   s.IncField(&DeliveryStats::received);
   if (size > 0 && data == nullptr) {
     s.IncField(&DeliveryStats::cancelled);
     return;
   }
-  if (!s.accepting_fast.load(std::memory_order_acquire)) {
+  if (!s.accepting_fast.load(std::memory_order_acquire) ||
+      s.InheritedDedicated()) {
     s.IncField(&DeliveryStats::cancelled);
     return;
   }
@@ -710,7 +1034,14 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
       }
       cb = s.callback;
     }
-    (void)s.Invoke(cb, data, size, info, ingress_ns);
+    DeliveryTiming timing;
+    if (o.trace_timing) {
+      timing.ingress_ns = ingress_ns;
+      timing.ingress_cpu = ingress_cpu;
+      timing.ingress_tid = CurrentTid();
+    }
+    (void)s.Invoke(cb, data, size, info, ingress_ns,
+                   o.trace_timing ? &timing : nullptr);
     cb.reset();
     {
       std::lock_guard<std::mutex> lk(s.mtx);
@@ -746,7 +1077,9 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
 
   // Allocate/reuse buffer and copy payload completely outside s.mtx.
   auto item = s.AcquireItem();
-  if (!item || !item->CopyFrom(data, size)) {
+  const bool copy_raw = s.owned_raw && size != 0;
+  if (!item || !(copy_raw ? s.CopyRaw(item.get(), data, size)
+                          : item->CopyFrom(data, size))) {
     std::lock_guard<std::mutex> lk(s.mtx);
     if (!s.accepting) {
       s.IncField(&DeliveryStats::cancelled);
@@ -754,6 +1087,13 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
       s.IncField(&DeliveryStats::oversize);
     }
     return;
+  }
+  if (o.trace_timing) {
+    item->timing = DeliveryTiming{};
+    item->timing.ingress_ns = ingress_ns;
+    item->timing.ingress_cpu = ingress_cpu;
+    item->timing.ingress_tid = CurrentTid();
+    item->timing.copied_ns = SteadyNowNs();
   }
   item->info = info;
   item->ingress_steady_ns = ingress_ns;
@@ -796,9 +1136,12 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
       s.IncField(&DeliveryStats::overflow);
       return;
     }
+    if (o.trace_timing) s.queue.back()->timing.enqueued_ns = SteadyNowNs();
     s.bytes += size;
     s.SyncPending();
-    if (!s.scheduled) {
+    if (o.mode == DeliveryMode::kDedicated) {
+      need_schedule = s.queue.size() == 1;
+    } else if (!s.scheduled) {
       s.scheduled = true;
       need_schedule = true;
       slow_queue = s.slow;
@@ -807,7 +1150,11 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
   }
   bool enqueue_ok = true;
   if (need_schedule) {
-    enqueue_ok = s.EnqueueReady(base, slow_queue);
+    if (o.mode == DeliveryMode::kDedicated) {
+      s.cv.notify_one();
+    } else {
+      enqueue_ok = s.EnqueueReady(base, slow_queue);
+    }
   }
   if (enqueue_ok) {
     while (evicted_head) {
@@ -820,11 +1167,21 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
 
 void SubscriptionDelivery::Stop() {
   auto st = state_;
-  State& s = *st;
+  st->Stop();
+}
+
+void SubscriptionDelivery::State::Stop() {
+  // A forked child has no copy of the parent's worker. Neither its mutex
+  // nor its thread object can safely be waited on in the child.
+  if (InheritedDedicated()) return;
+  State& s = *this;
   std::shared_ptr<Callback> released;
   std::deque<std::unique_ptr<State::Item>> dropped;
   bool owns_release = false;
+  std::thread joiner;
+  const auto caller = std::this_thread::get_id();
   std::unique_lock<std::mutex> lk(s.mtx);
+  if (s.releasing_id == caller) return;  // capture destructor re-entered Stop
   if (s.accepting) {
     s.accepting = false;
     s.accepting_fast.store(false, std::memory_order_release);
@@ -841,29 +1198,36 @@ void SubscriptionDelivery::Stop() {
   }
   if (s.callback) {
     std::swap(released, s.callback);
+    s.releasing_id = caller;
     owns_release = true;
   }
   s.cv.notify_all();
-  const bool self_active = s.IsSelfActiveLocked();
+  const bool self_active = s.IsSelfActiveLocked() || s.worker_id == caller;
+  if (s.dedicated.joinable() && !self_active) {
+    joiner = std::move(s.dedicated);
+  }
   lk.unlock();
   dropped.clear();
   s.DrainPool();
   released.reset();
   if (owns_release) {
-    lk.lock();
+    std::lock_guard<std::mutex> release_lock(s.mtx);
+    s.releasing_id = {};
     s.callback_released = true;
     s.cv.notify_all();
-    if (self_active) {
-      return;
-    }
-    s.cv.wait(lk, [&s] { return s.active.empty() && s.callback_released; });
-    return;
   }
-  if (self_active) {
-    return;
+  if (joiner.joinable()) {
+    joiner.join();
+    std::lock_guard<std::mutex> join_lock(s.mtx);
+    s.worker_joined = true;
+    s.worker_id = {};
+    s.cv.notify_all();
   }
+  if (self_active) return;
   lk.lock();
-  s.cv.wait(lk, [&s] { return s.active.empty() && s.callback_released; });
+  s.cv.wait(lk, [&s] {
+    return s.active.empty() && s.callback_released && s.worker_joined;
+  });
 }
 
 }  // namespace transport

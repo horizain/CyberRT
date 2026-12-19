@@ -17,7 +17,6 @@ set_target_properties(cyber_transport_iceoryx2 PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
   INSTALL_RPATH "$ORIGIN;$ORIGIN/../.."
-  INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 
 if(iceoryx2-cxx_FOUND)

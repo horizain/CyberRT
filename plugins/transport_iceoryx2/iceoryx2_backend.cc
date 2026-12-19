@@ -19,6 +19,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -27,12 +28,21 @@
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+#include "cyber/transport/backend/callback_thread.h"
+#include "cyber/transport/backend/rx_thread.h"
+#include "cyber/transport/backend/thread_settings.h"
 #include "cyber/transport/backend/transport_backend.h"
 
 #ifdef CYBER_HAS_ICEORYX2
@@ -79,6 +89,62 @@ std::string NormalizeIox2Key(const std::string& channel) {
   return out;
 }
 
+std::string Trim(const std::string& s) {
+  size_t start = 0;
+  while (start < s.size() &&
+         std::isspace(static_cast<unsigned char>(s[start]))) {
+    ++start;
+  }
+  size_t end = s.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+    --end;
+  }
+  return s.substr(start, end - start);
+}
+
+using RxThreads = std::unordered_map<std::string, ThreadSettings>;
+
+// Require an exact normalized service key. Never silently trim, collapse or
+// overwrite a key: a typo must not change a different channel's worker.
+bool ParseRxThreads(const std::string& config, RxThreads* threads) {
+  if (config.find("rx_thread") == std::string::npos) return true;
+  std::istringstream stream(config);
+  std::string token;
+  while (std::getline(stream, token, ';')) {
+    token = Trim(token);
+    if (!token.starts_with("rx_thread")) continue;
+    if (!token.starts_with("rx_thread=")) return false;
+    const auto first = token.find(',');
+    if (first == std::string::npos) return false;
+    const auto second = token.find(',', first + 1);
+    if (second == std::string::npos) return false;
+    constexpr size_t begin = sizeof("rx_thread=") - 1;
+    const std::string key = token.substr(begin, first - begin);
+    if (key.empty() || key.find_first_of("=|") != std::string::npos ||
+        NormalizeIox2Key(key) != key) {
+      return false;
+    }
+
+    const auto parse = [](std::string_view field, int* value) {
+      if (field.empty() || (field.front() == '-' && field != "-1")) {
+        return false;
+      }
+      const auto* end = field.data() + field.size();
+      const auto result = std::from_chars(field.data(), end, *value);
+      return result.ec == std::errc{} && result.ptr == end;
+    };
+    const std::string_view fields(token);
+    ThreadSettings settings;
+    if (!parse(fields.substr(first + 1, second - first - 1), &settings.cpu) ||
+        !parse(fields.substr(second + 1), &settings.fifo_priority) ||
+        !settings.Valid() || !threads->emplace(key, settings).second) {
+      return false;
+    }
+  }
+  return true;
+}
+
 #ifdef CYBER_HAS_ICEORYX2
 struct CyberIox2Header {
   static constexpr const char* IOX2_TYPE_NAME = "CyberV11MessageInfoHeader";
@@ -94,20 +160,6 @@ static_assert(std::is_standard_layout_v<CyberIox2Header>,
               "CyberIox2Header must be standard layout for cross-process ABI");
 static_assert(sizeof(CyberIox2Header) == 80,
               "CyberIox2Header expected packed 80-byte layout");
-
-std::string Trim(const std::string& s) {
-  size_t start = 0;
-  while (start < s.size() &&
-         std::isspace(static_cast<unsigned char>(s[start]))) {
-    ++start;
-  }
-  size_t end = s.size();
-  while (end > start &&
-         std::isspace(static_cast<unsigned char>(s[end - 1]))) {
-    --end;
-  }
-  return s.substr(start, end - start);
-}
 
 bool ParseUnsignedU64(const std::string& s, uint64_t* out) {
   if (s.empty() || s.front() == '-') return false;
@@ -158,11 +210,59 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
  public:
 
 #ifdef CYBER_HAS_ICEORYX2
+  // Inspect the active instance without taking init_shutdown_mtx_. Shutdown
+  // holds that lock while joining callbacks, which may reload their config.
+  bool RxConfigMatches(const std::string& config) {
+    RxThreads requested;
+    if (!ParseRxThreads(config, &requested)) return false;
+    std::lock_guard<std::mutex> lk(mtx_);
+    return initialized_.load(std::memory_order_acquire) &&
+           (config == config_ || (requested.empty() && rx_threads_.empty()));
+  }
+
+  bool RxApplied(const std::string& channel, int cpu, int fifo) {
+    const auto key = NormalizeIox2Key(channel);
+    std::lock_guard<std::mutex> lk(mtx_);
+    const auto rule = rx_threads_.find(key);
+    const auto sub = subscribers_.find(key);
+    if (rule == rx_threads_.end() || rule->second.cpu != cpu ||
+        rule->second.fifo_priority != fifo || sub == subscribers_.end() ||
+        sub->second->stop.load(std::memory_order_acquire) ||
+        sub->second->startup.load(std::memory_order_acquire) != 0) {
+      return false;
+    }
+#if defined(__linux__)
+    const auto tid = sub->second->rx_tid;
+    if (tid <= 0) return false;
+    if (cpu >= 0) {
+      cpu_set_t mask{};
+      if (cpu >= CPU_SETSIZE ||
+          sched_getaffinity(tid, sizeof(mask), &mask) != 0 ||
+          CPU_COUNT(&mask) != 1 || !CPU_ISSET(cpu, &mask)) {
+        return false;
+      }
+    }
+    if (fifo > 0) {
+      sched_param params{};
+      if (sched_getscheduler(tid) != SCHED_FIFO ||
+          sched_getparam(tid, &params) != 0 || params.sched_priority != fifo) {
+        return false;
+      }
+    }
+    return true;
+#else
+    return false;
+#endif
+  }
+
   bool Init(const std::string& config) override {
     std::lock_guard<std::mutex> is_lk(init_shutdown_mtx_);
     std::lock_guard<std::mutex> lk(mtx_);
+    RxThreads requested;
+    if (!ParseRxThreads(config, &requested)) return false;
     if (initialized_.load(std::memory_order_acquire)) {
-      return true;
+      // Live workers cannot be reconfigured by another Init().
+      return config == config_ || (requested.empty() && rx_threads_.empty());
     }
 
     // Sensible defaults that avoid /dev/shm OOM even under 4 MiB LiDAR streams.
@@ -218,6 +318,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     node_ = std::make_shared<iox2::Node<iox2::ServiceType::Ipc>>(
         std::move(node_res.value()));
     config_ = config;
+    rx_threads_ = std::move(requested);
     lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
     initialized_.store(true, std::memory_order_release);
     return true;
@@ -826,13 +927,26 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
 
   bool Subscribe(const std::string& channel,
                  RawMessageCallback callback) override {
-    if (channel.empty() || !callback) {
-      return false;
-    }
-    const std::string key = NormalizeIox2Key(channel);
-    if (key.empty()) {
-      return false;
-    }
+    return SubscribeImpl(NormalizeIox2Key(channel), std::move(callback), nullptr);
+  }
+
+ private:
+  bool SubscribeImpl(const std::string& key, RawMessageCallback callback,
+                     const TransportQos* qos) {
+    if (key.empty() || !callback) return false;
+
+    // Both lookups run under mtx_. An existing worker has already confirmed
+    // its settings, including when another Subscribe won the history-flush race.
+    const auto append_callback = [&](const std::shared_ptr<SubEntry>& existing) {
+      std::lock_guard<std::mutex> cb_lk(existing->cb_mtx);
+      auto next = std::make_shared<CallbackList>(*existing->callbacks);
+      next->push_back(std::move(callback));
+      if (qos && !pub_qos_refs_.contains(key)) {
+        auto [it, inserted] = channel_qos_.try_emplace(key, *qos);
+        if (!inserted) it->second = MergeChannelQos(it->second, *qos);
+      }
+      existing->callbacks = std::move(next);
+    };
 
     std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
     std::shared_ptr<SubEntry> entry;
@@ -845,14 +959,13 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
 
       auto it = subscribers_.find(key);
       if (it != subscribers_.end()) {
-        std::lock_guard<std::mutex> cb_lk(it->second->cb_mtx);
-        auto next = std::make_shared<CallbackList>(*it->second->callbacks);
-        next->push_back(std::move(callback));
-        it->second->callbacks = std::move(next);
+        append_callback(it->second);
         return true;
       }
 
-      auto pubsub_svc = OpenOrCreatePubSubService(key);
+      // Pass pending QoS to service creation without publishing it in the
+      // channel map before we own a subscriber.
+      auto pubsub_svc = OpenOrCreatePubSubService(key, qos);
       if (!pubsub_svc.has_value()) {
         return false;
       }
@@ -901,16 +1014,13 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       }
     }
 
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(mtx_);
     if (!initialized_.load(std::memory_order_acquire) || !node_) {
       return false;
     }
     auto it = subscribers_.find(key);
     if (it != subscribers_.end()) {
-      std::lock_guard<std::mutex> cb_lk(it->second->cb_mtx);
-      auto next = std::make_shared<CallbackList>(*it->second->callbacks);
-      next->push_back(std::move(callback));
-      it->second->callbacks = std::move(next);
+      append_callback(it->second);
       return true;
     }
 
@@ -924,8 +1034,21 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       return false;
     }
 
-    try {
-    entry->worker = std::thread([entry]() {
+    const auto rule = rx_threads_.find(key);
+    const ThreadSettings settings =
+        rule == rx_threads_.end() ? ThreadSettings{} : rule->second;
+    const auto receive = [entry, settings]() {
+      if (settings.Enabled()) {
+        // This prefix must never acquire a backend lock or invoke user code:
+        // Subscribe holds mtx_ until the startup result is visible.
+#if defined(__linux__)
+        entry->rx_tid = static_cast<pid_t>(syscall(SYS_gettid));
+#endif
+        const int error = ApplyCallbackThreadSettings(settings);
+        entry->startup.store(error, std::memory_order_release);
+        entry->startup.notify_one();
+        if (error != 0) return;
+      }
       const auto timeout = iox2::bb::Duration::from_millis(entry->wait_ms);
       auto drain = [&]() -> size_t {
         size_t drained = 0;
@@ -991,15 +1114,40 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
           got = drain();
         }
       }
-    });
-    } catch (...) {
+    };
+
+    bool added_qos = false;
+    const auto rollback = [&] {
       subscribers_.erase(inserted_it);
+      if (added_qos) channel_qos_.erase(key);
+      // Never hold backend locks across join or user callback destruction.
+      lk.unlock();
+      life_lk.unlock();
+      if (entry->worker.joinable()) entry->worker.join();
+    };
+    try {
+      if (qos) added_qos = channel_qos_.try_emplace(key, *qos).second;
+      entry->worker = StartCallbackThread(receive);
+    } catch (...) {
+      rollback();
       return false;
     }
 
+    if (settings.Enabled()) {
+      entry->startup.wait(-1, std::memory_order_acquire);
+      const int error = entry->startup.load(std::memory_order_acquire);
+      if (error != 0) {
+        rollback();
+        std::fprintf(stderr,
+                     "rx_thread failed for %s (cpu=%d fifo=%d errno=%d)\n",
+                     key.c_str(), settings.cpu, settings.fifo_priority, error);
+        return false;
+      }
+    }
     return true;
   }
 
+ public:
   void Unsubscribe(const std::string& channel) override {
     ReapRetiredSubscribers();
     const std::string key = NormalizeIox2Key(channel);
@@ -1103,8 +1251,14 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     ~SubEntry() {
       stop.store(true, std::memory_order_release);
       (void)wake_notifier.notify();
-      if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
-        worker.join();
+      if (worker.joinable()) {
+        // A callback can unsubscribe and release the last plugin reference.
+        // The worker's capture then owns this entry until its final return.
+        if (worker.get_id() == std::this_thread::get_id()) {
+          worker.detach();
+        } else {
+          worker.join();
+        }
       }
     }
     std::shared_ptr<iox2::Node<iox2::ServiceType::Ipc>> node;
@@ -1114,6 +1268,10 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     uint64_t wait_ms = 5;
     uint64_t spin_us = 0;
     std::atomic<bool> stop{false};
+#if defined(__linux__)
+    pid_t rx_tid = -1;  // Published by startup's release store.
+#endif
+    std::atomic<int> startup{-1};  // Pending, then 0 or a positive errno.
     std::mutex cb_mtx;
     std::shared_ptr<const CallbackList> callbacks;
     std::thread worker;
@@ -1122,7 +1280,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   // Try opening existing service first (so mismatched buffer_size/max_subs
   // across processes won't fail); create with configured defaults if absent.
   std::optional<Iox2PubSubService> OpenOrCreatePubSubService(
-      const std::string& key) {
+      const std::string& key, const TransportQos* pending_qos = nullptr) {
     auto svc_name = iox2::ServiceName::create(("cyber/ps/" + key).c_str());
     if (!svc_name.has_value()) return std::nullopt;
 
@@ -1138,16 +1296,17 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     size_t eff_hist = 0;
     bool safe_overflow = false;  // Default RELIABLE: never silently overwrite.
     auto qit = channel_qos_.find(key);
-    if (qit != channel_qos_.end()) {
+    const auto* qos = qit != channel_qos_.end() ? &qit->second : pending_qos;
+    if (qos) {
       // Only enable service-level safe overflow when a publisher explicitly
       // configured BEST_EFFORT, so a BEST_EFFORT subscriber joining first
       // cannot silently downgrade a subsequent RELIABLE publisher.
       if (pub_qos_refs_.find(key) != pub_qos_refs_.end()) {
-        safe_overflow = qit->second.IsBestEffort();
+        safe_overflow = qos->IsBestEffort();
       }
-      const size_t d = std::min<size_t>(qit->second.EffectiveDepth(), 64);
+      const size_t d = std::min<size_t>(qos->EffectiveDepth(), 64);
       eff_buf = std::max(eff_buf, d);
-      if (qit->second.IsTransientLocal()) {
+      if (qos->IsTransientLocal()) {
         eff_hist = d;
       }
     }
@@ -1288,6 +1447,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   std::mutex reap_mtx_;
   std::atomic<bool> initialized_{false};
   std::string config_;
+  RxThreads rx_threads_;
   uint64_t initial_slice_hint_ = 4096;
   size_t buffer_size_ = 8;
   size_t max_pubs_ = 4;
@@ -1411,16 +1571,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     const std::string key = NormalizeIox2Key(channel);
     if (key.empty() || !callback) return false;
     auto cb_copy = qos.IsTransientLocal() ? callback : nullptr;
-    {
-      std::lock_guard<std::mutex> lk(mtx_);
-      if (!initialized_.load(std::memory_order_acquire)) return false;
-      if (channel_qos_.find(key) == channel_qos_.end()) {
-        channel_qos_[key] = qos;
-      } else if (pub_qos_refs_.find(key) == pub_qos_refs_.end()) {
-        channel_qos_[key] = MergeChannelQos(channel_qos_[key], qos);
-      }
-    }
-    if (!Subscribe(channel, std::move(callback))) {
+    if (!SubscribeImpl(key, std::move(callback), &qos)) {
       return false;
     }
     if (qos.IsTransientLocal() && cb_copy) {
@@ -1481,6 +1632,9 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   std::vector<std::shared_ptr<SubEntry>> retired_subs_;
 #else
   bool Init(const std::string& config) override {
+    // The shim invokes callbacks on publishers and has no receive thread.
+    RxThreads requested;
+    if (!ParseRxThreads(config, &requested) || !requested.empty()) return false;
     std::lock_guard<std::mutex> lk(mtx_);
     config_ = config;
     initialized_.store(true, std::memory_order_release);
@@ -1784,5 +1938,25 @@ __attribute__((visibility("default"))) void cyber_destroy_transport_backend(
     apollo::cyber::transport::ITransportBackend* ptr) {
   delete ptr;
 }
+
+#ifdef CYBER_HAS_ICEORYX2
+__attribute__((visibility("default"))) bool
+cyber_transport_rx_config_matches_v1(
+    apollo::cyber::transport::ITransportBackend* ptr, const char* config) {
+  using apollo::cyber::transport::Iceoryx2TransportBackend;
+  return ptr && config &&
+         static_cast<Iceoryx2TransportBackend*>(ptr)->RxConfigMatches(config);
+}
+
+__attribute__((visibility("default"))) bool
+cyber_transport_rx_thread_applied_v1(
+    apollo::cyber::transport::ITransportBackend* ptr, const char* channel,
+    int cpu, int fifo) {
+  using apollo::cyber::transport::Iceoryx2TransportBackend;
+  return ptr && channel &&
+         static_cast<Iceoryx2TransportBackend*>(ptr)->RxApplied(channel, cpu,
+                                                               fifo);
+}
+#endif
 
 }  // extern "C"

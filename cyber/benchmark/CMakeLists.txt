@@ -4,6 +4,7 @@ add_executable(cyber_v11_bench cyber_v11_bench.cc)
 target_link_libraries(cyber_v11_bench
   PRIVATE
     ${TARGET_NAME}
+    ${CYBER_JSON_TARGET}
     Threads::Threads
 )
 set_target_properties(cyber_v11_bench PROPERTIES
@@ -14,6 +15,7 @@ add_executable(cyber_mixed_isolation_bench mixed_isolation_bench.cc)
 target_link_libraries(cyber_mixed_isolation_bench
   PRIVATE
     ${TARGET_NAME}
+    ${CYBER_JSON_TARGET}
     Threads::Threads
 )
 set_target_properties(cyber_mixed_isolation_bench PROPERTIES

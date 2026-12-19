@@ -57,28 +57,28 @@ COLORS = {
 
 logger = logging.Logger(__name__)
 
-# file logger
-workspace_path = os.getenv('APOLLO_ENV_WORKROOT') or '/apollo'
-log_dir_path = os.path.join(workspace_path, 'data/log')
-if not os.path.exists(log_dir_path):
-    os.makedirs(log_dir_path)
-log_name = 'cyber_launch.log.INFO.{}.{}'.format(
-    datetime.now().strftime("%Y%m%d-%H%M%S"), str(g_process_pid))
-log_file_path = os.path.join(log_dir_path, log_name)
-file_formater = logging.Formatter(
-    '%(levelname)s [%(asctime)s] %(lineno)s: %(message)s')
-file_hd = logging.FileHandler(filename=log_file_path)
-file_hd.setFormatter(file_formater)
-file_hd.setLevel(logging.INFO)
-logger.addHandler(file_hd)
-link_log_file = os.path.join(log_dir_path, 'cyber_launch.INFO')
-try:
-    if os.path.exists(link_log_file) or os.path.islink(link_log_file):
-        os.remove(link_log_file)
-    os.symlink(log_name, link_log_file)
-except Exception as e:
-    # Maybe mulitple process create link, ignore it
-    pass
+
+def configure_file_logging():
+    """Only create logs for an actual command, after argument parsing."""
+    workspace = os.getenv('APOLLO_ENV_WORKROOT')
+    log_dir = (os.path.join(workspace, 'data/log') if workspace else
+               os.getenv('GLOG_log_dir') or os.path.expanduser('~/.cyber/log'))
+    os.makedirs(log_dir, exist_ok=True)
+    log_name = 'cyber_launch.log.INFO.{}.{}'.format(
+        datetime.now().strftime("%Y%m%d-%H%M%S"), g_process_pid)
+    handler = logging.FileHandler(os.path.join(log_dir, log_name))
+    handler.setFormatter(logging.Formatter(
+        '%(levelname)s [%(asctime)s] %(lineno)s: %(message)s'))
+    handler.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    link = os.path.join(log_dir, 'cyber_launch.INFO')
+    try:
+        if os.path.islink(link):
+            os.unlink(link)
+        os.symlink(log_name, link)
+    except OSError:
+        # Another launcher may have created the convenience link first.
+        pass
 
 
 class ColoredFormatter(logging.Formatter):
@@ -111,9 +111,6 @@ logger.addHandler(console)
 def exit_handler():
     stop()
     logger.info('cyber_launch exit.')
-
-
-atexit.register(exit_handler)
 
 
 def singleton(cls):
@@ -542,7 +539,7 @@ def main():
     Main function
     """
     parser = argparse.ArgumentParser(description='cyber launcher')
-    subparsers = parser.add_subparsers(help='sub-command help')
+    subparsers = parser.add_subparsers(help='sub-command help', required=True)
 
     start_parser = subparsers.add_parser(
         'start', help='launch/benchmark.launch')
@@ -559,6 +556,8 @@ def main():
     #                            default is cyber.launch')
 
     params = parser.parse_args(sys.argv[1:])
+    configure_file_logging()
+    atexit.register(exit_handler)
 
     command = sys.argv[1]
     if command == 'start':

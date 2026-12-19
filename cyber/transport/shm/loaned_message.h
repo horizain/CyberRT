@@ -257,6 +257,7 @@ class ShmLoanChannel {
     auto prepared =
         PosixSegment::CreatePrefaulted(channel_id_, sizeof(T), max_bytes);
     if (!prepared || !Init(notifier_shm_name)) return false;
+    notifier_->PrepareChannel(channel_id_);
     segment_ = std::move(prepared);
     return true;
   }
@@ -308,6 +309,22 @@ class ShmLoanChannel {
     return segment_ ? segment_->stale_notification_drops() : 0;
   }
 
+  uint64_t notification_overflow_events() const {
+    return notifier_ ? notifier_->overflow_events() : 0;
+  }
+
+  uint64_t overwritten_notification_slots() const {
+    return notifier_ ? notifier_->overwritten_slots() : 0;
+  }
+
+  uint64_t incomplete_notification_slots() const {
+    return notifier_ ? notifier_->incomplete_slots() : 0;
+  }
+
+  uint64_t notification_timeouts() const {
+    return notifier_ ? notifier_->listen_timeouts() : 0;
+  }
+
   bool Publish(LoanedMessage<T>&& loaned) {
     if (!loaned.Valid() || !notifier_ || !loaned.BelongsTo(segment_)) {
       loaned.Release();
@@ -332,59 +349,19 @@ class ShmLoanChannel {
     if (!notifier_ || !segment_) {
       return LoanedReadGuard<T>{};
     }
-    constexpr uint32_t kMaxNonBlockingDrain = 256;
-    uint32_t nonblocking_drains = 0;
-
-    const uint64_t start_ns = Time::MonoTime().ToNanosecond();
-    const uint64_t deadline_ns =
-        timeout_ms > 0
-            ? start_ns + static_cast<uint64_t>(timeout_ms) * 1000000ULL
-            : start_ns;
-
-    while (true) {
-      int rem_ms = 0;
-      if (timeout_ms > 0) {
-        const uint64_t now_ns = Time::MonoTime().ToNanosecond();
-        if (now_ns >= deadline_ns) {
-          return LoanedReadGuard<T>{};
-        }
-        rem_ms = static_cast<int>((deadline_ns - now_ns + 999999ULL) / 1000000ULL);
-        if (rem_ms <= 0) {
-          rem_ms = 1;
-        }
-      }
-
-      ReadableInfo info;
-      if (!notifier_->ListenForChannel(channel_id_, rem_ms, spin_us, &info)) {
-        return LoanedReadGuard<T>{};
-      }
-      // One poll budget per Take, including filtered/stale notifications.
-      spin_us = 0;
-      if (info.channel_id() != channel_id_) {
-        if (timeout_ms <= 0 && ++nonblocking_drains >= kMaxNonBlockingDrain) {
-          return LoanedReadGuard<T>{};
-        }
-        continue;
-      }
-
+    FutexNotifier::ListenBudget budget(timeout_ms, spin_us);
+    ReadableInfo info;
+    while (notifier_->ListenWithBudget(channel_id_, budget, &info)) {
+      if (info.channel_id() != channel_id_) continue;
       ReadableBlock rb{};
       rb.index = info.block_index();
       rb.expected_generation = info.block_generation();
-      if (!segment_->AcquireBlockToRead(&rb)) {
-        if (timeout_ms <= 0 && ++nonblocking_drains >= kMaxNonBlockingDrain) {
-          return LoanedReadGuard<T>{};
-        }
-        continue;
-      }
+      if (!segment_->AcquireBlockToRead(&rb)) continue;
 
       LoanedReadGuard<T> guard(segment_, rb);
-      if (guard.Valid()) {
-        return guard;
-      }
-      if (timeout_ms <= 0) {
-        return LoanedReadGuard<T>{};
-      }
+      if (guard.Valid()) return guard;
     }
+    return {};
   }
 
   uint64_t channel_id() const { return channel_id_; }

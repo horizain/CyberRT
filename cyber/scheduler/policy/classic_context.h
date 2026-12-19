@@ -50,7 +50,13 @@ using LOCK_QUEUE = std::array<base::AtomicRWLock, MAX_PRIO>;
 using RQ_LOCK_GROUP = std::unordered_map<std::string, LOCK_QUEUE>;
 
 using GRP_WQ_MUTEX = std::unordered_map<std::string, MutexWrapper>;
-using GRP_WQ_CV = std::unordered_map<std::string, CvWrapper>;
+struct GroupCv : CvWrapper {
+  // Snapshot before scanning. Changes and waiter registration are serialized
+  // by the corresponding group mutex.
+  std::atomic<uint64_t> generation{0};
+  int waiters = 0;
+};
+using GRP_WQ_CV = std::unordered_map<std::string, GroupCv>;
 using NOTIFY_GRP = std::unordered_map<std::string, int>;
 
 class ClassicContext : public ProcessorContext {
@@ -61,6 +67,7 @@ class ClassicContext : public ProcessorContext {
   std::shared_ptr<CRoutine> NextRoutine() override;
   void Wait() override;
   void Shutdown() override;
+  void OnSleep() override;
 
   static void Enqueue(const std::shared_ptr<CRoutine> &cr);
   static void Notify(const std::string &group_name);
@@ -73,29 +80,32 @@ class ClassicContext : public ProcessorContext {
   alignas(CACHELINE_SIZE) static NOTIFY_GRP notify_grp_;
 
  private:
+  struct QueueState {
+    std::atomic<uint32_t> mask{0};
+    std::array<std::atomic<size_t>, MAX_PRIO> next{};
+  };
   struct GroupTables {
     LOCK_QUEUE *locks = nullptr;
     MULTI_PRIO_QUEUE *croutines = nullptr;
-    std::atomic<uint32_t> *prio_mask = nullptr;
+    QueueState *state = nullptr;
   };
 
   void InitGroup(const std::string &group_name);
   static GroupTables GetGroupTables(const std::string &group_name);
 
   static std::shared_mutex group_table_mutex_;
-  static std::unordered_map<std::string, std::atomic<uint32_t>> prio_mask_grp_;
+  static std::unordered_map<std::string, QueueState> queue_states_;
 
   int *notify_cnt_ = nullptr;
-  bool need_sleep_ = false;
+  uint64_t scan_generation_ = 0;
+  bool scanned_ = false;
+  bool relay_timer_ = false;
 
   MULTI_PRIO_QUEUE *multi_pri_rq_ = nullptr;
   LOCK_QUEUE *lq_ = nullptr;
   MutexWrapper *mtx_wrapper_ = nullptr;
-  CvWrapper *cw_ = nullptr;
-  std::atomic<uint32_t> *prio_mask_ = nullptr;
-
-  // Kept for ABI layout compatibility.
-  std::string current_grp;
+  GroupCv *cw_ = nullptr;
+  QueueState *state_ = nullptr;
 };
 
 }  // namespace scheduler

@@ -129,15 +129,19 @@ TEST(AsyncLoggerTest, SetLoggerToGlog) {
   google::SetLogDestination(google::ERROR, "");
   google::SetLogDestination(google::WARNING, "");
   google::SetLogDestination(google::FATAL, "");
-  // glog's SetLogger takes ownership of the logger.
-  AsyncLogger* logger = new AsyncLogger(google::base::GetLogger(google::INFO));
-  google::base::SetLogger(FLAGS_minloglevel, logger);
-  logger->Start();
-  ALOG_MODULE("AsyncLoggerTest2", INFO) << "test set async logger to glog";
-  ALOG_MODULE("AsyncLoggerTest2", WARN) << "test set async logger to glog";
-  ALOG_MODULE("AsyncLoggerTest2", ERROR) << "test set async logger to glog";
-  logger->Stop();
-  logger = nullptr;
+  // Follow InitLogger/StopLogger: restore the original destination before
+  // destroying the wrapper. glog 0.4 does not delete the replacement.
+  {
+    auto* previous = google::base::GetLogger(FLAGS_minloglevel);
+    AsyncLogger logger(previous);
+    google::base::SetLogger(FLAGS_minloglevel, &logger);
+    logger.Start();
+    ALOG_MODULE("AsyncLoggerTest2", INFO) << "test set async logger to glog";
+    ALOG_MODULE("AsyncLoggerTest2", WARN) << "test set async logger to glog";
+    ALOG_MODULE("AsyncLoggerTest2", ERROR) << "test set async logger to glog";
+    logger.Stop();
+    google::base::SetLogger(FLAGS_minloglevel, previous);
+  }
   google::ShutdownGoogleLogging();
 }
 

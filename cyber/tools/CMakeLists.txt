@@ -74,14 +74,16 @@ file(RENAME ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service.py $
 install(TARGETS cyber_monitor cyber_recorder
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(FILES
-  ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/cyber_channel
-  ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_launch/cyber_launch
-  ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node
-  ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service
-  PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-  DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
+install(PROGRAMS cyber_launch/cyber_launch.py
+        DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME cyber_launch)
+if(CYBER_BUILD_PYTHON)
+  install(PROGRAMS
+    ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_channel/cyber_channel
+    ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_node/cyber_node
+    ${CMAKE_BINARY_DIR}/bin/cyber/tools/cyber_service/cyber_service
+    DESTINATION ${CMAKE_INSTALL_BINDIR}
+  )
+endif()
 install(FILES
   ${CMAKE_BINARY_DIR}/cyber_tools_auto_complete.bash
   PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE

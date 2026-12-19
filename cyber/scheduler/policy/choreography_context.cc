@@ -16,10 +16,7 @@
 
 #include "cyber/scheduler/policy/choreography_context.h"
 
-#include <limits>
-#include <unordered_map>
-#include <utility>
-#include <vector>
+#include <algorithm>
 
 #include "cyber/common/types.h"
 
@@ -30,55 +27,52 @@ namespace scheduler {
 using apollo::cyber::base::ReadLockGuard;
 using apollo::cyber::base::WriteLockGuard;
 
-using apollo::cyber::croutine::RoutineState;
-
 std::shared_ptr<CRoutine> ChoreographyContext::NextRoutine() {
   if (cyber_unlikely(stop_.load(std::memory_order_acquire))) {
     return nullptr;
   }
 
+  // One processor owns this context. Only notifications arriving after the
+  // start of this scan require another pass before parking.
+  observed_ = generation_.load(std::memory_order_acquire);
+  BeginScan();
   ReadLockGuard<AtomicRWLock> lock(rq_lk_);
-  for (const auto& entry : cr_queue_) {
-    const auto& cr = entry.second;
-    if (!cr->Acquire()) {
-      continue;
-    }
-
-    if (cr->UpdateState() == RoutineState::READY) {
+  for (auto& [priority, queue] : cr_queue_) {
+    if (auto cr = PickReady(queue.routines, queue.next)) {
       return cr;
     }
-    cr->Release();
   }
   return nullptr;
 }
 
 bool ChoreographyContext::Enqueue(const std::shared_ptr<CRoutine>& cr) {
-  WriteLockGuard<AtomicRWLock> lock(rq_lk_);
-  cr_queue_.emplace(cr->priority(), cr);
+  {
+    WriteLockGuard<AtomicRWLock> lock(rq_lk_);
+    cr_queue_[cr->priority()].routines.emplace_back(cr);
+  }
+  Notify();
   return true;
 }
 
 void ChoreographyContext::Notify() {
   {
     std::lock_guard<std::mutex> lk(mtx_wq_);
-    if (notify < std::numeric_limits<int>::max()) {
-      ++notify;
-    }
+    generation_.fetch_add(1, std::memory_order_release);
+    if (!waiting_) return;
+    waiting_ = false;
   }
   cv_wq_.notify_one();
 }
 
 void ChoreographyContext::Wait() {
   std::unique_lock<std::mutex> lk(mtx_wq_);
-  cv_wq_.wait_for(lk, std::chrono::milliseconds(1000), [&]() {
-    return stop_.load(std::memory_order_acquire) || notify > 0;
+  waiting_ = true;
+  cv_wq_.wait_until(lk, WaitDeadline(), [&] {
+    return IsStopped() ||
+           generation_.load(std::memory_order_relaxed) != observed_;
   });
-  if (stop_.load(std::memory_order_acquire)) {
-    return;
-  }
-  if (notify > 0) {
-    --notify;
-  }
+  waiting_ = false;
+  observed_ = generation_.load(std::memory_order_relaxed);
 }
 
 void ChoreographyContext::Shutdown() {
@@ -90,22 +84,35 @@ void ChoreographyContext::Shutdown() {
 }
 
 bool ChoreographyContext::RemoveCRoutine(uint64_t crid) {
-  WriteLockGuard<AtomicRWLock> lock(rq_lk_);
-  for (auto it = cr_queue_.begin(); it != cr_queue_.end();) {
-    auto cr = it->second;
-    if (cr->id() == crid) {
-      cr->Stop();
-      while (!cr->Acquire()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        AINFO_EVERY(1000) << "waiting for task " << cr->name() << " completion";
+  std::shared_ptr<CRoutine> target;
+  {
+    WriteLockGuard<AtomicRWLock> lock(rq_lk_);
+    for (auto it = cr_queue_.begin(); it != cr_queue_.end(); ++it) {
+      auto& queue = it->second;
+      auto& routines = queue.routines;
+      auto pos =
+          std::find_if(routines.begin(), routines.end(),
+                       [crid](const auto& cr) { return cr->id() == crid; });
+      if (pos == routines.end()) continue;
+      target = *pos;
+      target->Stop();
+      if (static_cast<size_t>(pos - routines.begin()) < queue.next) {
+        --queue.next;
       }
-      it = cr_queue_.erase(it);
-      cr->Release();
-      return true;
+      routines.erase(pos);
+      if (queue.next >= routines.size()) queue.next = 0;
+      if (routines.empty()) cr_queue_.erase(it);
+      break;
     }
-    ++it;
   }
-  return false;
+  if (!target) return false;
+  // The running routine can enqueue on this same context before it yields.
+  while (!target->Acquire()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    AINFO_EVERY(1000) << "waiting for task " << target->name() << " completion";
+  }
+  target->Release();
+  return true;
 }
 }  // namespace scheduler
 }  // namespace cyber

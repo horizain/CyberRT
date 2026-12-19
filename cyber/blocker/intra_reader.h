@@ -75,14 +75,25 @@ IntraReader<MessageT>::~IntraReader() {
 
 template <typename MessageT>
 bool IntraReader<MessageT>::Init() {
-  if (this->init_.exchange(true)) {
+  bool already_initialized = false;
+  if (!this->CheckIntraReaderDelivery(&already_initialized)) {
+    AERROR << "Delivery policy is not supported by blocker IntraReader on "
+              "channel '"
+           << this->role_attr_.channel_name() << "'";
+    return false;
+  }
+  if (already_initialized) {
     return true;
   }
-  return BlockerManager::Instance()->Subscribe<MessageT>(
+  const bool subscribed = BlockerManager::Instance()->Subscribe<MessageT>(
       this->role_attr_.channel_name(), this->role_attr_.qos_profile().depth(),
       this->role_attr_.node_name(),
       std::bind(&IntraReader<MessageT>::OnMessage, this,
                 std::placeholders::_1));
+  if (!subscribed) {
+    this->init_.store(false, std::memory_order_release);
+  }
+  return subscribed;
 }
 
 template <typename MessageT>

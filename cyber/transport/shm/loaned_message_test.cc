@@ -113,6 +113,9 @@ TEST(LoanedMessageTest, PrefaultRespectsBudgetAndPreservesLiveLoans) {
   const std::string name = "/cyber_prefault_" + std::to_string(::getpid());
   const auto bytes = ShmConf(sizeof(SmallPodFrame)).managed_shm_size();
   ShmLoanChannel<SmallPodFrame> writer(id), reader(id);
+  EXPECT_FALSE(reader.Take(1));
+  EXPECT_EQ(reader.notification_timeouts(), 0u);
+  EXPECT_EQ(reader.notification_overflow_events(), 0u);
   EXPECT_FALSE(writer.InitPrefaulted(bytes - 1, name));
   ASSERT_TRUE(writer.InitPrefaulted(bytes, name));
   EXPECT_FALSE(writer.InitPrefaulted(bytes, name));
@@ -127,7 +130,13 @@ TEST(LoanedMessageTest, PrefaultRespectsBudgetAndPreservesLiveLoans) {
   ASSERT_TRUE(received);
   EXPECT_EQ(received->seq, 42u);
   EXPECT_FALSE(reader.TakeWithSpin(0, UINT32_MAX));
+  EXPECT_EQ(reader.notification_timeouts(), 0u);
   EXPECT_FALSE(reader.TakeWithSpin(1, UINT32_MAX));
+  EXPECT_EQ(reader.notification_timeouts(), 1u);
+  EXPECT_FALSE(reader.Take(0));
+  EXPECT_EQ(reader.notification_timeouts(), 1u);
+  EXPECT_FALSE(reader.Take(1));
+  EXPECT_EQ(reader.notification_timeouts(), 2u);
   EXPECT_EQ(reader.stale_notification_drops(), 0u);
   shm_unlink(name.c_str());
 }
@@ -241,6 +250,68 @@ struct ScopedLoanShmCleanup {
   }
 };
 
+TEST(LoanedMessageTest, SharedNotifierRetainsControlFrameAtWraparound) {
+  const auto ch = 0x5631314C4F410000ULL ^ static_cast<uint64_t>(getpid());
+  const auto name = "/cyber_loan_ring_" + std::to_string(getpid());
+  ShmLoanChannel<SmallPodFrame> tx(ch), rx(ch), noise(ch + 1);
+  ASSERT_TRUE(tx.Init(name) && rx.Init(name) && noise.Init(name));
+  shm_unlink(name.c_str());
+  auto send = [](auto& channel, uint64_t seq) {
+    auto b = channel.TryLoan(5000);
+    if (!b.Valid()) return false;
+    b->seq = seq;
+    return channel.Publish(std::move(b));
+  };
+  constexpr uint32_t n = FutexNotifier::kBufLength;
+  uint64_t overwritten = 0;
+  uint64_t overflows = 0;
+  for (auto count : {n - 1, n, n + 1, 2 * n}) {
+    for (uint32_t i = 0; i + 2 < count; ++i) ASSERT_TRUE(send(noise, i));
+    ASSERT_TRUE(send(tx, count));
+    ASSERT_TRUE(send(noise, count));
+    EXPECT_EQ(rx.notification_overflow_events(), overflows);
+    auto b = rx.Take(50);
+    ASSERT_TRUE(b.Valid());
+    EXPECT_EQ(b->seq, count);
+    EXPECT_FALSE(rx.Take(0));
+    if (count > n) {
+      overwritten += count - n;
+      ++overflows;
+    }
+    EXPECT_EQ(rx.overwritten_notification_slots(), overwritten);
+    EXPECT_EQ(rx.notification_overflow_events(), overflows);
+    EXPECT_EQ(rx.notification_timeouts(), 0u);
+    EXPECT_EQ(rx.incomplete_notification_slots(), 0u);
+    EXPECT_EQ(rx.stale_notification_drops(), 0u);
+  }
+}
+
+TEST(LoanedMessageTest, NonBlockingTakeDrainsStalePrefixWithinRetainedRing) {
+  const auto ch = 0x5631314C4F418000ULL ^ static_cast<uint64_t>(getpid());
+  const auto name = "/cyber_loan_stale_" + std::to_string(getpid());
+  ShmLoanChannel<SmallPodFrame> tx(ch), rx(ch);
+  ASSERT_TRUE(tx.Init(name) && rx.Init(name));
+  shm_unlink(name.c_str());
+  constexpr uint32_t n = FutexNotifier::kBufLength;
+  const auto blocks = ShmConf(sizeof(SmallPodFrame)).block_num();
+  ASSERT_LT(blocks, n);
+  for (uint32_t i = 0; i < n + 7; ++i) {
+    auto b = tx.TryLoan(5000);
+    ASSERT_TRUE(b);
+    b->seq = i;
+    ASSERT_TRUE(tx.Publish(std::move(b)));
+  }
+  // Seven notifications fell off the ring. The retained prefix refers to
+  // recycled blocks, but the first live frame is available in this poll.
+  auto first = rx.TakeWithSpin(0, UINT32_MAX);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->seq, n + 7 - blocks);
+  EXPECT_EQ(rx.overwritten_notification_slots(), 7u);
+  EXPECT_EQ(rx.notification_overflow_events(), 1u);
+  EXPECT_EQ(rx.notification_timeouts(), 0u);
+  EXPECT_EQ(rx.stale_notification_drops(), n - blocks);
+}
+
 TEST(LoanedMessageTest, RingWraparoundAbaNotificationRejectedByGeneration) {
   const uint64_t ch_id =
       0x5631314142410001ULL ^ static_cast<uint64_t>(::getpid());
@@ -297,6 +368,8 @@ TEST(LoanedMessageTest, RingWraparoundAbaNotificationRejectedByGeneration) {
   EXPECT_FALSE(sub.Take(0).Valid());
 
   EXPECT_EQ(sub.stale_notification_drops(), 8u);
+  EXPECT_EQ(sub.notification_overflow_events(), 0u);
+  EXPECT_EQ(sub.notification_timeouts(), 0u);
   ASSERT_EQ(received_seqs.size(), 32u);
   for (size_t i = 0; i < received_seqs.size(); ++i) {
     EXPECT_EQ(received_seqs[i], 8u + i)

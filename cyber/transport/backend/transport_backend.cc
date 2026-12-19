@@ -29,6 +29,7 @@
 #include <utility>
 
 #include "cyber/common/log.h"
+#include "cyber/transport/backend/rx_thread.h"
 
 extern "C" CYBER_TRANSPORT_EXPORT uint64_t
 cyber_allocate_transport_backend_id() noexcept {
@@ -147,6 +148,73 @@ struct HybridTransportRouter::ScopedChannelEntry {
   size_t recent_bytes = 0;
   uint32_t recent_max_depth = 0;
 };
+
+namespace {
+using RxThreadQuery = bool (*)(ITransportBackend*, const char*, int, int);
+using RxConfigMatch = bool (*)(ITransportBackend*, const char*);
+
+// dlsym(handle, ...) also searches dependencies. A capability exported by
+// a dependency belongs to a different backend type, even at the same ABI.
+void* OptionalPluginSymbol(void* handle, CreateBackendFn factory,
+                           const char* name) {
+  void* sym = ::dlsym(handle, name);
+  Dl_info plugin{}, def{};
+  if (!sym || !::dladdr(reinterpret_cast<void*>(factory), &plugin) ||
+      !::dladdr(sym, &def) || plugin.dli_fbase != def.dli_fbase) {
+    return nullptr;
+  }
+  return sym;
+}
+
+// Keep the optional function and dlopen lease with this exact instance.
+// A later reload of a plugin with the same name cannot lend it capabilities.
+struct PluginOwner {
+  DestroyBackendFn destroy;
+  std::shared_ptr<void> handle;
+  ITransportBackend* instance;
+  RxThreadQuery query;
+  RxConfigMatch matches;
+  void operator()(ITransportBackend* backend) {
+    if (destroy) {
+      destroy(backend);
+    } else {
+      delete backend;
+    }
+    handle.reset();
+  }
+};
+
+bool RequestsRxThread(const std::string& config) {
+  for (const auto& field : SplitChar(config, ';')) {
+    if (TrimCopy(field).starts_with("rx_thread")) return true;
+  }
+  return false;
+}
+}  // namespace
+
+bool InitTransportBackend(const TransportBackendPtr& backend,
+                          const std::string& config) {
+  if (!backend || config.find('\0') != std::string::npos) return false;
+  if (RequestsRxThread(config)) {
+    const auto* owner = std::get_deleter<PluginOwner>(backend);
+    if (!owner || owner->instance != backend.get() || !owner->query ||
+        !owner->matches) {
+      AERROR << "Backend " << backend->Name() << " does not support rx_thread";
+      return false;
+    }
+  }
+  return backend->Init(config);
+}
+
+bool RxThreadApplied(const TransportBackendPtr& backend,
+                     const std::string& channel, ThreadSettings expected) {
+  const auto* owner = std::get_deleter<PluginOwner>(backend);
+  return backend && expected.Enabled() && expected.Valid() &&
+         channel.find('\0') == std::string::npos && owner &&
+         owner->instance == backend.get() && owner->query &&
+         owner->query(backend.get(), channel.c_str(), expected.cpu,
+                      expected.fifo_priority);
+}
 
 bool LocalTransportBackend::Init(const std::string& /*config*/) {
   std::lock_guard<std::mutex> lk(mtx_);
@@ -477,18 +545,12 @@ bool TransportRegistry::LoadPlugin(const std::string& so_path,
     return false;
   }
 
+  auto query = reinterpret_cast<RxThreadQuery>(OptionalPluginSymbol(
+      raw_handle, create_fn, "cyber_transport_rx_thread_applied_v1"));
+  auto matches = reinterpret_cast<RxConfigMatch>(OptionalPluginSymbol(
+      raw_handle, create_fn, "cyber_transport_rx_config_matches_v1"));
   TransportBackendPtr backend(
-      raw, [destroy_fn, lib_handle = std::move(lib_handle)](
-               ITransportBackend* p) mutable {
-        if (p != nullptr) {
-          if (destroy_fn) {
-            destroy_fn(p);
-          } else {
-            delete p;
-          }
-        }
-        lib_handle.reset();
-      });
+      raw, PluginOwner{destroy_fn, std::move(lib_handle), raw, query, matches});
 
   const std::string name = backend->Name();
   if (name.empty()) {
@@ -762,14 +824,25 @@ bool HybridTransportRouter::LoadFromEnvLocked() {
       if (registry_ &&
           registry_->LoadPlugin(so_path, &loaded_name,
                                 /*allow_existing=*/true, &already_loaded)) {
+        auto backend = registry_->GetBackend(loaded_name);
+        bool ok = false;
         if (!already_loaded) {
-          auto backend = registry_->GetBackend(loaded_name);
-          if (backend && !backend->Init(init_cfg)) {
-            AERROR << "Failed to initialize transport plugin '" << loaded_name
-                   << "' with config '" << init_cfg << "'; unregistering";
-            registry_->UnregisterBackend(loaded_name);
-            all_ok = false;
+          ok = InitTransportBackend(backend, init_cfg);
+        } else if (backend) {
+          // An RX callback may reload configuration while Shutdown is
+          // joining that thread. Never call Init on an existing backend.
+          const auto* owner = std::get_deleter<PluginOwner>(backend);
+          if (owner && owner->instance == backend.get() && owner->matches) {
+            ok = owner->matches(backend.get(), init_cfg.c_str());
+          } else {
+            ok = !RequestsRxThread(init_cfg);
           }
+        }
+        if (!ok) {
+          AERROR << "Cannot apply configuration for transport plugin '"
+                 << loaded_name << "'";
+          if (!already_loaded) registry_->UnregisterBackend(loaded_name);
+          all_ok = false;
         }
       } else {
         all_ok = false;

@@ -20,8 +20,10 @@
 // without internal build paths.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -29,7 +31,9 @@
 #include "cyber/cyber.h"
 #include "cyber/data/message_synchronizer.h"
 #include "cyber/message/external_memory_handle.h"
+#include "cyber/message/raw_message.h"
 #include "cyber/node/lifecycle_node.h"
+#include "cyber/node/reader.h"
 #include "cyber/proto/role_attributes.pb.h"
 #include "cyber/record/mcap_reader.h"
 #include "cyber/record/mcap_writer.h"
@@ -37,6 +41,7 @@
 #include "cyber/statistics/metrics_exporter.h"
 #include "cyber/sysmo/watchdog.h"
 #include "cyber/time/clock_sync.h"
+#include "cyber/transport/backend/rx_thread.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/backend/transport_qos.h"
 #include "cyber/transport/security/security_policy.h"
@@ -120,6 +125,40 @@ int main() {
     return 5;
   }
   transport::HybridTransportRouter::Global()->SetDefaultBackend("local");
+
+  // Exercise the public Reader template against the installed shared object.
+  // The local backend has no configurable native receiving thread.
+  {
+    auto options = transport::DeliveryOptions::ReaderDefaults();
+    options.mode = transport::DeliveryMode::kDedicated;
+    options.auto_queue_age = false;
+    options.trace_timing = true;
+    options.stats = std::make_shared<transport::DeliveryStats>();
+    attr.set_channel_name("/smoke/reader");
+    attr.mutable_qos_profile()->set_depth(1);
+    std::promise<bool> received;
+    auto ready = received.get_future();
+    Reader<message::RawMessage> input(
+        attr, [&](const std::shared_ptr<message::RawMessage>& sample) {
+          const auto timing = transport::SubscriptionDelivery::CurrentTiming();
+          received.set_value(sample && sample->message == "ping" &&
+                             timing.ingress_ns > 0 &&
+                             timing.parsed_ns >= timing.ingress_ns);
+        });
+    auto* router = transport::HybridTransportRouter::Global();
+    const bool ok = input.SetDeliveryOptions(options) && input.Init() &&
+                    router->Publish(attr.channel_name(), "ping", 4, {}) &&
+                    ready.wait_for(std::chrono::seconds(5)) ==
+                        std::future_status::ready &&
+                    ready.get();
+    input.Shutdown();
+    if (!ok || options.stats->raw_handoffs != 1 ||
+        options.stats->raw_handoff_bytes != 4 ||
+        transport::RxThreadApplied(backend, attr.channel_name(), {0, 0})) {
+      std::cerr << "Installed dedicated Reader failed\n";
+      return 11;
+    }
+  }
 
   LifecycleNode lc("downstream_smoke_node", backend, /*auto_start=*/false);
   if (!lc.Configure() || !lc.Activate() ||

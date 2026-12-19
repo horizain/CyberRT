@@ -14,7 +14,10 @@
  * limitations under the License.
  *****************************************************************************/
 
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -55,6 +58,7 @@
 #include "cyber/parameter/parameter_client.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/shm/futex_notifier.h"
 
 namespace {
 
@@ -129,6 +133,7 @@ struct CliOptions {
 void PrintUsage(std::ostream& os) {
   os << "CyberRT V11 Zero-DDS Diagnostic & Parameter Control CLI\n\n"
      << "Usage:\n"
+     << "  cyber_v11_ctl [--json] shm check  (read-only notifier preflight)\n"
      << "  cyber_v11_ctl [options] node list\n"
      << "  cyber_v11_ctl [options] node info <node_name>\n"
      << "  cyber_v11_ctl [options] param list <node_name>\n"
@@ -465,6 +470,60 @@ std::string JsonEscape(const std::string& s) {
   }
   out.push_back('"');
   return out;
+}
+
+// Do not initialize CyberRT here. Creating a missing notifier would change
+// the result of the check and hide the deployment's actual starting state.
+int CheckShm(bool json) {
+  using Notifier = apollo::cyber::transport::FutexNotifier;
+  const auto version = Notifier::ConfiguredVersion();
+  const auto name = Notifier::DefaultShmName();
+  if (!Notifier::ValidConfiguration(name, version)) {
+    std::cerr << "Invalid CYBER_FUTEX_NOTIFIER_VERSION or reserved SHM name\n";
+    return kExitUsageError;
+  }
+  std::string status = "absent";
+  const int fd = shm_open(name.c_str(), O_RDONLY | O_CLOEXEC, 0);
+  if (fd >= 0) {
+    struct stat st {};
+    uint32_t header[2]{};
+    const bool matches =
+        fstat(fd, &st) == 0 &&
+        st.st_size == static_cast<off_t>(Notifier::ShmSize(version)) &&
+        pread(fd, header, sizeof(header), 0) == sizeof(header) &&
+        header[0] == Notifier::kMagic && header[1] == version;
+    close(fd);
+    status = matches ? "compatible" : "incompatible";
+  } else if (errno != ENOENT) {
+    status = "unreadable";
+  }
+
+  // Separate custom namespaces may legitimately run different protocols.
+  std::string conflict;
+  if (name == Notifier::VersionedShmName(version)) {
+    const auto other = Notifier::VersionedShmName(
+        version == Notifier::kVersion ? Notifier::kLegacyVersion
+                                      : Notifier::kVersion);
+    const int sibling = shm_open(other.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    if (sibling >= 0 || errno != ENOENT) conflict = other;
+    if (sibling >= 0) close(sibling);
+  }
+  const bool ok = conflict.empty() &&
+                  (status == "absent" || status == "compatible");
+  if (json) {
+    std::cout << "{\"name\":" << JsonEscape(name) << ",\"version\":" << version
+              << ",\"status\":" << JsonEscape(status)
+              << ",\"other_protocol\":" << JsonEscape(conflict)
+              << ",\"ok\":" << (ok ? "true" : "false") << "}\n";
+  } else {
+    std::cout << name << " v" << version << " " << status << "\n";
+  }
+  if (!conflict.empty()) {
+    std::cerr << "Another protocol object may be active or stale: " << conflict
+              << ". Check all endpoints before starting. For v3 migration set "
+                 "CYBER_FUTEX_NOTIFIER_VERSION=3 on upgraded processes.\n";
+  }
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
 std::string FormatDoubleJson(double v) {
@@ -1747,6 +1806,11 @@ int main(int argc, char** argv) {
     std::cerr << "Error: --timeout-ms must be >= 1 for '" << cmd << " " << sub
               << "'\n";
     return kExitUsageError;
+  }
+
+  if (cmd == "shm" && sub == "check") {
+    if (opts.positional.size() != 2) return kExitUsageError;
+    return CheckShm(opts.json_output);
   }
 
   // Validate command structure & typed arguments BEFORE spinning up runtime.

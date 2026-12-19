@@ -357,7 +357,14 @@ TEST_F(MixedWorkloadIsolationTest, OneToFourFanOutDelivery) {
 
   auto writer = std::make_shared<Writer<message::RawMessage>>(
       MakeAttr("fan_pub", "/fanout/stream"));
+  EXPECT_FALSE(writer->PrepareLoan(1024));
   ASSERT_TRUE(writer->Init());
+  EXPECT_FALSE(writer->PrepareLoan(0));
+  // Returning an unpublished sample must neither leak the pool nor send a
+  // warm-up frame to the four readers (exact counts checked below).
+  for (int i = 0; i < 70; ++i) {
+    ASSERT_EQ(writer->PrepareLoan(1024), writer->SupportsZeroCopyLoan());
+  }
 
   for (int i = 0; i < kNumMsgs; ++i) {
     auto buf = writer->LoanRaw(1024);

@@ -64,6 +64,9 @@ class CRoutine {
   // It is caller's responsibility to check if state_ is valid before calling
   // SetUpdateFlag().
   void SetUpdateFlag();
+  bool HasPendingUpdate() const {
+    return !updated_.test(std::memory_order_acquire);
+  }
 
   // acquire && release should be called before Resume
   // when work-steal like mechanism used
@@ -111,8 +114,10 @@ class CRoutine {
 #endif
 
   std::string name_;
-  std::chrono::steady_clock::time_point wake_time_ =
-      std::chrono::steady_clock::now();
+  // Queue scanners may read the deadline without owning the stack. The
+  // SLEEP state publishes it, and a later sleep may replace it concurrently.
+  std::atomic<std::chrono::steady_clock::time_point> wake_time_{
+      std::chrono::steady_clock::now()};
 
   RoutineFunc func_;
   std::atomic<RoutineState> state_;
@@ -172,7 +177,7 @@ inline RoutineState CRoutine::state() const {
 }
 
 inline std::chrono::steady_clock::time_point CRoutine::wake_time() const {
-  return wake_time_;
+  return wake_time_.load(std::memory_order_relaxed);
 }
 
 inline void CRoutine::Wake() { set_state(RoutineState::READY); }
@@ -180,7 +185,8 @@ inline void CRoutine::Wake() { set_state(RoutineState::READY); }
 inline void CRoutine::HangUp() { CRoutine::Yield(RoutineState::DATA_WAIT); }
 
 inline void CRoutine::Sleep(const Duration &sleep_duration) {
-  wake_time_ = std::chrono::steady_clock::now() + sleep_duration;
+  wake_time_.store(std::chrono::steady_clock::now() + sleep_duration,
+                   std::memory_order_relaxed);
   CRoutine::Yield(RoutineState::SLEEP);
 }
 
@@ -201,13 +207,13 @@ inline void CRoutine::set_processor_id(int processor_id) {
 inline RoutineState CRoutine::UpdateState() {
   // Synchronous Event Mechanism
   if (state() == RoutineState::SLEEP &&
-      std::chrono::steady_clock::now() > wake_time_) {
+      std::chrono::steady_clock::now() >= wake_time()) {
     set_state(RoutineState::READY);
     return state();
   }
 
   // Asynchronous Event Mechanism
-  if (!updated_.test_and_set(std::memory_order_acq_rel)) {
+  if (HasPendingUpdate() && !updated_.test_and_set(std::memory_order_acq_rel)) {
     const auto state = this->state();
     if (state == RoutineState::DATA_WAIT || state == RoutineState::IO_WAIT) {
       set_state(RoutineState::READY);

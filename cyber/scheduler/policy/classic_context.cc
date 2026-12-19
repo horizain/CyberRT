@@ -16,6 +16,7 @@
 
 #include "cyber/scheduler/policy/classic_context.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace apollo {
@@ -26,7 +27,6 @@ using apollo::cyber::base::AtomicRWLock;
 using apollo::cyber::base::ReadLockGuard;
 using apollo::cyber::base::WriteLockGuard;
 using apollo::cyber::croutine::CRoutine;
-using apollo::cyber::croutine::RoutineState;
 
 alignas(CACHELINE_SIZE) GRP_WQ_MUTEX ClassicContext::mtx_wq_;
 alignas(CACHELINE_SIZE) GRP_WQ_CV ClassicContext::cv_wq_;
@@ -34,8 +34,8 @@ alignas(CACHELINE_SIZE) RQ_LOCK_GROUP ClassicContext::rq_locks_;
 alignas(CACHELINE_SIZE) CR_GROUP ClassicContext::cr_group_;
 alignas(CACHELINE_SIZE) NOTIFY_GRP ClassicContext::notify_grp_;
 std::shared_mutex ClassicContext::group_table_mutex_;
-std::unordered_map<std::string, std::atomic<uint32_t>>
-    ClassicContext::prio_mask_grp_;
+std::unordered_map<std::string, ClassicContext::QueueState>
+    ClassicContext::queue_states_;
 
 ClassicContext::ClassicContext() { InitGroup(DEFAULT_GROUP_NAME); }
 
@@ -51,7 +51,7 @@ void ClassicContext::InitGroup(const std::string& group_name) {
     mtx_wrapper_ = &mtx_wq_.try_emplace(group_name).first->second;
     cw_ = &cv_wq_.try_emplace(group_name).first->second;
     notify_cnt_ = &notify_grp_.try_emplace(group_name, 0).first->second;
-    prio_mask_ = &prio_mask_grp_.try_emplace(group_name, 0U).first->second;
+    state_ = &queue_states_.try_emplace(group_name).first->second;
   }
 }
 
@@ -61,16 +61,16 @@ ClassicContext::GroupTables ClassicContext::GetGroupTables(
     std::shared_lock<std::shared_mutex> lk(group_table_mutex_);
     auto locks_it = rq_locks_.find(group_name);
     auto cr_it = cr_group_.find(group_name);
-    auto mask_it = prio_mask_grp_.find(group_name);
+    auto state_it = queue_states_.find(group_name);
     if (locks_it != rq_locks_.end() && cr_it != cr_group_.end() &&
-        mask_it != prio_mask_grp_.end()) {
-      return {&locks_it->second, &cr_it->second, &mask_it->second};
+        state_it != queue_states_.end()) {
+      return {&locks_it->second, &cr_it->second, &state_it->second};
     }
   }
   std::unique_lock<std::shared_mutex> lk(group_table_mutex_);
   return {&rq_locks_.try_emplace(group_name).first->second,
           &cr_group_.try_emplace(group_name).first->second,
-          &prio_mask_grp_.try_emplace(group_name, 0U).first->second};
+          &queue_states_.try_emplace(group_name).first->second};
 }
 
 void ClassicContext::Enqueue(const std::shared_ptr<CRoutine>& cr) {
@@ -82,9 +82,12 @@ void ClassicContext::Enqueue(const std::shared_ptr<CRoutine>& cr) {
     prio = MAX_PRIO - 1;
     cr->set_priority(prio);
   }
-  WriteLockGuard<AtomicRWLock> lk(tables.locks->at(prio));
-  tables.croutines->at(prio).emplace_back(cr);
-  tables.prio_mask->fetch_or(1U << prio, std::memory_order_release);
+  {
+    WriteLockGuard<AtomicRWLock> lk(tables.locks->at(prio));
+    tables.croutines->at(prio).emplace_back(cr);
+    tables.state->mask.fetch_or(1U << prio, std::memory_order_release);
+  }
+  Notify(cr->group_name());
 }
 
 std::shared_ptr<CRoutine> ClassicContext::NextRoutine() {
@@ -92,46 +95,92 @@ std::shared_ptr<CRoutine> ClassicContext::NextRoutine() {
     return nullptr;
   }
 
-  uint32_t mask = prio_mask_->load(std::memory_order_acquire);
+  scan_generation_ = cw_->generation.load(std::memory_order_acquire);
+  BeginScan();
+  uint32_t mask = state_->mask.load(std::memory_order_acquire);
   while (mask != 0U) {
     const int i = 31 - __builtin_clz(mask);
     mask &= ~(1U << i);
     if (cyber_unlikely(i >= static_cast<int>(MAX_PRIO))) {
       continue;
     }
-    ReadLockGuard<AtomicRWLock> lk(lq_->at(i));
-    for (auto& cr : multi_pri_rq_->at(i)) {
-      if (!cr->Acquire()) {
-        continue;
+    std::shared_ptr<CRoutine> ready;
+    {
+      ReadLockGuard<AtomicRWLock> lk(lq_->at(i));
+      const auto& queue = multi_pri_rq_->at(i);
+      const auto size = queue.size();
+      if (size == 0) continue;
+      // Reserve different starting positions for concurrent workers. Fix up
+      // a skip or wrap only if nobody else has advanced the cursor since.
+      auto& cursor = state_->next[i];
+      const auto ticket =
+          size == 1 ? 0 : cursor.fetch_add(1, std::memory_order_relaxed);
+      auto next = ticket < size ? ticket : ticket % size;
+      ready = PickReady(queue, next);
+      if (size > 1 && ticket + 1 != next) {
+        auto expected = ticket + 1;
+        cursor.compare_exchange_strong(expected, next,
+                                       std::memory_order_relaxed);
       }
-
-      if (cr->UpdateState() == RoutineState::READY) {
-        return cr;
-      }
-
-      cr->Release();
+      if (!ready) continue;
     }
+    // A timed waiter taking other work may be the only worker that saw a
+    // pending timer. Hand it off only when actually leaving to run work.
+    if (relay_timer_) {
+      relay_timer_ = false;
+      OnSleep();
+    }
+    return ready;
   }
 
+  scanned_ = true;
   return nullptr;
 }
 
 void ClassicContext::Wait() {
   std::unique_lock<std::mutex> lk(mtx_wrapper_->Mutex());
-  cw_->Cv().wait_for(lk, std::chrono::milliseconds(1000),
-                     [&]() { return stop_.load() || *notify_cnt_ > 0; });
-  if (stop_.load()) {
-    return;
+  if (stop_.load()) return;
+
+  // A completed scan covers the entire previous burst. A notification during
+  // the scan must still force a retry, even if a peer has consumed its count.
+  // A standalone Wait (without a scan) still consumes one notification.
+  const auto generation = cw_->generation.load(std::memory_order_relaxed);
+  if (scanned_) {
+    scanned_ = false;
+    *notify_cnt_ = 0;
+    if (generation != scan_generation_) {
+      relay_timer_ = cw_->waiters > 0 && next_wake_ != Clock::time_point::max();
+      return;
+    }
   }
-  if (*notify_cnt_ > 0) {
-    (*notify_cnt_)--;
+  ++cw_->waiters;
+  const bool notified = cw_->Cv().wait_until(lk, WaitDeadline(), [&] {
+    return stop_.load() || *notify_cnt_ > 0 ||
+           cw_->generation.load(std::memory_order_relaxed) != generation;
+  });
+  --cw_->waiters;
+  relay_timer_ = cw_->waiters > 0 && next_wake_ != Clock::time_point::max() &&
+                 (notified || multiple_sleepers_);
+  if (!stop_.load() && *notify_cnt_ > 0) --*notify_cnt_;
+}
+
+void ClassicContext::OnSleep() {
+  // Publish after Release. A concurrent scan may have skipped the acquired
+  // routine, and a parked worker may still be waiting on a later deadline.
+  {
+    std::lock_guard<std::mutex> lk(mtx_wrapper_->Mutex());
+    cw_->generation.fetch_add(1, std::memory_order_release);
+    if (!cw_->waiters) return;
   }
+  cw_->Cv().notify_one();
 }
 
 void ClassicContext::Shutdown() {
   {
     std::lock_guard<std::mutex> lk(mtx_wrapper_->Mutex());
     stop_.store(true);
+    // A departing worker may have been the only one timing a sleeper.
+    cw_->generation.fetch_add(1, std::memory_order_release);
   }
   cw_->Cv().notify_all();
 }
@@ -144,7 +193,7 @@ void ClassicContext::Notify(const std::string& group_name) {
   struct NotifyCacheEntry {
     std::string group_name;
     MutexWrapper* mtx = nullptr;
-    CvWrapper* cw = nullptr;
+    GroupCv* cw = nullptr;
     int* cnt = nullptr;
   };
   constexpr size_t kTlsCacheSlots = 4;
@@ -155,7 +204,7 @@ void ClassicContext::Notify(const std::string& group_name) {
   thread_local NotifyCache tls_cache;
 
   MutexWrapper* mtx = nullptr;
-  CvWrapper* cw = nullptr;
+  GroupCv* cw = nullptr;
   int* cnt = nullptr;
   for (size_t i = 0; i < kTlsCacheSlots; ++i) {
     if (tls_cache.slots[i].cnt != nullptr &&
@@ -194,9 +243,11 @@ void ClassicContext::Notify(const std::string& group_name) {
   }
   {
     std::lock_guard<std::mutex> lk(mtx->Mutex());
+    cw->generation.fetch_add(1, std::memory_order_release);
     if (*cnt < std::numeric_limits<int>::max()) {
       ++(*cnt);
     }
+    if (*cnt > cw->waiters) return;
   }
   cw->Cv().notify_one();
 }
@@ -209,26 +260,33 @@ bool ClassicContext::RemoveCRoutine(const std::shared_ptr<CRoutine>& cr) {
   }
   auto crid = cr->id();
   auto tables = GetGroupTables(grp);
-  WriteLockGuard<AtomicRWLock> lk(tables.locks->at(prio));
-  auto& croutine_queue = tables.croutines->at(prio);
-  for (auto it = croutine_queue.begin(); it != croutine_queue.end(); ++it) {
-    if ((*it)->id() == crid) {
-      auto target = *it;
-      target->Stop();
-      while (!target->Acquire()) {
-        std::this_thread::sleep_for(std::chrono::microseconds(1));
-        AINFO_EVERY(1000) << "waiting for task " << target->name()
-                          << " completion";
-      }
-      croutine_queue.erase(it);
-      if (croutine_queue.empty()) {
-        tables.prio_mask->fetch_and(~(1U << prio), std::memory_order_release);
-      }
-      target->Release();
-      return true;
+  std::shared_ptr<CRoutine> target;
+  {
+    WriteLockGuard<AtomicRWLock> lk(tables.locks->at(prio));
+    auto& queue = tables.croutines->at(prio);
+    auto it =
+        std::find_if(queue.begin(), queue.end(),
+                     [crid](const auto& task) { return task->id() == crid; });
+    if (it == queue.end()) return false;
+    target = *it;
+    target->Stop();
+    auto& cursor = tables.state->next[prio];
+    auto next = cursor.load(std::memory_order_relaxed);
+    if (static_cast<size_t>(it - queue.begin()) < next) --next;
+    queue.erase(it);
+    cursor.store(next < queue.size() ? next : 0, std::memory_order_relaxed);
+    if (queue.empty()) {
+      tables.state->mask.fetch_and(~(1U << prio), std::memory_order_release);
     }
   }
-  return false;
+  // An executing task may enqueue a peer before yielding. Never wait for
+  // its stack while holding the queue lock needed by that enqueue.
+  while (!target->Acquire()) {
+    std::this_thread::sleep_for(std::chrono::microseconds(1));
+    AINFO_EVERY(1000) << "waiting for task " << target->name() << " completion";
+  }
+  target->Release();
+  return true;
 }
 
 }  // namespace scheduler

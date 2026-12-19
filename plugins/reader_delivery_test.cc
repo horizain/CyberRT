@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include "cyber/blocker/blocker_manager.h"
+#include "cyber/blocker/intra_reader.h"
 #include "cyber/common/global_data.h"
 #include "cyber/component/component.h"
 #include "cyber/cyber.h"
@@ -254,6 +256,68 @@ TEST_F(ReaderDeliveryTest, InvalidOptionsRejectedByReaderNodeAndDelivery) {
       invalid, [](const void*, size_t, const MessageInfo&) {});
   EXPECT_EQ(delivery, nullptr);
   EXPECT_EQ(calls.load(), 0);
+}
+
+TEST_F(ReaderDeliveryTest,
+       DirectIntraReaderRejectsUnsupportedDeliveryBeforeSubscribe) {
+  const auto channel = UniqueChannel("intra_policy");
+  const auto attr = MakeAttr(UniqueName("intra"), channel);
+  auto manager = blocker::BlockerManager::Instance();
+  int calls = 0;
+  blocker::IntraReader<RawMessage> direct(
+      attr, [&](const std::shared_ptr<RawMessage>&) { ++calls; });
+  // Exercise the inherited setter and virtual Init through the same public
+  // interface a caller can use without going through NodeChannelImpl.
+  Reader<RawMessage>& reader = direct;
+  auto dedicated = DeliveryOptions::ReaderDefaults();
+  dedicated.mode = DeliveryMode::kDedicated;
+  auto pinned = dedicated;
+  pinned.worker_thread.cpu = 0;
+  auto traced = DeliveryOptions::ReaderDefaults();
+  traced.trace_timing = true;
+  auto traced_inline = DeliveryOptions{};
+  traced_inline.trace_timing = true;
+  for (const auto& policy : {dedicated, pinned, traced, traced_inline}) {
+    SCOPED_TRACE(static_cast<int>(policy.mode));
+    ASSERT_TRUE(reader.SetDeliveryOptions(policy));
+    EXPECT_FALSE(reader.Init());
+    EXPECT_FALSE(reader.Init());
+    EXPECT_FALSE(reader.IsInit());
+    EXPECT_EQ(manager->GetBlocker<RawMessage>(channel), nullptr);
+  }
+
+  for (const auto& policy :
+       {DeliveryOptions::ReaderDefaults(), DeliveryOptions{}}) {
+    ASSERT_TRUE(reader.SetDeliveryOptions(policy));
+    ASSERT_TRUE(reader.Init());
+    ASSERT_TRUE(reader.Init());
+    EXPECT_FALSE(reader.SetDeliveryOptions(dedicated));
+    const int before = calls;
+    ASSERT_TRUE(manager->Publish<RawMessage>(channel, RawMessage("ok")));
+    EXPECT_EQ(calls, before + 1);
+    reader.Shutdown();
+    ASSERT_TRUE(manager->Publish<RawMessage>(channel, RawMessage("stopped")));
+    EXPECT_EQ(calls, before + 1);
+  }
+}
+
+TEST_F(ReaderDeliveryTest, FailedIntraSubscriptionDoesNotOwnAnotherReaderSlot) {
+  const auto channel = UniqueChannel("intra_duplicate");
+  const auto attr = MakeAttr(UniqueName("same_node"), channel);
+  int calls = 0;
+  blocker::IntraReader<RawMessage> first(
+      attr, [&](const std::shared_ptr<RawMessage>&) { ++calls; });
+  blocker::IntraReader<RawMessage> second(attr, nullptr);
+  ASSERT_TRUE(first.Init());
+  EXPECT_FALSE(second.Init());
+  EXPECT_FALSE(second.IsInit());
+  EXPECT_FALSE(second.Init());
+  second.Shutdown();
+  ASSERT_TRUE(blocker::BlockerManager::Instance()->Publish<RawMessage>(
+      channel, RawMessage("first")));
+  EXPECT_EQ(calls, 1);
+  first.Shutdown();
+  ASSERT_TRUE(second.Init());
 }
 
 TEST_F(ReaderDeliveryTest, NonPluginPathRejectsDeliveryOptIn) {
@@ -638,6 +702,78 @@ TEST_F(ReaderDeliveryTest, WriterTimestampAndReaderStatsWithLifespan) {
   sub_guard.id = 0;
   writer->Shutdown();
   reader->Shutdown();
+}
+
+TEST_F(ReaderDeliveryTest,
+       DedicatedDefaultQueueAgeRespectsHistoryAndDurability) {
+  struct Case {
+    proto::QosDurabilityPolicy durability;
+    proto::QosHistoryPolicy history;
+    bool expires;
+  };
+  constexpr Case cases[] = {
+      {proto::DURABILITY_VOLATILE, proto::HISTORY_KEEP_LAST, true},
+      {proto::DURABILITY_VOLATILE, proto::HISTORY_KEEP_ALL, false},
+      {proto::DURABILITY_TRANSIENT_LOCAL, proto::HISTORY_KEEP_LAST, false},
+      {proto::DURABILITY_TRANSIENT_LOCAL, proto::HISTORY_KEEP_ALL, false},
+  };
+  auto* router = HybridTransportRouter::Global();
+  for (const auto& test : cases) {
+    SCOPED_TRACE(::testing::Message() << "durability=" << test.durability
+                                      << " history=" << test.history);
+    const auto channel = UniqueChannel("dedicated_age");
+    auto config = MakeReaderConfig(channel);
+    config.qos_profile.set_durability(test.durability);
+    config.qos_profile.set_history(test.history);
+    config.delivery.mode = DeliveryMode::kDedicated;
+    ASSERT_TRUE(config.delivery.auto_queue_age);
+    ASSERT_EQ(config.delivery.max_queue_age_ms, 0u);
+    auto stats = std::make_shared<DeliveryStats>();
+    config.delivery.stats = stats;
+
+    BlockGate gate;
+    bool released = false;
+    std::vector<std::string> seen;
+    auto node = CreateNode(UniqueName("dedicated_age_sub"));
+    ASSERT_NE(node, nullptr);
+    auto reader = node->CreateReader<RawMessage>(
+        config, [&](const std::shared_ptr<RawMessage>& msg) {
+          seen.push_back(msg->message);
+          if (msg->message == "hold") {
+            gate.MarkEntered();
+            released = gate.WaitReleased();
+          }
+        });
+    ASSERT_NE(reader, nullptr);
+    GateReleaser unblock{&gate};
+    ASSERT_TRUE(router->Publish(channel, "hold", 4, MessageInfo{}));
+    ASSERT_TRUE(gate.WaitEntered());
+    ASSERT_TRUE(router->Publish(channel, "queued", 6, MessageInfo{}));
+    ASSERT_EQ(stats->pending.load(), 1u);
+    // Age the second sample in the actual dedicated queue, without a source
+    // timestamp or lifespan. Wait for accounting even on the drop path.
+    std::this_thread::sleep_for(std::chrono::milliseconds(125));
+    gate.Release();
+    ASSERT_TRUE(WaitUntil(
+        [&] { return stats->delivered.load() + stats->expired.load() == 2u; }));
+    reader->Shutdown();
+    EXPECT_TRUE(released);
+    EXPECT_GE(stats->max_queue_ns.load(), 100'000'000ULL);
+    EXPECT_EQ(stats->received.load(), 2u);
+    EXPECT_EQ(stats->expired.load(), test.expires ? 1u : 0u);
+    EXPECT_EQ(stats->delivered.load(), test.expires ? 1u : 2u);
+    EXPECT_EQ(stats->pending.load(), 0u);
+    EXPECT_EQ(stats->overflow.load(), 0u);
+    EXPECT_EQ(stats->cancelled.load(), 0u);
+    EXPECT_EQ(stats->invalid_time.load(), 0u);
+    ASSERT_EQ(seen.size(), test.expires ? 1u : 2u);
+    EXPECT_EQ(seen.front(), "hold");
+    if (!test.expires) EXPECT_EQ(seen.back(), "queued");
+    reader->Observe();
+    auto latest = reader->GetLatestObserved();
+    ASSERT_NE(latest, nullptr);
+    EXPECT_EQ(latest->message, test.expires ? "hold" : "queued");
+  }
 }
 
 TEST_F(ReaderDeliveryTest, ExpiredRouterMessageDroppedBeforeReaderCallback) {
@@ -1449,6 +1585,333 @@ TEST_F(ReaderDeliveryTest, DefaultReaderQueueAcceptsBurstWithoutOverflow) {
   }
   writer->Shutdown();
   reader->Shutdown();
+}
+
+TEST_F(ReaderDeliveryTest, AutoRawHandoffPreservesBlockerAndRetainedMessages) {
+  const auto channel = UniqueChannel("raw_history");
+  auto* router = HybridTransportRouter::Global();
+  auto config = MakeReaderConfig(channel, 1, 1);
+  ASSERT_EQ(config.delivery.mode, DeliveryMode::kAuto);
+  EXPECT_FALSE(config.delivery.trace_timing);
+  config.delivery.auto_queue_age = false;
+  auto stats = std::make_shared<DeliveryStats>();
+  config.delivery.stats = stats;
+  std::mutex mutex;
+  std::shared_ptr<RawMessage> callback_msg;
+  auto node = CreateNode(UniqueName("raw_history_sub"));
+  ASSERT_NE(node, nullptr);
+  auto reader = node->CreateReader<RawMessage>(
+      config, [&](const std::shared_ptr<RawMessage>& msg) {
+        std::lock_guard<std::mutex> lock(mutex);
+        callback_msg = msg;
+      });
+  ASSERT_NE(reader, nullptr);
+  ASSERT_EQ(reader->ActiveBackendName(), "local");
+
+  // A callback-free kAuto subscriber on the same channel falls back to inline.
+  Reader<RawMessage> observer(MakeAttr(UniqueName("raw_observer"), channel));
+  auto observe_opts = config.delivery;
+  observe_opts.stats = std::make_shared<DeliveryStats>();
+  ASSERT_TRUE(observer.SetDeliveryOptions(observe_opts));
+  ASSERT_TRUE(observer.Init());
+
+  std::shared_ptr<RawMessage> retained;
+  const std::string binary("\0A\xff\0", 4);
+  uint64_t bytes = 0;
+  constexpr size_t kFrames = 16;
+  // Depth one evicts each old sample. Only the first stays pinned by us.
+  for (size_t i = 0; i < kFrames; ++i) {
+    SCOPED_TRACE(i);
+    const auto fill = static_cast<char>('a' + i);
+    const std::string payload =
+        binary + std::string(i % 2 ? 37 : 8192, fill) + binary;
+    bytes += payload.size();
+    ASSERT_TRUE(router->Publish(channel, payload.data(), payload.size(),
+                                MessageInfo{}));
+    ASSERT_TRUE(WaitUntil([&] {
+      return stats->delivered.load() == i + 1 &&
+             observe_opts.stats->delivered.load() == i + 1;
+    }));
+    if (i == 1) {
+      // The first callback still owns its sample. A second parse/copy by
+      // Reader would already have released the original delivery buffer.
+      EXPECT_EQ(stats->raw_buffer_reuses.load(), 0u);
+    }
+    reader->Observe();
+    auto observed = reader->GetLatestObserved();
+    ASSERT_NE(observed, nullptr);
+    EXPECT_EQ(reader->GetOldestObserved(), observed);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      ASSERT_EQ(callback_msg, observed);
+      EXPECT_FALSE(callback_msg.owner_before(observed));
+      EXPECT_FALSE(observed.owner_before(callback_msg));
+      if (i == 0) {
+        retained = callback_msg;
+      }
+      callback_msg.reset();
+    }
+    ASSERT_EQ(observed->message, payload);
+    EXPECT_EQ(observed->timestamp, 0u);
+    observed->message[1] = 'Z';
+    observed->timestamp = i + 1;
+    observer.Observe();
+    auto other = observer.GetLatestObserved();
+    ASSERT_NE(other, nullptr);
+    EXPECT_NE(other, observed);
+    EXPECT_EQ(other->message, payload);
+    EXPECT_EQ(other->timestamp, 0u);
+  }
+  observer.Shutdown();
+  EXPECT_EQ(observe_opts.stats->raw_handoffs.load(), 0u);
+  EXPECT_EQ(observe_opts.stats->raw_handoff_bytes.load(), 0u);
+  reader->Shutdown();
+  reader.reset();
+  node.reset();
+  EXPECT_EQ(stats->raw_handoffs.load(), kFrames);
+  EXPECT_EQ(stats->raw_handoff_bytes.load(), bytes);
+  EXPECT_GT(stats->raw_buffer_reuses.load(), 0u);
+  ASSERT_NE(retained, nullptr);
+  EXPECT_EQ(retained->message,
+            std::string("\0Z\xff\0", 4) + std::string(8192, 'a') + binary);
+  EXPECT_EQ(retained->timestamp, 1u);
+  retained->message.append(binary);
+  EXPECT_EQ(retained->message.size(), 8192 + 3 * binary.size());
+}
+
+struct RawReceipt {
+  std::shared_ptr<RawMessage> msg;
+  int64_t entered_ns = SteadyNowNs();
+  transport::DeliveryTiming timing = SubscriptionDelivery::CurrentTiming();
+  int64_t ingress_ns = SubscriptionDelivery::CurrentIngressNs();
+  std::thread::id worker = std::this_thread::get_id();
+};
+
+void ExpectUntraced(const transport::DeliveryTiming& timing) {
+  EXPECT_EQ(timing.ingress_ns, 0);
+  EXPECT_EQ(timing.copied_ns, 0);
+  EXPECT_EQ(timing.enqueued_ns, 0);
+  EXPECT_EQ(timing.dequeued_ns, 0);
+  EXPECT_EQ(timing.parsed_ns, 0);
+}
+
+TEST_F(ReaderDeliveryTest, DedicatedRawHandoffsIsolateWorkersBuffersAndTiming) {
+  const auto channel = UniqueChannel("raw_dedicated");
+  auto* router = HybridTransportRouter::Global();
+  DeliveryOptions opts;
+  opts.mode = DeliveryMode::kDedicated;
+  opts.trace_timing = true;
+  auto slow_stats = std::make_shared<DeliveryStats>();
+  opts.stats = slow_stats;
+  BlockGate gate;
+  bool released = false;
+  std::vector<RawReceipt> slow, fast;
+  Reader<RawMessage> slow_reader(MakeAttr(UniqueName("raw_slow"), channel),
+                                 [&](const std::shared_ptr<RawMessage>& msg) {
+                                   slow.push_back({msg});
+                                   if (slow.size() == 1) {
+                                     gate.MarkEntered();
+                                     released = gate.WaitReleased();
+                                   }
+                                 });
+  ASSERT_TRUE(slow_reader.SetDeliveryOptions(opts));
+  ASSERT_TRUE(slow_reader.Init());
+  opts.trace_timing = false;
+  auto fast_stats = std::make_shared<DeliveryStats>();
+  opts.stats = fast_stats;
+  Reader<RawMessage> fast_reader(
+      MakeAttr(UniqueName("raw_fast"), channel),
+      [&](const std::shared_ptr<RawMessage>& msg) { fast.push_back({msg}); });
+  ASSERT_TRUE(fast_reader.SetDeliveryOptions(opts));
+  ASSERT_TRUE(fast_reader.Init());
+  GateReleaser releaser{&gate};
+
+  const std::string first("one\0", 4);
+  const std::string second = std::string(4096, 'x') + std::string("\0y\0", 3);
+  std::string source = second;
+  ASSERT_TRUE(
+      router->Publish(channel, first.data(), first.size(), MessageInfo{}));
+  ASSERT_TRUE(gate.WaitEntered());
+  const int64_t before = SteadyNowNs();
+  ASSERT_TRUE(
+      router->Publish(channel, source.data(), source.size(), MessageInfo{}));
+  const int64_t submitted = SteadyNowNs();
+  ASSERT_TRUE(WaitUntil([&] { return fast_stats->delivered.load() == 2; }));
+  // The second slow callback cannot run until after the source is overwritten.
+  std::memset(source.data(), 0x55, source.size());
+  EXPECT_EQ(slow_stats->pending.load(), 1u);
+  EXPECT_EQ(slow_stats->raw_handoffs.load(), 1u);
+  EXPECT_EQ(slow_stats->raw_handoff_bytes.load(), first.size());
+  const int64_t release = SteadyNowNs();
+  gate.Release();
+  ASSERT_TRUE(WaitUntil([&] { return slow_stats->delivered.load() == 2; }));
+  slow_reader.Shutdown();
+  fast_reader.Shutdown();
+
+  ASSERT_TRUE(released);
+  ASSERT_EQ(slow.size(), 2u);
+  ASSERT_EQ(fast.size(), 2u);
+  EXPECT_NE(slow[0].worker, fast[0].worker);
+  for (const auto* receipts : {&slow, &fast}) {
+    EXPECT_NE(receipts->front().worker, std::this_thread::get_id());
+    EXPECT_EQ(receipts->front().worker, receipts->back().worker);
+    ASSERT_NE(receipts->front().msg, nullptr);
+    ASSERT_NE(receipts->back().msg, nullptr);
+    EXPECT_EQ(receipts->front().msg->message, first);
+    EXPECT_EQ(receipts->back().msg->message, second);
+  }
+  for (const auto& stats : {slow_stats, fast_stats}) {
+    EXPECT_EQ(stats->raw_handoffs.load(), 2u);
+    EXPECT_EQ(stats->raw_handoff_bytes.load(), first.size() + second.size());
+  }
+  EXPECT_NE(slow[1].msg, fast[1].msg);
+  slow[1].msg->message.assign("changed");
+  EXPECT_EQ(fast[1].msg->message, second);
+  EXPECT_EQ(slow[0].msg->message, first);
+
+  const auto& timing = slow[1].timing;
+  EXPECT_EQ(timing.ingress_ns, slow[1].ingress_ns);
+  EXPECT_LE(before, timing.ingress_ns);
+  EXPECT_LE(timing.ingress_ns, timing.copied_ns);
+  EXPECT_LE(timing.copied_ns, timing.enqueued_ns);
+  EXPECT_LE(timing.enqueued_ns, submitted);
+  EXPECT_LE(release, timing.dequeued_ns);
+  EXPECT_LE(timing.dequeued_ns, timing.parsed_ns);
+  EXPECT_LE(timing.parsed_ns, slow[1].entered_ns);
+  ExpectUntraced(fast[0].timing);
+  ExpectUntraced(fast[1].timing);
+}
+
+TEST_F(ReaderDeliveryTest, InvalidRawFramesNeverReachBlockerOrCountAsHandoffs) {
+  auto* router = HybridTransportRouter::Global();
+  for (const auto mode : {DeliveryMode::kAuto, DeliveryMode::kInline}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const auto channel = UniqueChannel("raw_invalid");
+    DeliveryOptions opts;
+    opts.mode = mode;
+    opts.auto_queue_age = false;
+    opts.max_bytes = 4;
+    auto stats = std::make_shared<DeliveryStats>();
+    opts.stats = stats;
+    std::vector<RawReceipt> receipts;
+    Reader<RawMessage> reader(MakeAttr(UniqueName("raw_invalid_sub"), channel),
+                              [&](const std::shared_ptr<RawMessage>& msg) {
+                                receipts.push_back({msg});
+                              });
+    ASSERT_TRUE(reader.SetDeliveryOptions(opts));
+    ASSERT_TRUE(reader.Init());
+    ASSERT_TRUE(router->Publish(channel, nullptr, 1, MessageInfo{}));
+    ASSERT_TRUE(router->Publish(channel, nullptr, 0, MessageInfo{}));
+    ASSERT_TRUE(router->Publish(channel, "", 0, MessageInfo{}));
+    if (mode == DeliveryMode::kAuto) {
+      ASSERT_TRUE(router->Publish(channel, "large", 5, MessageInfo{}));
+    }
+    // A valid FIFO sentinel makes rejected frames observable without a sleep.
+    const std::string valid("\0a\0b", 4);
+    std::string source = valid;
+    ASSERT_TRUE(
+        router->Publish(channel, source.data(), source.size(), MessageInfo{}));
+    ASSERT_TRUE(WaitUntil([&] {
+      reader.Observe();
+      auto latest = reader.GetLatestObserved();
+      return latest && latest->message == valid;
+    }));
+    reader.Shutdown();
+    std::memset(source.data(), 0, source.size());
+    reader.Observe();
+    ASSERT_EQ(receipts.size(), 1u);
+    ASSERT_NE(receipts.front().msg, nullptr);
+    EXPECT_EQ(receipts.front().msg->message, valid);
+    EXPECT_EQ(reader.GetLatestObserved(), receipts.front().msg);
+    EXPECT_EQ(reader.GetOldestObserved(), receipts.front().msg);
+    // Both zero-length frames reach the Reader parser, which rejects them.
+    // Only the nonzero size with a null address is cancelled at ingress.
+    EXPECT_EQ(stats->received.load(), mode == DeliveryMode::kAuto ? 5u : 4u);
+    EXPECT_EQ(stats->cancelled.load(), 1u);
+    EXPECT_EQ(stats->delivered.load(), 3u);
+    EXPECT_EQ(stats->pending.load(), 0u);
+    EXPECT_EQ(stats->exceptions.load(), 0u);
+    if (mode == DeliveryMode::kInline) {
+      EXPECT_EQ(receipts.front().worker, std::this_thread::get_id());
+      EXPECT_EQ(stats->raw_handoffs.load(), 0u);
+      EXPECT_EQ(stats->raw_handoff_bytes.load(), 0u);
+    } else {
+      EXPECT_EQ(stats->oversize.load(), 1u);
+      EXPECT_EQ(stats->raw_handoffs.load(), 1u);
+      EXPECT_EQ(stats->raw_handoff_bytes.load(), valid.size());
+    }
+  }
+}
+
+// A distinct serialized type must still run its parser. Bound the parse stamp
+// with events inside ParseFromArray and Enqueue, even on a coarse clock.
+struct ParseProbe : RawMessage {
+  bool ParseFromArray(const void* data, int size) {
+    const bool ok = RawMessage::ParseFromArray(data, size);
+    parser_done_ns = SteadyNowNs();
+    return ok;
+  }
+  int64_t parser_done_ns = 0;
+  int64_t blocker_entry_ns = 0;
+};
+
+class ParseProbeReader final : public Reader<ParseProbe> {
+ public:
+  using Reader<ParseProbe>::Reader;
+  void Enqueue(const std::shared_ptr<ParseProbe>& msg) override {
+    msg->blocker_entry_ns = SteadyNowNs();
+    Reader<ParseProbe>::Enqueue(msg);
+  }
+};
+
+TEST_F(ReaderDeliveryTest, TraceMarksSuccessfulParseBeforeBlockerPublication) {
+  auto* router = HybridTransportRouter::Global();
+  for (const auto mode : {DeliveryMode::kAuto, DeliveryMode::kInline}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const auto channel = UniqueChannel("trace_parse");
+    DeliveryOptions opts;
+    opts.mode = mode;
+    opts.auto_queue_age = false;
+    opts.trace_timing = true;
+    // On the inline path trace_timing alone must enable instrumentation.
+    if (mode == DeliveryMode::kAuto) {
+      opts.stats = std::make_shared<DeliveryStats>();
+    }
+    std::shared_ptr<ParseProbe> received;
+    transport::DeliveryTiming timing;
+    ParseProbeReader reader(MakeAttr(UniqueName("trace_parse_sub"), channel),
+                            [&](const std::shared_ptr<ParseProbe>& msg) {
+                              timing = SubscriptionDelivery::CurrentTiming();
+                              received = msg;
+                            });
+    ASSERT_TRUE(reader.SetDeliveryOptions(opts));
+    ASSERT_TRUE(reader.Init());
+    const auto before = SteadyNowNs();
+    ASSERT_TRUE(router->Publish(channel, "a\0b", 3, MessageInfo{}));
+    if (opts.stats) {
+      ASSERT_TRUE(WaitUntil([&] { return opts.stats->delivered.load() == 1; }));
+      EXPECT_EQ(opts.stats->raw_handoffs.load(), 0u);
+      EXPECT_EQ(opts.stats->raw_handoff_bytes.load(), 0u);
+    }
+    reader.Shutdown();
+    ASSERT_NE(received, nullptr);
+    EXPECT_EQ(received->message, std::string("a\0b", 3));
+    EXPECT_LE(before, timing.ingress_ns);
+    EXPECT_LE(timing.ingress_ns, received->parser_done_ns);
+    EXPECT_LE(received->parser_done_ns, timing.parsed_ns);
+    EXPECT_LE(timing.parsed_ns, received->blocker_entry_ns);
+    if (mode == DeliveryMode::kInline) {
+      EXPECT_EQ(timing.copied_ns, 0);
+      EXPECT_EQ(timing.enqueued_ns, 0);
+      EXPECT_EQ(timing.dequeued_ns, 0);
+    } else {
+      EXPECT_LE(timing.ingress_ns, timing.copied_ns);
+      EXPECT_LE(timing.copied_ns, timing.enqueued_ns);
+      EXPECT_LE(timing.enqueued_ns, timing.dequeued_ns);
+      EXPECT_LE(timing.dequeued_ns, received->parser_done_ns);
+    }
+    ExpectUntraced(SubscriptionDelivery::CurrentTiming());
+  }
 }
 
 }  // namespace

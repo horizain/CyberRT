@@ -31,7 +31,7 @@ namespace apollo {
 namespace cyber {
 namespace scheduler {
 
-using apollo::cyber::common::GlobalData;
+using apollo::cyber::croutine::RoutineState;
 
 Processor::Processor() { running_.store(true); }
 
@@ -42,17 +42,32 @@ void Processor::Run() {
   AINFO << "processor_tid: " << tid_;
   snap_shot_->processor_id.store(tid_);
 
+  bool yielded_sleep = false;
   while (cyber_likely(running_.load())) {
     if (cyber_likely(context_ != nullptr)) {
       auto croutine = context_->NextRoutine();
       if (croutine) {
+        // An idle scan arms our own deadline. Only wake a peer if we are
+        // about to run more work instead of waiting for the sleeper.
+        if (yielded_sleep) context_->OnSleep();
         snap_shot_->execute_start_time.store(cyber::Time::Now().ToNanosecond());
         snap_shot_->routine_name = croutine->name();
-        croutine->Resume();
+        const auto state = croutine->Resume();
         croutine->Release();
+        // A peer may have consumed a notification while this routine was
+        // acquired. Check the flag after Release to close that window.
+        yielded_sleep = state == RoutineState::SLEEP;
+        if ((state == RoutineState::DATA_WAIT ||
+             state == RoutineState::IO_WAIT) &&
+            croutine->HasPendingUpdate()) {
+          context_->OnSleep();
+        }
       } else {
+        yielded_sleep = false;
         snap_shot_->execute_start_time.store(0);
         context_->Wait();
+        // Scheduler::Shutdown stops contexts before joining their processors.
+        if (context_->IsStopped()) break;
       }
     } else {
       std::unique_lock<std::mutex> lk(mtx_ctx_);

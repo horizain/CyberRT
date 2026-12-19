@@ -14,10 +14,15 @@
  * limitations under the License.
  *****************************************************************************/
 
+#include <pthread.h>
 #include <sched.h>
 
 #include <atomic>
 #include <chrono>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -258,6 +263,305 @@ TEST(RtTimerGroupTest, InvalidArgsRestartAndSelfStop) {
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   EXPECT_EQ(self_hits.load(std::memory_order_acquire), 2);
   self_group.Stop();
+}
+
+namespace {
+using namespace std::chrono_literals;
+
+void CheckRestartAfterExit(void (*exit_worker)()) {
+  std::promise<void> exited, resumed;
+  int hits = 0;
+  RtTimer timer(1000, [&] {
+    if (++hits == 1) {
+      exited.set_value_at_thread_exit();
+      exit_worker();
+    }
+    timer.Stop();
+    resumed.set_value();
+  });
+  ASSERT_TRUE(timer.Start());
+  ASSERT_EQ(exited.get_future().wait_for(2s), std::future_status::ready);
+  ASSERT_TRUE(timer.Start());
+  EXPECT_EQ(resumed.get_future().wait_for(1s), std::future_status::ready);
+  timer.Stop();
+  EXPECT_EQ(hits, 2);
+}
+
+template <class Timer>
+void CheckConcurrentRestart(Timer& timer, std::promise<void>& release,
+                            std::future<void>& entered, std::atomic<int>& hits) {
+  ASSERT_TRUE(timer.Start());
+  if (entered.wait_for(2s) != std::future_status::ready) {
+    release.set_value();
+    timer.Stop();
+    FAIL() << "Missing initial callback";
+  }
+  auto first = std::async(std::launch::async, [&] { timer.Stop(); });
+  // Before Stop takes the lock Start remains idempotent. Wait for the
+  // observable rejection instead of guessing when the stopper ran.
+  const auto until = std::chrono::steady_clock::now() + 500ms;
+  bool rejected = false;
+  do {
+    if (!timer.Start()) {
+      rejected = true;
+      break;
+    }
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < until);
+  EXPECT_TRUE(rejected);
+  auto second = std::async(std::launch::async, [&] { timer.Stop(); });
+  EXPECT_EQ(first.wait_for(5ms), std::future_status::timeout);
+  EXPECT_EQ(second.wait_for(5ms), std::future_status::timeout);
+  EXPECT_FALSE(timer.Start());
+  EXPECT_EQ(hits.load(), 1);
+  release.set_value();
+  first.get();
+  second.get();
+  EXPECT_EQ(hits.load(), 1);
+  ASSERT_TRUE(timer.Start());
+  for (int i = 0; i < 500 && hits.load() < 2; ++i) {
+    std::this_thread::sleep_for(1ms);
+  }
+  timer.Stop();
+  EXPECT_GE(hits.load(), 2);
+}
+}  // namespace
+
+TEST(RtTimerTest, StopJoinRejectsOverlapAndAllowsCallbackStop) {
+  std::promise<void> entered, release;
+  auto ready = entered.get_future();
+  auto gate = release.get_future();
+  std::atomic<int> hits{0};
+  RtTimer timer(1000, [&] {
+    if (++hits == 1) {
+      entered.set_value();
+      gate.wait();
+      timer.Stop();
+      EXPECT_FALSE(timer.Start());
+    }
+  });
+  CheckConcurrentRestart(timer, release, ready, hits);
+}
+
+TEST(RtTimerGroupTest, StopJoinRejectsOverlapAndAllowsCallbackStop) {
+  std::promise<void> entered, release;
+  auto ready = entered.get_future();
+  auto gate = release.get_future();
+  std::atomic<int> hits{0};
+  RtTimerGroup group;
+  const auto id = group.AddTimer(1000, [&] {
+    if (++hits == 1) {
+      entered.set_value();
+      gate.wait();
+      group.Stop();
+      EXPECT_FALSE(group.Start());
+    }
+  });
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  CheckConcurrentRestart(group, release, ready, hits);
+}
+
+TEST(RtTimerTest, RestartInsideSelfStopIsRejectedWithoutSelfJoin) {
+  std::promise<bool> single, multiple;
+  RtTimer timer(1000, [&] {
+    timer.Stop();
+    single.set_value(timer.Start());
+  });
+  ASSERT_TRUE(timer.Start());
+  auto timer_result = single.get_future();
+  ASSERT_EQ(timer_result.wait_for(1s), std::future_status::ready);
+  EXPECT_FALSE(timer_result.get());
+  timer.Stop();
+
+  RtTimerGroup group;
+  group.AddTimer(1000, [&] {
+    group.Stop();
+    multiple.set_value(group.Start());
+  });
+  ASSERT_TRUE(group.Start());
+  auto group_result = multiple.get_future();
+  ASSERT_EQ(group_result.wait_for(1s), std::future_status::ready);
+  EXPECT_FALSE(group_result.get());
+  group.Stop();
+}
+
+TEST(RtTimerTest, StopWaiterDoesNotJoinTheNextWorker) {
+  std::mutex mutex;
+  timer_internal::Worker worker;
+  std::promise<void> release;
+  auto gate = release.get_future();
+  std::unique_lock<std::mutex> lock(mutex);
+  ASSERT_TRUE(worker.StartLocked([&] { gate.wait(); }));
+
+  // Only the first join can unlock mutex. Its worker cannot exit until
+  // the second stopper owns mutex and is about to wait for that join.
+  auto waiter = std::async(std::launch::async, [&] {
+    std::unique_lock<std::mutex> other(mutex);
+    release.set_value();
+    return worker.StopLocked(other, -1);
+  });
+  EXPECT_TRUE(worker.StopLocked(lock, -1));
+
+  // Start and stop again before the waiter can reacquire mutex. The new
+  // worker depends on that waiter, so waiting for both joins would deadlock.
+  std::future_status status = std::future_status::timeout;
+  EXPECT_TRUE(worker.StartLocked([&] { status = waiter.wait_for(1s); }));
+  EXPECT_TRUE(worker.StopLocked(lock, -1));
+  lock.unlock();
+  EXPECT_FALSE(waiter.get());
+  EXPECT_EQ(status, std::future_status::ready);
+}
+
+TEST(RtTimerGroupTest, ShorterPeriodRunsFirstInReadyBatch) {
+  std::promise<void> done;
+  int order = 0;
+  RtTimerGroup group;
+  auto record = [&](int value) {
+    order = 10 * order + value;
+    if (order >= 10) done.set_value();
+  };
+  const auto setup = group.AddTimer(
+      1000,
+      [&] {
+        // Keep the worker occupied until both are pending. The longer
+        // timer expires first so the kernel's ready list starts with it.
+        group.AddTimer(4000, [&] { record(2); }, true);
+        std::this_thread::sleep_for(8ms);
+        group.AddTimer(1000, [&] { record(1); }, true);
+        std::this_thread::sleep_for(4ms);
+      },
+      true);
+  ASSERT_NE(setup, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  ASSERT_EQ(done.get_future().wait_for(2s), std::future_status::ready);
+  group.Stop();
+  EXPECT_EQ(order, 12);
+}
+
+TEST(RtTimerGroupTest, StopPreservesUndispatchedOneshots) {
+  std::promise<void> stopped, resumed;
+  int hits = 0;
+  RtTimerGroup::TimerId ids[2]{};
+  RtTimerGroup group;
+  auto fire = [&] {
+    if (++hits == 1) {
+      group.Stop();
+      stopped.set_value();
+    } else {
+      resumed.set_value();
+    }
+  };
+  const auto setup = group.AddTimer(
+      1000,
+      [&] {
+        for (auto& id : ids) id = group.AddTimer(1000, fire, true);
+        // Both timerfds are ready when this worker next calls epoll_wait.
+        std::this_thread::sleep_for(10ms);
+      },
+      true);
+  ASSERT_NE(setup, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  ASSERT_EQ(stopped.get_future().wait_for(2s), std::future_status::ready);
+  group.Stop();
+  uint64_t ticks[2]{};
+  ASSERT_TRUE(group.GetStats(ids[0], &ticks[0], nullptr));
+  ASSERT_TRUE(group.GetStats(ids[1], &ticks[1], nullptr));
+  EXPECT_EQ(ticks[0] + ticks[1], 1u);
+  ASSERT_TRUE(group.Start());
+  EXPECT_EQ(resumed.get_future().wait_for(1s), std::future_status::ready);
+  group.Stop();
+  EXPECT_EQ(hits, 2);
+}
+
+TEST(RtTimerTest, ThrowingCallbackExitsAndCanRestartWithoutStop) {
+  CheckRestartAfterExit([] { throw std::runtime_error("timer callback"); });
+}
+
+TEST(RtTimerTest, PthreadExitAllowsRestartWithoutStop) {
+  CheckRestartAfterExit([] { pthread_exit(nullptr); });
+}
+
+TEST(RtTimerGroupTest, PthreadExitReleasesRemovedCallbackBeforeRestart) {
+  std::promise<void> exited, resumed;
+  RtThreadConfig cfg;
+  cfg.thread_name = "timer_group_forced_exit";
+  RtTimerGroup group(cfg);
+  auto token = std::make_shared<int>(1);
+  std::weak_ptr<int> lifetime = token;
+  RtTimerGroup::TimerId id = 0;
+  id = group.AddTimer(1000, [&, token] {
+    EXPECT_TRUE(group.RemoveTimer(id));
+    exited.set_value_at_thread_exit();
+    pthread_exit(nullptr);
+  });
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  token.reset();
+  ASSERT_TRUE(group.Start());
+  ASSERT_EQ(exited.get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_TRUE(lifetime.expired());
+  ASSERT_NE(group.AddTimer(
+                1000, [&] { resumed.set_value(); }, true),
+            RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  EXPECT_EQ(resumed.get_future().wait_for(1s), std::future_status::ready);
+  group.Stop();
+}
+
+TEST(RtTimerGroupTest, ThrowingCallbackSuspendsOnlyItsTimerUntilRestart) {
+  std::promise<void> healthy, resumed;
+  int attempts = 0;
+  int after_failure = 0;
+  RtTimerGroup group;
+  const auto id = group.AddTimer(1000, [&] {
+    if (++attempts == 1) throw 42;
+    if (attempts == 2) resumed.set_value();
+  });
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  const auto sibling = group.AddTimer(1000, [&] {
+    if (attempts > 0 && ++after_failure == 5) healthy.set_value();
+  });
+  ASSERT_NE(sibling, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  ASSERT_EQ(healthy.get_future().wait_for(2s), std::future_status::ready);
+  group.Stop();
+  EXPECT_EQ(attempts, 1);
+  ASSERT_TRUE(group.Start());
+  EXPECT_EQ(resumed.get_future().wait_for(1s), std::future_status::ready);
+  group.Stop();
+}
+
+TEST(RtTimerGroupTest, RemovedFailingTimerCannotDisarmItsReplacement) {
+  std::promise<void> fired;
+  RtTimerGroup group;
+  RtTimerGroup::TimerId id = 0;
+  id = group.AddTimer(1000, [&] {
+    EXPECT_TRUE(group.RemoveTimer(id));
+    // The replacement can immediately reuse the removed timer's fd.
+    EXPECT_NE(group.AddTimer(
+                  1000, [&] { fired.set_value(); }, true),
+              RtTimerGroup::kInvalidTimerId);
+    throw std::runtime_error("removed timer");
+  });
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  EXPECT_EQ(fired.get_future().wait_for(2s), std::future_status::ready);
+  group.Stop();
+  EXPECT_FALSE(group.GetStats(id, nullptr, nullptr));
+  EXPECT_EQ(group.Size(), 1u);
+}
+
+TEST(RtTimerGroupTest, ReleasesCallbackCapturesOutsideGroupLock) {
+  bool released = false;
+  {
+    RtTimerGroup group;
+    std::shared_ptr<void> capture(nullptr, [&](void*) {
+      EXPECT_EQ(group.Size(), 0u);
+      released = true;
+    });
+    ASSERT_NE(group.AddTimer(1000, [capture] {}),
+              RtTimerGroup::kInvalidTimerId);
+  }
+  EXPECT_TRUE(released);
 }
 
 TEST(RtThreadConfigAndMlockTest, InvalidConfigsAndMlockSmoke) {

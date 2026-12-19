@@ -9,21 +9,27 @@
  *****************************************************************************/
 
 #include <time.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "cyber/cyber.h"
-#include "cyber/examples/proto/examples.pb.h"
-#include "cyber/statistics/metrics.h"
 #include "cyber/transport/shm/notifier_factory.h"
 #include "cyber/transport/shm/readable_info.h"
 #include "cyber/transport/shm/segment_factory.h"
@@ -56,115 +62,173 @@ double GetRssMb() {
 int main(int argc, char** argv) {
   int count = 200;
   size_t payload_bytes = 65536;
-  std::string mode = "shm";
+  bool allow_partial = false;
+  struct Sample {
+    uint64_t sequence;
+    uint64_t send_ns;
+  };
 
+  auto number = [](const std::string& arg, auto* dest) {
+    const auto* end = arg.data() + arg.size();
+    const auto res = std::from_chars(arg.data(), end, *dest);
+    return res.ec == std::errc() && res.ptr == end;
+  };
   for (int i = 1; i < argc; ++i) {
-    std::string arg = argv[i];
-    if (arg == "--count" && i + 1 < argc) {
-      count = std::stoi(argv[++i]);
-    } else if (arg == "--bytes" && i + 1 < argc) {
-      payload_bytes = static_cast<size_t>(std::stoull(argv[++i]));
-    } else if (arg == "--mode" && i + 1 < argc) {
-      mode = argv[++i];
+    const std::string arg(argv[i]);
+    if (arg == "--allow-partial") {
+      allow_partial = true;
+      continue;
     }
+    if (++i >= argc) return 2;
+    if (arg == "--count" && number(argv[i], &count)) continue;
+    if (arg == "--bytes" && number(argv[i], &payload_bytes)) continue;
+    if (arg == "--mode" && std::string(argv[i]) == "shm") continue;
+    std::cerr << "Unknown argument or invalid value: " << arg << "\n";
+    return 2;
   }
-
-  apollo::cyber::statistics::BuiltinLatencyRecorder latency("bench", mode);
+  if (count <= 0 || count > 10000000 || payload_bytes < sizeof(Sample) ||
+      payload_bytes > 32 * 1024 * 1024) {
+    std::cerr << "Expected 1..10000000 messages and 16..33554432 bytes\n";
+    return 2;
+  }
+  namespace transport = apollo::cyber::transport;
+  std::vector<uint64_t> latency;
+  latency.reserve(count);
   std::atomic<int> received{0};
+  std::atomic<int> warmed{0};
   std::atomic<bool> stop{false};
+  int duplicates = 0, out_of_order = 0, invalid = 0;
+  std::vector<bool> seen(count, false);
+  uint64_t highest = 0;
 
-  const uint64_t channel_id =
-      apollo::cyber::common::Hash("/cyber/v11/bench/" + mode);
-  auto segment = apollo::cyber::transport::SegmentFactory::CreateSegment(channel_id);
-  auto notifier = apollo::cyber::transport::NotifierFactory::CreateNotifier();
-
-  std::thread reader_thread([&]() {
-    apollo::cyber::transport::ReadableInfo info;
-    while (!stop.load(std::memory_order_acquire)) {
-      if (!notifier->Listen(10, &info)) {
+  const uint64_t channel_id = apollo::cyber::common::Hash(
+      "/cyber/v11/bench/shm/" + std::to_string(getpid()) + "/" +
+      std::to_string(MonotonicNowNs()));
+  auto segment = transport::SegmentFactory::CreateSegment(channel_id);
+  auto notifier = transport::NotifierFactory::CreateNotifier();
+  if (!segment || !notifier) return 1;
+  std::thread reader([&]() {
+    transport::ReadableInfo info;
+    while (!stop.load()) {
+      if (!notifier->Listen(10, &info) || info.channel_id() != channel_id)
         continue;
-      }
-      if (info.channel_id() != channel_id) {
-        continue;
-      }
-      apollo::cyber::transport::ReadableBlock rb;
+      transport::ReadableBlock rb;
       rb.index = info.block_index();
-      if (segment->AcquireBlockToRead(&rb)) {
-        if (rb.block->msg_size() >= sizeof(uint64_t)) {
-          uint64_t send_ns = 0;
-          std::memcpy(&send_ns, rb.buf, sizeof(uint64_t));
-          uint64_t now_ns = MonotonicNowNs();
-          if (now_ns >= send_ns) {
-            latency << static_cast<int64_t>((now_ns - send_ns) / 1000ULL);
-          }
-          received.fetch_add(1, std::memory_order_release);
-        }
-        segment->ReleaseReadBlock(rb);
+      rb.expected_generation = info.block_generation();
+      if (!segment->AcquireBlockToRead(&rb)) {
+        ++invalid;
+        continue;
+      }
+      Sample sample{};
+      const bool valid_size =
+          rb.capacity >= payload_bytes && rb.block->msg_size() == payload_bytes;
+      if (valid_size) std::memcpy(&sample, rb.buf, sizeof(sample));
+      const auto now = MonotonicNowNs();
+      segment->ReleaseReadBlock(rb);
+      if (!valid_size || !sample.send_ns || sample.send_ns > now ||
+          sample.sequence > seen.size()) {
+        ++invalid;
+      } else if (sample.sequence == 0) {
+        ++warmed;
+      } else if (seen[sample.sequence - 1]) {
+        ++duplicates;
+      } else {
+        seen[sample.sequence - 1] = true;
+        if (sample.sequence < highest) ++out_of_order;
+        highest = std::max(highest, sample.sequence);
+        latency.push_back(now - sample.send_ns);
+        ++received;
       }
     }
   });
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-  std::string payload(std::max<size_t>(payload_bytes, sizeof(uint64_t)), 'x');
-  // Warmup 20 frames
-  for (int w = 0; w < 20; ++w) {
-    apollo::cyber::transport::WritableBlock wb;
-    if (segment->AcquireBlockToWrite(payload.size(), &wb)) {
-      uint64_t now_ns = MonotonicNowNs();
-      std::memcpy(wb.buf, &now_ns, sizeof(uint64_t));
-      wb.block->set_msg_size(payload.size());
-      wb.block->set_msg_info_size(0);
-      segment->ReleaseWrittenBlock(wb);
-      notifier->Notify(apollo::cyber::transport::ReadableInfo(0, wb.index, channel_id));
+  std::string payload(payload_bytes, 'x');
+  int acquire_failed = 0, notify_failed = 0;
+  auto send = [&](uint64_t sequence) {
+    transport::WritableBlock wb;
+    const Sample sample{sequence, MonotonicNowNs()};
+    if (!segment->TryAcquireBlockToWrite(payload_bytes, &wb, 10000)) {
+      ++acquire_failed;
+      return false;
     }
+    std::memcpy(payload.data(), &sample, sizeof(sample));
+    std::memcpy(wb.buf, payload.data(), payload.size());
+    wb.block->set_msg_size(payload.size());
+    wb.block->set_msg_info_size(0);
+    segment->ReleaseWrittenBlock(wb);
+    transport::ReadableInfo info(0, wb.index, channel_id);
+    info.set_block_generation(wb.generation);
+    if (!notifier->Notify(info)) {
+      ++notify_failed;
+      return false;
+    }
+    return true;
+  };
+
+  // A distinct warm-up sequence avoids resetting a live reader's counters.
+  constexpr int kWarmup = 20;
+  const auto init_ns = MonotonicNowNs();
+  for (int i = 0; i < kWarmup; ++i) {
+    if (!send(0)) break;
     std::this_thread::sleep_for(std::chrono::microseconds(200));
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  latency.reset();
-  received.store(0, std::memory_order_release);
-  int actual_sent = 0;
-  const uint64_t start_ns = MonotonicNowNs();
-  for (int i = 0; i < count; ++i) {
-    apollo::cyber::transport::WritableBlock wb;
-    if (segment->AcquireBlockToWrite(payload.size(), &wb)) {
-      uint64_t now_ns = MonotonicNowNs();
-      std::memcpy(payload.data(), &now_ns, sizeof(uint64_t));
-      std::memcpy(wb.buf, payload.data(), payload.size());
-      wb.block->set_msg_size(payload.size());
-      wb.block->set_msg_info_size(0);
-      segment->ReleaseWrittenBlock(wb);
-
-      apollo::cyber::transport::ReadableInfo info(0, wb.index, channel_id);
-      notifier->Notify(info);
-      ++actual_sent;
-    }
-    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  while (warmed.load() < kWarmup &&
+         MonotonicNowNs() - init_ns < 2'000'000'000ULL) {
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
   }
-
-  for (int wait = 0; wait < 200 && received.load() < count; ++wait) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const bool ready = warmed.load() == kWarmup;
+  const auto start_ns = MonotonicNowNs();
+  int sent = 0;
+  if (ready) {
+    for (int i = 1; i <= count; ++i) {
+      if (send(i)) ++sent;
+      std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+    for (int wait = 0; wait < 200 && received.load() < sent; ++wait) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
   }
   const uint64_t elapsed_ns = MonotonicNowNs() - start_ns;
-  stop.store(true, std::memory_order_release);
-  reader_thread.join();
+  stop.store(true);
+  reader.join();
 
-  const double rss_mb = GetRssMb();
-  std::cout << "{\n"
-            << "  \"mode\": \"" << mode << "\",\n"
-            << "  \"payload_bytes\": " << payload_bytes << ",\n"
-            << "  \"sent\": " << actual_sent << ",\n"
-            << "  \"received\": " << received.load() << ",\n"
-            << "  \"elapsed_ms\": " << (static_cast<double>(elapsed_ns) / 1e6) << ",\n"
-            << "  \"latency_us\": {\n"
-            << "    \"min\": " << latency.min_latency() << ",\n"
-            << "    \"avg\": " << latency.avg_latency() << ",\n"
-            << "    \"p50\": " << latency.latency_percentile(0.50) << ",\n"
-            << "    \"p99\": " << latency.latency_percentile(0.99) << ",\n"
-            << "    \"p999\": " << latency.latency_percentile(0.999) << ",\n"
-            << "    \"max\": " << latency.max_latency() << "\n"
-            << "  },\n"
-            << "  \"rss_mb\": " << rss_mb << "\n"
-            << "}\n";
-  return received.load() > 0 ? 0 : 1;
+  const int rx = received.load();
+  // Use measured values, not the inclusive upper edges of histogram bins.
+  std::sort(latency.begin(), latency.end());
+  auto percentile = [&](double fraction) -> nlohmann::json {
+    if (latency.empty()) return nullptr;
+    const auto rank = static_cast<size_t>(std::ceil(fraction * rx));
+    return latency.at(std::max<size_t>(1, rank) - 1) / 1000.0;
+  };
+  const auto sum = std::accumulate(latency.begin(), latency.end(), 0.0);
+  const nlohmann::json report{
+      {"mode", "shm"},
+      {"payload_bytes", payload_bytes},
+      {"ready", ready},
+      {"warmup_received", warmed.load()},
+      {"prepare_us", (start_ns - init_ns) / 1000.0},
+      {"expected", count},
+      {"sent", sent},
+      {"received", rx},
+      {"missing", count - rx},
+      {"acquire_failed", acquire_failed},
+      {"notify_failed", notify_failed},
+      {"duplicates", duplicates},
+      {"out_of_order", out_of_order},
+      {"invalid", invalid},
+      {"elapsed_ms", elapsed_ns / 1e6},
+      {"latency_us",
+       {{"min", percentile(0.0)},
+        {"avg", rx ? nlohmann::json(sum / rx / 1000.0) : nlohmann::json(nullptr)},
+        {"p50", percentile(0.50)},
+        {"p99", percentile(0.99)},
+        {"p999", percentile(0.999)},
+        {"max", percentile(1.0)}}},
+      {"rss_mb", GetRssMb()}};
+  std::cout << report.dump(2) << std::endl;
+  return ready && sent == count && rx > 0 && (allow_partial || rx == count) &&
+                 !acquire_failed && !notify_failed && !duplicates &&
+                 !out_of_order && !invalid
+             ? 0
+             : 1;
 }

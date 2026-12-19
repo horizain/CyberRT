@@ -17,12 +17,14 @@
 #ifndef CYBER_SCHEDULER_POLICY_CHOREOGRAPHY_CONTEXT_H_
 #define CYBER_SCHEDULER_POLICY_CHOREOGRAPHY_CONTEXT_H_
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <string>
-#include <unordered_map>
+#include <vector>
 
 #include "cyber/base/atomic_rw_lock.h"
 #include "cyber/croutine/croutine.h"
@@ -48,11 +50,16 @@ class ChoreographyContext : public ProcessorContext {
  private:
   std::mutex mtx_wq_;
   std::condition_variable cv_wq_;
-  int notify = 0;
+  std::atomic<uint64_t> generation_{0};
+  uint64_t observed_ = 0;
+  bool waiting_ = false;
 
   AtomicRWLock rq_lk_;
-  std::multimap<uint32_t, std::shared_ptr<CRoutine>, std::greater<uint32_t>>
-      cr_queue_;
+  struct PriorityQueue {
+    std::vector<std::shared_ptr<CRoutine>> routines;
+    size_t next = 0;
+  };
+  std::map<uint32_t, PriorityQueue, std::greater<uint32_t>> cr_queue_;
 };
 
 }  // namespace scheduler

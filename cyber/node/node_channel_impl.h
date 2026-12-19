@@ -220,7 +220,8 @@ auto NodeChannelImpl::CreateReader(const proto::RoleAttributes& role_attr,
     return nullptr;
   }
   if (!is_reality_mode_ && delivery.Enabled() &&
-      delivery.mode != transport::DeliveryMode::kAuto) {
+      (delivery.mode != transport::DeliveryMode::kAuto ||
+       delivery.trace_timing)) {
     AERROR << "Delivery policy is not supported by blocker IntraReader on "
               "channel '"
            << role_attr.channel_name() << "'";

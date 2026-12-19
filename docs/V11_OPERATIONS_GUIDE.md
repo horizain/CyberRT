@@ -1,4 +1,6 @@
-# CyberRT V11 运维与工业部署指南 (`v11.0.0-rc1`)
+# CyberRT V11 运维与工业部署指南 (`v11.0.0-rc2` 候选)
+
+从旧版升级前请先核对 [RC2 安装、协议迁移、回退和验收](RC2_ACCEPTANCE.md)。新版工具支持离线执行 `cyber_v11_ctl --json shm check`。
 
 本手册面向机器人车载计算平台（x86_64 / ARM64 `aarch64`）与边缘计算节点的系统集成、安全运维、实时诊断与故障排障，所有命令、环境变量与接口契约均以 `v11-dev` 源码实现为准。
 
@@ -61,11 +63,13 @@ g++ main.cc $(pkg-config --cflags --libs cyber) -o my_node
 
 ---
 
-## 2. 传输路由与 QoS 策略 (`HybridTransportRouter` & ABI v4)
+## 2. 传输路由与 QoS 策略 (`HybridTransportRouter` & ABI v6)
 
 - **混合路由**：同机控制环路（如 `/ctrl/*`）路由至 `iceoryx2` 零拷贝共享内存（推荐配置 `spin_us=50` 以抑制尾延迟），跨机遥测与云边通信路由至 `zenoh`。
-- **QoS 契约（ABI v4）**：支持 `QosReliability`（`kReliable` / `kBestEffort`）、`QosDurability`（`kVolatile` / `kTransientLocal` 锁存缓存）、`depth`（历史深度）与 `deadline_ms` / `liveliness_lease_ms` 契约透传。
+- **QoS 契约（自 ABI v4 引入）**：支持 `QosReliability`（`kReliable` / `kBestEffort`）、`QosDurability`（`kVolatile` / `kTransientLocal` 锁存缓存）、`depth`（历史深度）与 `deadline_ms` / `liveliness_lease_ms` 契约透传。
 - **Zenoh `RLIMIT_MEMLOCK` 注意事项**：容器或受限环境下若 `ulimit -l < 32 MiB`，建议在 Zenoh 配置中使用 `shm=0` 回退至零丢包 TCP；实体工控机配置 `ulimit -l unlimited` 后可开启 `shm=1`。
+
+需要单独约束控制回调的应用，请先阅读 [RC2 控制 Reader 的独占投递与校验](RC2_ACCEPTANCE.md#控制-reader-的独占投递与校验)。新增的 C++ 投递配置和统计字段要求重编依赖应用。接收线程、回调线程与原生 SHM 调度器分别设置。
 
 ### 2.1 POSIX 共享内存的冷启动与接收长尾
 
@@ -202,10 +206,10 @@ cyber_recorder play -f run.mcap --zero-dds -r 1.0 --clock --clock-hz 100 --clock
 
 ---
 
-## 7. Apollo v10 → `v11.0.0-rc1` 升级迁移要点
+## 7. Apollo v10 → `v11.0.0-rc2` 升级迁移要点
 
 1. **构建基线升级**：最低要求 C++20 编译器与 CMake 3.22+；下游工程通过 `find_package(CyberRT 11.0 REQUIRED COMPONENTS core record proto)` 接入 `CyberRT::cyber`。
-2. **零 DDS 边缘模式**：默认开启 `CYBER_ENABLE_DDS=OFF` 构建时，跨进程通信需加载 `libcyber_transport_zenoh.so` 或 `libcyber_transport_iceoryx2.so`（通过 `--plugin` 或 `CYBER_ZENOH_PLUGIN_PATH`）。
+2. **零 DDS 边缘模式**：显式配置 `CYBER_ENABLE_DDS=OFF` 构建时，跨进程通信需加载 `libcyber_transport_zenoh.so` 或 `libcyber_transport_iceoryx2.so`（通过 `--plugin` 或 `CYBER_ZENOH_PLUGIN_PATH`）。
 3. **默认运行时行为变更**：默认启用 `FutexNotifier` + `PosixSegment` 与 `CLOCK_MONOTONIC` `RtTimer`；默认关闭 1 GB `ProtobufArenaManager` 预分配；`CYBER_BUILD_PYTHON` 默认为 `OFF`，原 Python CLI（`cyber_channel`/`cyber_node`/`cyber_service`）在零 DDS 模式下由 `cyber_v11_ctl` 与 `cyber_monitor` 替代。
 
 ---

@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1000,6 +1001,308 @@ TEST(FutexNotifierTest, ListenForChannelIsolatesCrossChannelTraffic) {
   ::shm_unlink(shm_name.c_str());
 }
 
+TEST(FutexNotifierTest, OnlyDropsOverwrittenSlotsBeforeFiltering) {
+  constexpr int n = FutexNotifier::kBufLength;
+  constexpr uint64_t control = 1234;
+  for (const char* protocol : {"3", "4"}) {
+    ScopedEnvVar version("CYBER_FUTEX_NOTIFIER_VERSION", protocol);
+    for (bool collide : {false, true}) {
+      uint64_t background = control + 1;
+      while ((FutexNotifier::ShardIndex(background) ==
+              FutexNotifier::ShardIndex(control)) != collide) {
+        ++background;
+      }
+      for (int count : {n - 1, n, n + 1, 2 * n, 3 * n + 7}) {
+        SCOPED_TRACE(::testing::Message() << "v" << protocol << " count="
+                                         << count << " collide=" << collide);
+        const auto name = "/cyber_ring_boundary_" + std::to_string(getpid());
+        ScopedShmUnlinkOnce cleanup(name);
+        FutexNotifier tx(name), rx(name), global(name);
+        ASSERT_TRUE(tx.ok() && rx.ok() && global.ok());
+        cleanup.Arm();
+        int first = count > n ? count - n : 0;
+        for (int i = 0; i < count; ++i) {
+          const bool ctrl = i == first - 1 || i == first || i == count - 2;
+          ASSERT_TRUE(tx.Notify(ReadableInfo(1, i, ctrl ? control : background,
+                                             -1, 100 + i)));
+        }
+        const auto events = count > n ? 1u : 0u;
+        ReadableInfo got;
+        ASSERT_TRUE(global.Listen(0, &got));
+        EXPECT_EQ(got.block_index(), first);
+        EXPECT_EQ(global.overwritten_slots(), static_cast<uint64_t>(first));
+        EXPECT_EQ(global.overflow_events(), events);
+        EXPECT_EQ(rx.overflow_events(), 0u);  // This cursor has not moved yet.
+        for (int i : {first, count - 2}) {
+          ASSERT_TRUE(rx.ListenForChannel(control, 0, 0, &got));
+          EXPECT_EQ(got.block_index(), i);
+          EXPECT_EQ(got.block_generation(), 100u + i);
+        }
+        EXPECT_FALSE(rx.ListenForChannel(control, 0, 0, &got));
+        EXPECT_EQ(rx.overwritten_slots(), static_cast<uint64_t>(first));
+        EXPECT_EQ(rx.overflow_events(), events);
+        EXPECT_EQ(rx.incomplete_slots(), 0u);
+      }
+    }
+  }
+}
+
+// Seed positions that would otherwise take billions of ring laps to reach.
+static std::shared_ptr<FutexNotifier::Indicator> MapV4Ring(
+    const std::string& name) {
+  using Ring = FutexNotifier::Indicator;
+  const int fd = shm_open(name.c_str(), O_RDWR, 0);
+  if (fd < 0) return {};
+  void* ptr = mmap(nullptr, sizeof(Ring), PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, 0);
+  close(fd);
+  if (ptr == MAP_FAILED) return {};
+  return {static_cast<Ring*>(ptr), [](Ring* p) { munmap(p, sizeof(Ring)); }};
+}
+
+TEST(FutexNotifierTest, ShutdownWakesParkedGlobalAndChannelReaders) {
+  using namespace std::chrono_literals;
+  ScopedEnvVar version("CYBER_FUTEX_NOTIFIER_VERSION", "4");
+  const auto name = "/cyber_ring_shutdown_" + std::to_string(getpid());
+  ScopedShmUnlinkOnce cleanup(name);
+  FutexNotifier rx(name);
+  ASSERT_TRUE(rx.ok());
+  cleanup.Arm();
+  auto ring = MapV4Ring(name);
+  ASSERT_TRUE(ring);
+  auto wait = [&](uint64_t channel) {
+    ReadableInfo info;
+    return rx.ListenForChannel(channel, 3000, 0, &info);
+  };
+  auto global = std::async(std::launch::async, wait, 0);
+  auto local = std::async(std::launch::async, wait, 11);
+  auto& shard = ring->shards[FutexNotifier::ShardIndex(11)];
+  const auto end = std::chrono::steady_clock::now() + 1s;
+  while ((!ring->global_waiters.load() || !shard.waiters.load()) &&
+         std::chrono::steady_clock::now() < end) {
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(ring->global_waiters.load(), 1u);
+  EXPECT_EQ(shard.waiters.load(), 1u);
+  const auto start = std::chrono::steady_clock::now();
+  rx.Shutdown();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+  EXPECT_FALSE(global.get());
+  EXPECT_FALSE(local.get());
+  EXPECT_EQ(rx.listen_timeouts(), 0u);
+  EXPECT_EQ(shard.waiters.load(), 0u);
+  EXPECT_EQ(ring->global_waiters.load(), 0u);
+  EXPECT_FALSE(rx.Notify(ReadableInfo(7, 1, 11)));
+}
+
+TEST(FutexNotifierTest, CounterWrapRetainsOldestAndPublishedVersionZero) {
+  ScopedEnvVar version("CYBER_FUTEX_NOTIFIER_VERSION", "4");
+  const auto name = "/cyber_ring_wrap_" + std::to_string(getpid());
+  ScopedShmUnlinkOnce cleanup(name);
+  FutexNotifier tx(name);
+  ASSERT_TRUE(tx.ok());
+  cleanup.Arm();
+  auto ring = MapV4Ring(name);
+  ASSERT_TRUE(ring);
+  constexpr int n = FutexNotifier::kBufLength;
+  ring->next_seq.store(UINT64_MAX - n + 1);
+  FutexNotifier rx(name);
+  ASSERT_TRUE(rx.ok());
+  for (int i = 0; i < n + 2; ++i) {
+    const bool control = i == 0 || i == 2 || i == n - 1 || i == n;
+    ASSERT_TRUE(tx.Notify(ReadableInfo(7, i, control ? 18 : 19)));
+  }
+  ASSERT_EQ(ring->next_seq.load(), 2u);
+  ASSERT_EQ(ring->slots[n - 1].seq.load(), 0u);
+  ReadableInfo got;
+  for (int i : {2, n - 1, n}) {
+    ASSERT_TRUE(rx.ListenForChannel(18, 0, 0, &got));
+    EXPECT_EQ(got.block_index(), i);
+  }
+  EXPECT_FALSE(rx.ListenForChannel(18, 0, 0, &got));
+  EXPECT_EQ(rx.overwritten_slots(), 2u);
+  EXPECT_EQ(rx.overflow_events(), 1u);
+  EXPECT_EQ(rx.incomplete_slots(), 0u);
+}
+
+TEST(FutexNotifierTest, UncommittedSlotAtVersionWrapRecoversOnce) {
+  ScopedEnvVar version("CYBER_FUTEX_NOTIFIER_VERSION", "4");
+  const auto name = "/cyber_ring_pending_" + std::to_string(getpid());
+  ScopedShmUnlinkOnce cleanup(name);
+  FutexNotifier tx(name);
+  ASSERT_TRUE(tx.ok());
+  cleanup.Arm();
+  auto ring = MapV4Ring(name);
+  ASSERT_TRUE(ring);
+  constexpr uint64_t first = (1ULL << 63) - 1;
+  constexpr uint64_t n = FutexNotifier::kBufLength;
+  ring->next_seq.store(first);
+  FutexNotifier rx(name), late(name);
+  ASSERT_TRUE(rx.ok() && late.ok());
+  auto& slot = ring->slots[first % n];
+  // A writer may stall either before marking the slot odd or afterwards.
+  slot.seq.store((first + 1 - n) * 2);
+  ring->next_seq.fetch_add(1);
+  ASSERT_TRUE(tx.Notify(ReadableInfo(7, 42, 18)));
+  ReadableInfo got(9, 99, 88);
+  EXPECT_FALSE(rx.ListenForChannel(18, 0, UINT32_MAX, &got));
+  slot.seq.store(UINT64_MAX);
+  EXPECT_FALSE(rx.ListenForChannel(18, 0, 0, &got));
+  EXPECT_EQ(got.block_index(), 99);
+  EXPECT_EQ(rx.incomplete_slots(), 0u);
+  EXPECT_EQ(rx.listen_timeouts(), 0u);
+  EXPECT_FALSE(rx.ListenForChannel(18, 2, UINT32_MAX, &got));
+  EXPECT_EQ(rx.listen_timeouts(), 1u);
+  EXPECT_EQ(rx.incomplete_slots(), 1u);
+  EXPECT_EQ(rx.overflow_events(), 0u);
+  EXPECT_EQ(rx.overwritten_slots(), 0u);
+  ASSERT_TRUE(rx.ListenForChannel(18, 0, 0, &got));
+  EXPECT_EQ(got.block_index(), 42);
+
+  // A second cursor that only polled must still see a late commit.
+  EXPECT_FALSE(late.Listen(0, &got));
+  slot.channel_id.store(18);
+  slot.block_index.store(41);
+  slot.seq.store(0, std::memory_order_release);
+  ASSERT_TRUE(late.Listen(0, &got));
+  EXPECT_EQ(got.block_index(), 41);
+  ASSERT_TRUE(late.Listen(0, &got));
+  EXPECT_EQ(got.block_index(), 42);
+  EXPECT_FALSE(rx.ListenForChannel(18, 0, 0, &got));
+  EXPECT_EQ(late.incomplete_slots(), 0u);
+  EXPECT_EQ(late.listen_timeouts(), 0u);
+  EXPECT_EQ(rx.listen_timeouts(), 1u);
+}
+
+TEST(FutexNotifierTest, ConcurrentListenersClaimEachNotificationOnce) {
+  const auto name = "/cyber_ring_claim_" + std::to_string(getpid());
+  ScopedShmUnlinkOnce cleanup(name);
+  FutexNotifier tx(name), rx(name);
+  ASSERT_TRUE(tx.ok() && rx.ok());
+  cleanup.Arm();
+  constexpr int lost = 37;
+  constexpr int count = FutexNotifier::kBufLength + lost;
+  std::vector<std::atomic<int>> seen(count);
+  for (int i = 0; i < count; ++i) {
+    ASSERT_TRUE(tx.Notify(ReadableInfo(1, i, 17)));
+  }
+  std::barrier sync(4);
+  auto drain = [&]() {
+    sync.arrive_and_wait();
+    ReadableInfo got;
+    while (rx.ListenForChannel(17, 0, 0, &got)) {
+      ASSERT_GE(got.block_index(), 0);
+      ASSERT_LT(got.block_index(), count);
+      ++seen[got.block_index()];
+    }
+  };
+  std::thread a(drain), b(drain), c(drain);
+  drain();
+  a.join();
+  b.join();
+  c.join();
+  for (int i = 0; i < count; ++i) {
+    EXPECT_EQ(seen[i].load(), i < lost ? 0 : 1) << i;
+  }
+  EXPECT_EQ(rx.overwritten_slots(), lost);
+  EXPECT_EQ(rx.overflow_events(), 1u);  // Only one listener won the cursor jump.
+  EXPECT_EQ(rx.listen_timeouts(), 0u);
+  EXPECT_EQ(rx.incomplete_slots(), 0u);
+}
+
+TEST(FutexNotifierTest, RetriesShareOnePollOrDeadline) {
+  const auto name = "/cyber_ring_budget_" + std::to_string(getpid());
+  ScopedShmUnlinkOnce cleanup(name);
+  FutexNotifier tx(name), rx(name);
+  ASSERT_TRUE(tx.ok() && rx.ok());
+  cleanup.Arm();
+  EXPECT_FALSE(rx.Listen(1, nullptr));
+  EXPECT_EQ(rx.listen_timeouts(), 0u);
+  ReadableInfo got;
+  EXPECT_FALSE(rx.Listen(1, &got));
+  EXPECT_EQ(rx.listen_timeouts(), 1u);
+
+  FutexNotifier::ListenBudget poll(0, UINT32_MAX);
+  for (uint32_t i = 1; i < FutexNotifier::kBufLength; ++i) {
+    ASSERT_TRUE(tx.Notify(ReadableInfo(1, 0, 11)));
+  }
+  ASSERT_TRUE(tx.Notify(ReadableInfo(1, 1, 12)));
+  ASSERT_TRUE(rx.ListenWithBudget(12, poll, &got));
+  EXPECT_EQ(got.block_index(), 1);
+  ASSERT_TRUE(tx.Notify(ReadableInfo(1, 2, 12)));
+  EXPECT_FALSE(rx.ListenWithBudget(12, poll, &got));
+  ASSERT_TRUE(rx.ListenForChannel(12, 0, 0, &got));
+  EXPECT_EQ(got.block_index(), 2);
+  EXPECT_EQ(rx.listen_timeouts(), 1u);
+
+  FutexNotifier::ListenBudget timed(2, UINT32_MAX);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(rx.ListenWithBudget(12, timed, &got));
+  EXPECT_GE(std::chrono::steady_clock::now() - start,
+            std::chrono::milliseconds(2));
+  EXPECT_EQ(rx.listen_timeouts(), 2u);
+  ASSERT_TRUE(tx.Notify(ReadableInfo(1, 3, 12)));
+  EXPECT_FALSE(rx.ListenWithBudget(12, timed, &got));
+  EXPECT_EQ(rx.listen_timeouts(), 2u);
+  ASSERT_TRUE(rx.ListenForChannel(12, 0, 0, &got));
+  EXPECT_EQ(got.block_index(), 3);
+}
+
+TEST(FutexNotifierTest, UnrelatedTrafficDoesNotExtendListenDeadline) {
+  const auto name = "/cyber_ring_timeout_" + std::to_string(getpid());
+  ScopedShmUnlinkOnce cleanup(name);
+  FutexNotifier tx(name), rx(name);
+  ASSERT_TRUE(tx.ok() && rx.ok());
+  cleanup.Arm();
+  std::atomic<bool> done{false};
+  std::thread producer([&] {
+    const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!done.load() && std::chrono::steady_clock::now() < stop) {
+      tx.Notify(ReadableInfo(1, 2, 42));
+    }
+  });
+  auto start = std::chrono::steady_clock::now();
+  ReadableInfo got;
+  EXPECT_FALSE(rx.ListenForChannel(43, 10, 0, &got));
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  done.store(true);
+  producer.join();
+  EXPECT_EQ(rx.listen_timeouts(), 1u);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+}
+
+TEST(FutexNotifierTest, LegacyProtocolIsExplicitAndLayoutMismatchFailsClosed) {
+  ScopedEnvVar defaults("CYBER_FUTEX_NOTIFIER_SHM", nullptr);
+  const auto name = "/cyber_ring_protocol_" + std::to_string(getpid());
+  ScopedShmUnlinkOnce cleanup(name);
+  {
+    ScopedEnvVar version("CYBER_FUTEX_NOTIFIER_VERSION", "3");
+    EXPECT_EQ(FutexNotifier::DefaultShmName(), "/cyber_futex_notifier_v11_v3");
+    FutexNotifier old(name);
+    ASSERT_TRUE(old.ok());
+    cleanup.Arm();
+    EXPECT_EQ(old.protocol_version(), 3u);
+    struct stat st {};
+    ASSERT_EQ(stat(("/dev/shm" + name).c_str(), &st), 0);
+    EXPECT_EQ(st.st_size, 196632);
+    {
+      ScopedEnvVar current("CYBER_FUTEX_NOTIFIER_VERSION", nullptr);
+      EXPECT_EQ(FutexNotifier::DefaultShmName(), "/cyber_futex_notifier_v11_v4");
+      FutexNotifier wrong(name);
+      EXPECT_FALSE(wrong.ok());
+    }
+    FutexNotifier reader(name);
+    ASSERT_TRUE(old.Notify(ReadableInfo(7, 88, 42, 9, 99, 100)));
+    ReadableInfo got;
+    ASSERT_TRUE(reader.ListenForChannel(42, 20, 0, &got));
+    EXPECT_EQ(got.block_index(), 88);
+    EXPECT_EQ(got.arena_block_generation(), 100u);
+  }
+  ScopedEnvVar invalid("CYBER_FUTEX_NOTIFIER_VERSION", "999");
+  FutexNotifier rejected(name);
+  EXPECT_FALSE(rejected.ok());
+}
+
 TEST(FutexNotifierTest, PerChannelCursorsDoNotDiscardOtherChannels) {
   const std::string shm_name =
       "/cyber_futex_per_ch_cur_" + std::to_string(getpid());
@@ -1034,6 +1337,7 @@ TEST(FutexNotifierTest, PerChannelCursorsDoNotDiscardOtherChannels) {
   ASSERT_TRUE(shared_consumer.ListenForChannel(kChB, 200, 0, &info));
   EXPECT_EQ(info.channel_id(), kChB);
   EXPECT_EQ(info.block_index(), 12);
+  EXPECT_EQ(shared_consumer.listen_timeouts(), 0u);
 
   producer.Shutdown();
   shared_consumer.Shutdown();
