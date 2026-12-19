@@ -29,6 +29,7 @@ class TimeSyncTest : public ::testing::Test {
     } else {
       setenv("CYBER_TIMESYNC_DIR", saved_.c_str(), 1);
     }
+    std::filesystem::remove(path_.parent_path() / "status.shm");
     std::filesystem::remove(path_);
     std::filesystem::remove(path_.parent_path());
   }
@@ -134,6 +135,108 @@ TEST_F(TimeSyncTest, RejectsJumpStaleSourceOldHeartbeatAndOversizedError) {
   EXPECT_EQ(Read().state, TimeSyncState::kSyncing);
   Write("virtual", 0);
   EXPECT_EQ(Read().state, TimeSyncState::kLocked);
+}
+
+TEST_F(TimeSyncTest, SeqlockMmapReadsLiveUpdatesAndFailsClosedOnOddOrUnsafe) {
+  struct ShmRec {
+    uint32_t magic = 0x4D535443u;
+    uint32_t version = 1u;
+    uint64_t seq = 2u;
+    uint8_t mode = 1u;   // virtual
+    uint8_t state = 2u;  // locked
+    uint8_t source = 3u;  // ptp
+    uint8_t local_reference = 0u;
+    uint32_t flags = 1u;  // CTS2
+    int64_t mono_ns = 0;
+    int64_t wall_ns = 0;
+    int64_t offset_ns = 5000000;
+    int64_t freq_mppb = 0;
+    int64_t skew_ppb = 1000;
+    int64_t error_ns = 10000;
+    int64_t limit_ns = 5000000;
+    int64_t age_ns = 0;
+    int64_t timeout_ns = 3000000000LL;
+    uint64_t writer_pid = 1234;
+    uint64_t reserved[3] = {0, 0, 0};
+  };
+  static_assert(sizeof(ShmRec) == 128, "ShmRec must be 128 bytes");
+
+  const auto shm_path = path_.parent_path() / "status.shm";
+  ShmRec rec;
+  rec.mono_ns = static_cast<int64_t>(Time::MonoTime().ToNanosecond());
+  rec.wall_ns = static_cast<int64_t>(Time::Now().ToNanosecond());
+  {
+    std::ofstream out(shm_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+  }
+
+  // Same thread sees immediate live updates via mmap without waiting 50 ms.
+  std::async(std::launch::async, [&] {
+    Time t1;
+    TimeSyncStatus st1;
+    ASSERT_TRUE(TimeSync::TrySyncedNow(&t1, &st1));
+    EXPECT_EQ(st1.state, TimeSyncState::kLocked);
+    EXPECT_EQ(st1.mode, TimeSyncMode::kVirtual);
+    EXPECT_EQ(st1.source, TimeSyncSource::kPtp);
+    EXPECT_EQ(st1.offset_ns, 5000000);
+
+    // Update offset in-place in status.shm (simulating daemon update).
+    rec.seq = 4u;
+    rec.offset_ns = -7000000;
+    rec.source = 4u;  // ntp_fallback
+    rec.mono_ns = static_cast<int64_t>(Time::MonoTime().ToNanosecond());
+    rec.wall_ns = static_cast<int64_t>(Time::Now().ToNanosecond());
+    {
+      std::fstream out(shm_path, std::ios::binary | std::ios::in | std::ios::out);
+      out.seekp(0);
+      out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+    }
+    Time t2;
+    TimeSyncStatus st2;
+    ASSERT_TRUE(TimeSync::TrySyncedNow(&t2, &st2));
+    EXPECT_EQ(st2.source, TimeSyncSource::kNtpFallback);
+    EXPECT_EQ(st2.offset_ns, -7000000);
+
+    // Odd seqlock (writer in progress / torn write) fails closed.
+    rec.seq = 5u;
+    {
+      std::fstream out(shm_path, std::ios::binary | std::ios::in | std::ios::out);
+      out.seekp(0);
+      out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+    }
+    Time t3;
+    TimeSyncStatus st3;
+    EXPECT_FALSE(TimeSync::TrySyncedNow(&t3, &st3));
+    EXPECT_EQ(st3.state, TimeSyncState::kFault);
+
+    // Unsynced state on shutdown propagates immediately.
+    rec.seq = 6u;
+    rec.state = 0u;
+    {
+      std::fstream out(shm_path, std::ios::binary | std::ios::in | std::ios::out);
+      out.seekp(0);
+      out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+    }
+    Time t4;
+    TimeSyncStatus st4;
+    EXPECT_FALSE(TimeSync::TrySyncedNow(&t4, &st4));
+    EXPECT_EQ(st4.state, TimeSyncState::kUnsynced);
+  }).get();
+
+  // Group/world writable status.shm must fail closed even if text status is valid.
+  Write("system", 0);
+  rec.seq = 8u;
+  rec.state = 2u;
+  rec.source = 3u;
+  rec.mono_ns = static_cast<int64_t>(Time::MonoTime().ToNanosecond());
+  rec.wall_ns = static_cast<int64_t>(Time::Now().ToNanosecond());
+  {
+    std::ofstream out(shm_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+  }
+  std::filesystem::permissions(shm_path, std::filesystem::perms::others_write,
+                               std::filesystem::perm_options::add);
+  EXPECT_EQ(Read().state, TimeSyncState::kFault);
 }
 }  // namespace
 }  // namespace apollo::cyber

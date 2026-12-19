@@ -8,15 +8,19 @@ import ctypes
 import fcntl
 import ipaddress
 import math
+import mmap
 import os
 from pathlib import Path
+import platform
 import pwd
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -30,6 +34,7 @@ from cyber_ptp import PtpSource, PTP_REF, STALE
 RUN = Path(os.environ.get("CYBER_TIMESYNC_DIR") or "/run/cyber-timesync")
 NS = 1_000_000_000
 STOP = False
+STOP_EVENT = threading.Event()
 SYSTEM_SOCKET = Path("/run/chrony/chronyd.sock")
 
 
@@ -285,18 +290,170 @@ def source_name(cfg, row):
     return "ntp" if row[1] == cfg["master"] else "none"
 
 
+_SHM_MAGIC = 0x4D535443  # "CTSM" little-endian
+_SHM_VERSION = 1
+_SHM_SIZE = 128
+_SHM_BODY_STRUCT = struct.Struct("<BBBBIqqqqqqqqqQ3Q")
+_SHM_HEADER_STRUCT = struct.Struct("<II")
+_SHM_MODE_MAP = {"system": 0, "virtual": 1}
+_SHM_STATE_MAP = {"unsynced": 0, "syncing": 1, "locked": 2, "holdover": 3, "fault": 4}
+_SHM_SOURCE_MAP = {"none": 0, "local": 1, "ntp": 2, "ptp": 3, "ntp_fallback": 4}
+_SHM_HANDLE = {"path": None, "fd": None, "mm": None, "seq_cell": None, "seq": 0}
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_SYS_MEMBARRIER = {"x86_64": 324, "aarch64": 283}.get(platform.machine())
+_MEMBARRIER_CMD_GLOBAL = 1
+
+
+def _full_memory_barrier(mm):
+    """Issue a cross-core full memory barrier for seqlock ordering (x86_64 & ARM64)."""
+    if _SYS_MEMBARRIER is not None:
+        if _LIBC.syscall(_SYS_MEMBARRIER, _MEMBARRIER_CMD_GLOBAL, 0) == 0:
+            return
+    try:
+        mm.flush()
+    except OSError:
+        pass
+
+
+def _close_shm(mark_unsynced=False):
+    mm = _SHM_HANDLE["mm"]
+    fd = _SHM_HANDLE["fd"]
+    seq_cell = _SHM_HANDLE["seq_cell"]
+    if mm is not None:
+        try:
+            if mark_unsynced and seq_cell is not None:
+                seq = (_SHM_HANDLE["seq"] + 2) if _SHM_HANDLE["seq"] else 2
+                seq_cell.value = seq - 1
+                _full_memory_barrier(mm)
+                mm[17] = 0  # state = kUnsynced
+                _full_memory_barrier(mm)
+                seq_cell.value = seq
+                _SHM_HANDLE["seq"] = seq
+        except OSError:
+            pass
+        # Release ctypes buffer view before closing mmap to avoid BufferError.
+        _SHM_HANDLE["seq_cell"] = None
+        del seq_cell
+        try:
+            mm.close()
+        except OSError:
+            pass
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    _SHM_HANDLE["path"] = None
+    _SHM_HANDLE["fd"] = None
+    _SHM_HANDLE["mm"] = None
+    _SHM_HANDLE["seq_cell"] = None
+
+
+def _ensure_shm():
+    target = RUN / "status.shm"
+    if _SHM_HANDLE["mm"] is not None and _SHM_HANDLE["path"] == target:
+        return _SHM_HANDLE["mm"], _SHM_HANDLE["seq_cell"]
+    _close_shm(mark_unsynced=False)
+    # Create a fresh preallocated 128B file and atomically replace target so
+    # active readers never hit SIGBUS from in-place truncation or TOCTOU links.
+    tmp_path = RUN / f".status.shm.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(tmp_path, flags, 0o644)
+    try:
+        os.fchmod(fd, 0o644)
+        try:
+            os.posix_fallocate(fd, 0, _SHM_SIZE)
+        except (AttributeError, OSError):
+            os.write(fd, b"\x00" * _SHM_SIZE)
+        os.fsync(fd)
+        mm = mmap.mmap(fd, _SHM_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        seq_cell = ctypes.c_uint64.from_buffer(mm, 8)
+        _SHM_HEADER_STRUCT.pack_into(mm, 0, _SHM_MAGIC, _SHM_VERSION)
+        seq_cell.value = 0
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _SHM_HANDLE["path"] = target
+    _SHM_HANDLE["fd"] = fd
+    _SHM_HANDLE["mm"] = mm
+    _SHM_HANDLE["seq_cell"] = seq_cell
+    _SHM_HANDLE["seq"] = 0
+    return mm, seq_cell
+
+
+def _publish_shm(cfg, mono, wall, result, source, timeout_ns):
+    state, offset, freq, skew, error, age = result
+    mm, seq_cell = _ensure_shm()
+    seq = _SHM_HANDLE["seq"] + 2
+    seq_cell.value = seq - 1
+    _full_memory_barrier(mm)
+    _SHM_HEADER_STRUCT.pack_into(mm, 0, _SHM_MAGIC, _SHM_VERSION)
+    flags = 1 if cfg["backend"] == "ptp_chrony" else 0
+    _SHM_BODY_STRUCT.pack_into(
+        mm,
+        16,
+        _SHM_MODE_MAP.get(cfg["mode"], 0),
+        _SHM_STATE_MAP.get(state, 4),
+        _SHM_SOURCE_MAP.get(source, 0),
+        int(cfg["role"] == "master"),
+        flags,
+        mono,
+        wall,
+        offset,
+        freq,
+        skew,
+        error,
+        cfg["limit_ns"],
+        age,
+        timeout_ns,
+        os.getpid(),
+        0,
+        0,
+        0,
+    )
+    _full_memory_barrier(mm)
+    seq_cell.value = seq
+    _SHM_HANDLE["seq"] = seq
+
+
+def _clear_status():
+    _close_shm(mark_unsynced=True)
+    (RUN / "status.shm").unlink(missing_ok=True)
+    (RUN / "status").unlink(missing_ok=True)
+
+
 def publish(cfg, mono, wall, result, source):
     state, offset, freq, skew, error, age = result
+    timeout_ns = cfg["sync_timeout_ms"] * 1000000
     fields = ("CTS1", cfg["mode"], state, int(cfg["role"] == "master"),
               mono, wall, offset, freq, skew, error, cfg["limit_ns"], age,
-              cfg["sync_timeout_ms"] * 1000000)
+              timeout_ns)
     if cfg["backend"] == "ptp_chrony":
-        timeout = min(fields[-1], STALE) if source == "ptp" else fields[-1]
-        fields = ("CTS2", *fields[1:-1], timeout, source)
-    with tempfile.NamedTemporaryFile(mode="w", dir=RUN, delete=False) as f:
-        f.write(" ".join(map(str, fields)) + "\n")
-        os.fchmod(f.fileno(), 0o644)
-    os.replace(f.name, RUN / "status")
+        timeout_ns = min(timeout_ns, STALE) if source == "ptp" else timeout_ns
+        fields = ("CTS2", *fields[1:-1], timeout_ns, source)
+    _publish_shm(cfg, mono, wall, result, source, timeout_ns)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=RUN, delete=False) as f:
+            tmp_name = f.name
+            f.write(" ".join(map(str, fields)) + "\n")
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(tmp_name, RUN / "status")
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def track(cfg, sock, child, ptp):
@@ -341,12 +498,13 @@ def track(cfg, sock, child, ptp):
             print(f"{cfg['mode']} {result[0]} source={source} "
                   f"offset_ns={result[1]} error_ns={result[4]}", flush=True)
             last = result[0], source
-        time.sleep(0.5)
+        STOP_EVENT.wait(0.5)
 
 
 def shutdown(*_):
     global STOP
     STOP = True
+    STOP_EVENT.set()
 
 
 def supervise(cfg):
@@ -361,7 +519,7 @@ def supervise(cfg):
             raise RuntimeError(f"unsafe runtime directory: {directory}")
     with (private / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        (RUN / "status").unlink(missing_ok=True)
+        _clear_status()
         # Serialize managed supervisors even with different runtime paths.
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as owner:
             if cfg.get("system_owner") == "cyber":
@@ -426,7 +584,7 @@ def run_service(cfg, private):
             if attempt > 3:
                 raise
         finally:
-            (RUN / "status").unlink(missing_ok=True)
+            _clear_status()
             stop_child(child)
             if ptp:
                 stop_child(ptp.child)
