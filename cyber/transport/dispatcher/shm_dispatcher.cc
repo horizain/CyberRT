@@ -133,7 +133,10 @@ void ShmDispatcher::ReadArenaMessage(const SegmentPtr& segment,
   const uint64_t msg_sz = rb->block->msg_size();
   const uint64_t info_sz = rb->block->msg_info_size();
   if (msg_sz > rb->capacity || info_sz > ShmConf::MessageInfoSize() ||
-      (rb->mapping && msg_sz + info_sz > rb->mapping->arena_block_buf_size)) {
+      msg_sz > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+      (rb->mapping &&
+       (info_sz > rb->mapping->arena_block_buf_size ||
+        msg_sz > rb->mapping->arena_block_buf_size - info_sz))) {
     AERROR << "corrupted SHM arena block sizes on channel "
            << GlobalData::GetChannelById(channel_id) << ": msg_size=" << msg_sz
            << " info_size=" << info_sz << " capacity=" << rb->capacity;

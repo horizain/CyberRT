@@ -33,13 +33,13 @@ using apollo::cyber::base::WriteLockGuard;
 using apollo::cyber::croutine::RoutineState;
 
 std::shared_ptr<CRoutine> ChoreographyContext::NextRoutine() {
-  if (cyber_unlikely(stop_.load())) {
+  if (cyber_unlikely(stop_.load(std::memory_order_acquire))) {
     return nullptr;
   }
 
   ReadLockGuard<AtomicRWLock> lock(rq_lk_);
-  for (auto it : cr_queue_) {
-    auto cr = it.second;
+  for (const auto& entry : cr_queue_) {
+    const auto& cr = entry.second;
     if (!cr->Acquire()) {
       continue;
     }
@@ -59,26 +59,33 @@ bool ChoreographyContext::Enqueue(const std::shared_ptr<CRoutine>& cr) {
 }
 
 void ChoreographyContext::Notify() {
-  mtx_wq_.lock();
-  notify++;
-  mtx_wq_.unlock();
+  {
+    std::lock_guard<std::mutex> lk(mtx_wq_);
+    if (notify < std::numeric_limits<int>::max()) {
+      ++notify;
+    }
+  }
   cv_wq_.notify_one();
 }
 
 void ChoreographyContext::Wait() {
   std::unique_lock<std::mutex> lk(mtx_wq_);
-  cv_wq_.wait_for(lk, std::chrono::milliseconds(1000),
-                  [&]() { return notify > 0; });
+  cv_wq_.wait_for(lk, std::chrono::milliseconds(1000), [&]() {
+    return stop_.load(std::memory_order_acquire) || notify > 0;
+  });
+  if (stop_.load(std::memory_order_acquire)) {
+    return;
+  }
   if (notify > 0) {
-    notify--;
+    --notify;
   }
 }
 
 void ChoreographyContext::Shutdown() {
-  stop_.store(true);
-  mtx_wq_.lock();
-  notify = std::numeric_limits<unsigned char>::max();
-  mtx_wq_.unlock();
+  {
+    std::lock_guard<std::mutex> lk(mtx_wq_);
+    stop_.store(true, std::memory_order_release);
+  }
   cv_wq_.notify_all();
 }
 

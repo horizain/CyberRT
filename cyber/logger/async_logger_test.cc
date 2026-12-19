@@ -217,6 +217,73 @@ TEST(AsyncLoggerTest, MultiProducerFlushAndStop) {
   }
 }
 
+TEST(AsyncLoggerTest, InlineOverflowUnknownPrefixAndIdempotentStop) {
+  ScopedLogDir log_dir;
+  ASSERT_FALSE(log_dir.path().empty());
+
+  constexpr const char* kModule = "AsyncLoggerOverflow";
+  const std::string big_payload(1200, 'A');
+  const std::string small_msg = MakeLogMessage(kModule, "small-entry\n");
+  const std::string big_msg = MakeLogMessage(kModule, big_payload + "\n");
+  const std::string unknown_prefix =
+      "X0909 99:99:99.999999 99999 logger_test.cc:1] " +
+      std::string(LEFT_BRACKET) + kModule + RIGHT_BRACKET + "unknown-lvl\n";
+
+  {
+    AsyncLogger logger(google::base::GetLogger(google::INFO));
+    logger.Start();
+    const time_t ts = time(nullptr);
+    logger.Write(false, ts, small_msg.c_str(),
+                 static_cast<int>(small_msg.size()));
+    logger.Write(false, ts, big_msg.c_str(), static_cast<int>(big_msg.size()));
+    logger.Write(false, ts, unknown_prefix.c_str(),
+                 static_cast<int>(unknown_prefix.size()));
+    logger.Stop();
+    // Idempotent second Stop() must not crash or double-join.
+    logger.Stop();
+    EXPECT_GT(logger.flush_count(), 0U);
+    EXPECT_EQ(logger.drop_count(), 0U);
+  }
+
+  const std::string content = ReadModuleLogFile(log_dir.path(), kModule);
+  EXPECT_NE(content.find("small-entry\n"), std::string::npos);
+  EXPECT_NE(content.find(big_payload), std::string::npos);
+  EXPECT_NE(content.find("unknown-lvl\n"), std::string::npos);
+}
+
+TEST(AsyncLoggerTest, NeverStartedDestructorAndFlushAndFatalSentinel) {
+  // Never-started logger must destruct cleanly.
+  {
+    AsyncLogger unstarted(google::base::GetLogger(google::INFO));
+    EXPECT_EQ(unstarted.flush_count(), 0U);
+    EXPECT_EQ(unstarted.drop_count(), 0U);
+  }
+
+  ScopedLogDir log_dir;
+  ASSERT_FALSE(log_dir.path().empty());
+  constexpr const char* kModule = "AsyncLoggerFlushFatal";
+
+  {
+    AsyncLogger logger(google::base::GetLogger(google::INFO));
+    logger.Start();
+    const time_t ts = time(nullptr);
+    const std::string m1 = MakeLogMessage(kModule, "before-flush\n");
+    logger.Write(false, ts, m1.c_str(), static_cast<int>(m1.size()));
+    // Flush() must drain ring-buffered entries to disk before Stop().
+    logger.Flush();
+    const std::string mid_content = ReadModuleLogFile(log_dir.path(), kModule);
+    EXPECT_NE(mid_content.find("before-flush\n"), std::string::npos);
+
+    const std::string m2 = MakeLogMessage(kModule, "before-fatal\n");
+    logger.Write(false, ts, m2.c_str(), static_cast<int>(m2.size()));
+    // FATAL sentinel with nullptr message must trigger Stop() and drain.
+    logger.Write(true, 0, nullptr, 0);
+  }
+
+  const std::string final_content = ReadModuleLogFile(log_dir.path(), kModule);
+  EXPECT_NE(final_content.find("before-fatal\n"), std::string::npos);
+}
+
 }  // namespace logger
 }  // namespace cyber
 }  // namespace apollo

@@ -24,14 +24,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <ctime>
-#include <deque>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -85,10 +82,8 @@ class AsyncLogger : public google::base::Logger {
   void Start();
 
   /**
-   * @brief Stop the thread. Flush() and Write() must not be called after this.
-   * NOTE: this is currently only used in tests: in real life, we enable async
-   * logging once when the program starts and then never disable it.
-   * REQUIRES: Start() must have been called.
+   * @brief Stop the thread and drain any buffered messages. Safe to call
+   * multiple times or before Start().
    */
   void Stop();
 
@@ -128,69 +123,79 @@ class AsyncLogger : public google::base::Logger {
    */
   std::thread* LogThread() { return &log_thread_; }
 
+  uint64_t drop_count() const {
+    return drop_count_.load(std::memory_order_acquire);
+  }
+  uint64_t flush_count() const {
+    return flush_count_.load(std::memory_order_acquire);
+  }
+
  private:
-  // A buffered message.
-  //
-  // TODO(todd): using std::string for buffered messages is convenient but not
-  // as efficient as it could be. It's better to make the buffers just be
-  // Arenas and allocate both the message data and Msg struct from them, forming
-  // a linked list.
-  struct Msg {
-    time_t ts;
-    std::string message;
-    int32_t level;
-    Msg() : ts(0), message(), level(google::INFO) {}
-    Msg(time_t ts, std::string&& message, int32_t level)
-        : ts(ts), message(std::move(message)), level(level) {}
-    Msg(const Msg& rsh) {
-      ts = rsh.ts;
-      message = rsh.message;
-      level = rsh.level;
-    }
-    Msg(Msg&& rsh) {
-      ts = rsh.ts;
-      message = rsh.message;
-      level = rsh.level;
-    }
-    Msg& operator=(Msg&& rsh) {
-      ts = rsh.ts;
-      message = std::move(rsh.message);
-      level = rsh.level;
-      return *this;
-    }
-    Msg& operator=(const Msg& rsh) {
-      ts = rsh.ts;
-      message = rsh.message;
-      level = rsh.level;
-      return *this;
-    }
+  static constexpr size_t kRingCapacity = 4096;
+  static constexpr size_t kRingMask = kRingCapacity - 1;
+  // 448 B inline payload makes sizeof(RingSlot) == 512 B (2.0 MiB total ring).
+  static constexpr size_t kInlineMsgBytes = 448;
+
+  struct alignas(64) RingSlot {
+    std::atomic<uint64_t> seq{0};
+    time_t ts = 0;
+    int32_t level = 0;
+    size_t len = 0;
+    bool uses_overflow = false;
+    char inline_data[kInlineMsgBytes];
+    std::string overflow_data;
   };
 
+  struct BatchItem {
+    time_t ts = 0;
+    int32_t level = 0;
+    std::string message;
+  };
+
+  void EnqueueMessage(time_t timestamp, const char* message, size_t len);
   void RunThread();
-  void FlushBuffer(const std::unique_ptr<std::deque<Msg>>& msg);
+  size_t DrainRing();
+  void FlushBatch(std::vector<BatchItem>* batch);
 
   google::base::Logger* const wrapped_;
   std::thread log_thread_;
 
-  // Count of how many times the writer thread has flushed the buffers.
-  // 64 bits should be enough to never worry about overflow.
-  std::atomic<uint64_t> flush_count_ = {0};
+  // Count of how many times the writer thread has flushed non-empty batches.
+  std::atomic<uint64_t> flush_count_{0};
 
-  // Count of how many times the writer thread has dropped the log messages.
-  // 64 bits should be enough to never worry about overflow.
-  uint64_t drop_count_ = 0;
+  // Count of log messages dropped when the bounded lock-free ring is full.
+  std::atomic<uint64_t> drop_count_{0};
 
-  // The buffer to which application threads append new log messages.
-  std::unique_ptr<std::deque<Msg>> active_buf_;
+  // Bounded lock-free MPSC ring buffer.
+  std::unique_ptr<RingSlot[]> ring_;
+  alignas(64) std::atomic<uint64_t> enqueue_pos_{0};
+  alignas(64) uint64_t dequeue_pos_{0};
+  alignas(64) std::atomic<uint64_t> flushed_pos_{0};
 
-  // The buffer currently being flushed by the logger thread, cleared
-  // after a successful flush.
-  std::unique_ptr<std::deque<Msg>> flushing_buf_;
+  // Tracks active producers in Write() so Stop() drains deterministically.
+  alignas(64) std::atomic<uint32_t> in_flight_writers_{0};
+
+  // Consumer sleep/wake coordination (Dekker seq_cst fast path).
+  alignas(64) std::atomic<bool> consumer_sleeping_{false};
+  std::mutex wake_mtx_;
+  std::condition_variable wake_cv_;
+
+  // Notifies Flush() callers once flushed_pos_ advances.
+  std::mutex flush_wait_mtx_;
+  std::condition_variable flush_wait_cv_;
+
+  // Serializes Stop() calls for idempotency.
+  std::mutex stop_mtx_;
+
+  // Protects module_logger_map_ for this instance.
+  std::mutex module_logger_mutex_;
+
+  // Reusable batch buffer owned exclusively by consumer / Stop().
+  std::vector<BatchItem> batch_buf_;
 
   // Trigger for the logger thread to stop.
   enum State { INITTED, RUNNING, STOPPED };
-  std::atomic<State> state_ = {INITTED};
-  std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+  std::atomic<State> state_{INITTED};
   std::unordered_map<std::string, std::unique_ptr<LogFileObject>>
       module_logger_map_;
 

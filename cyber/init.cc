@@ -160,6 +160,7 @@ void PrefaultCurrentThreadStack(size_t requested_bytes) {
 #endif
 
 logger::AsyncLogger* async_logger = nullptr;
+google::base::Logger* prev_glog_logger = nullptr;
 
 void InitLogger(const char* binary_name) {
   const char* slash = strrchr(binary_name, '/');
@@ -176,13 +177,24 @@ void InitLogger(const char* binary_name) {
   google::SetLogDestination(google::FATAL, "");
 
   // Init async logger
-  async_logger = new ::apollo::cyber::logger::AsyncLogger(
-      google::base::GetLogger(FLAGS_minloglevel));
+  prev_glog_logger = google::base::GetLogger(FLAGS_minloglevel);
+  async_logger = new ::apollo::cyber::logger::AsyncLogger(prev_glog_logger);
   google::base::SetLogger(FLAGS_minloglevel, async_logger);
   async_logger->Start();
 }
 
-void StopLogger() { delete async_logger; }
+void StopLogger() {
+  if (async_logger == nullptr) {
+    return;
+  }
+  async_logger->Stop();
+  if (prev_glog_logger != nullptr) {
+    google::base::SetLogger(FLAGS_minloglevel, prev_glog_logger);
+    prev_glog_logger = nullptr;
+  }
+  delete async_logger;
+  async_logger = nullptr;
+}
 
 }  // namespace
 
@@ -256,7 +268,7 @@ bool Init(const char* binary_name, const std::string& dag_info) {
   }
 
   InitLogger(binary_name);
-  auto thread = const_cast<std::thread*>(async_logger->LogThread());
+  auto thread = async_logger->LogThread();
   scheduler::Instance()->SetInnerThreadAttr("async_log", thread);
   SysMo::Instance();
   std::signal(SIGINT, OnShutdown);
@@ -340,7 +352,6 @@ static void ClearImpl(bool process_exit) {
   } else {
     registry->UnloadAllPlugins();
   }
-  StopLogger();
 #if defined(__linux__)
   if (!process_exit) {
     std::lock_guard<std::mutex> lk(g_mlock_mutex);
@@ -353,6 +364,7 @@ static void ClearImpl(bool process_exit) {
     }
   }
 #endif
+  StopLogger();
   SetState(STATE_SHUTDOWN);
 }
 

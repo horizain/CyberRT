@@ -18,6 +18,7 @@
 #define CYBER_SCHEDULER_POLICY_CLASSIC_CONTEXT_H_
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -38,6 +39,7 @@ namespace cyber {
 namespace scheduler {
 
 static constexpr uint32_t MAX_PRIO = 20;
+static_assert(MAX_PRIO <= 32, "prio_mask_ requires MAX_PRIO <= 32");
 
 #define DEFAULT_GROUP_NAME "default_grp"
 
@@ -71,11 +73,17 @@ class ClassicContext : public ProcessorContext {
   alignas(CACHELINE_SIZE) static NOTIFY_GRP notify_grp_;
 
  private:
+  struct GroupTables {
+    LOCK_QUEUE *locks = nullptr;
+    MULTI_PRIO_QUEUE *croutines = nullptr;
+    std::atomic<uint32_t> *prio_mask = nullptr;
+  };
+
   void InitGroup(const std::string &group_name);
-  static std::pair<LOCK_QUEUE *, MULTI_PRIO_QUEUE *> GetGroupTables(
-      const std::string &group_name);
+  static GroupTables GetGroupTables(const std::string &group_name);
 
   static std::shared_mutex group_table_mutex_;
+  static std::unordered_map<std::string, std::atomic<uint32_t>> prio_mask_grp_;
 
   int *notify_cnt_ = nullptr;
   bool need_sleep_ = false;
@@ -84,6 +92,7 @@ class ClassicContext : public ProcessorContext {
   LOCK_QUEUE *lq_ = nullptr;
   MutexWrapper *mtx_wrapper_ = nullptr;
   CvWrapper *cw_ = nullptr;
+  std::atomic<uint32_t> *prio_mask_ = nullptr;
 
   // Kept for ABI layout compatibility.
   std::string current_grp;
