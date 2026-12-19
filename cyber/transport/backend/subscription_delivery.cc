@@ -350,8 +350,12 @@ class DeliveryPool {
         } else {
           fast_queue_.push_back(std::move(token));
           if (worker_count_ >= 2) {
-            wake_fast = true;
-            wake_regular = fast_queue_.size() > 1;
+            if (fast_worker_waiting_) {
+              wake_fast = true;
+              wake_regular = fast_queue_.size() > 1;
+            } else {
+              wake_regular = true;
+            }
           } else {
             wake_regular = true;
           }
@@ -450,9 +454,11 @@ class DeliveryPool {
         std::unique_lock<std::mutex> lk(mtx_);
         const bool fast_worker = IsFastWorkerLocked(index);
         if (fast_worker) {
+          fast_worker_waiting_ = true;
           fast_cv_.wait(lk, [this] {
             return stopping_ || !fast_queue_.empty();
           });
+          fast_worker_waiting_ = false;
         } else {
           regular_cv_.wait(lk, [this] {
             return stopping_ || !fast_queue_.empty() || !slow_queue_.empty();
@@ -492,6 +498,7 @@ class DeliveryPool {
   std::vector<std::thread> workers_;
   size_t worker_count_ = 0;
   uint32_t fair_toggle_ = 0;
+  bool fast_worker_waiting_ = false;
   bool started_ = false;
   bool stopping_ = false;
 #if defined(__linux__)
