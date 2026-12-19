@@ -293,6 +293,10 @@ void ShmDispatcher::ThreadFunc() {
 bool ShmDispatcher::Init() {
   host_id_ = common::Hash(GlobalData::Instance()->HostIp());
   notifier_ = NotifierFactory::CreateNotifier();
+  if (notifier_ == nullptr) {
+    AERROR << "Failed to create SHM notifier.";
+    return false;
+  }
   thread_ = std::thread(&ShmDispatcher::ThreadFunc, this);
   scheduler::Instance()->SetInnerThreadAttr("shm_disp", &thread_);
   // statistics::Statistics::Instance()->CreateSpan("protobuf_parse_time");

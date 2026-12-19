@@ -117,6 +117,134 @@ class ComponentDispatchSlotPool {
   std::vector<Slot> slots_;
 };
 
+// Lock-free, allocation-free callback in-flight gate with reentrancy tracking.
+// Hot path (alive == true): zero mutex locks, zero heap allocations.
+// Shutdown path (Close + Drain): Dekker seq_cst fence + cv_mtx wait without
+// lost wakeups or self-deadlock on reentrant Shutdown().
+class LockFreeCallbackGate {
+ public:
+  struct ScopedEntry {
+    std::shared_ptr<LockFreeCallbackGate> gate;
+    bool active = false;
+    explicit ScopedEntry(std::shared_ptr<LockFreeCallbackGate> g)
+        : gate(std::move(g)), active(gate && gate->TryEnter()) {}
+    ScopedEntry(const ScopedEntry&) = delete;
+    ScopedEntry& operator=(const ScopedEntry&) = delete;
+    ~ScopedEntry() {
+      if (active && gate) {
+        gate->Leave();
+      }
+    }
+    explicit operator bool() const { return active; }
+  };
+
+  bool TryEnter() {
+    in_flight_.fetch_add(1, std::memory_order_seq_cst);
+    if (!alive_.load(std::memory_order_seq_cst)) {
+      in_flight_.fetch_sub(1, std::memory_order_seq_cst);
+      {
+        std::lock_guard<std::mutex> lk(cv_mtx_);
+      }
+      cv_.notify_all();
+      return false;
+    }
+    AdjustThreadDepth(this, +1);
+    return true;
+  }
+
+  void Leave() {
+    AdjustThreadDepth(this, -1);
+    in_flight_.fetch_sub(1, std::memory_order_seq_cst);
+    if (!alive_.load(std::memory_order_seq_cst)) {
+      {
+        std::lock_guard<std::mutex> lk(cv_mtx_);
+      }
+      cv_.notify_all();
+    }
+  }
+
+  void Close() { alive_.store(false, std::memory_order_seq_cst); }
+
+  void Drain() {
+    Close();
+    const int self_cnt = CurrentThreadDepth(this);
+    std::unique_lock<std::mutex> lk(cv_mtx_);
+    cv_.wait(lk, [&]() {
+      return in_flight_.load(std::memory_order_seq_cst) <= self_cnt;
+    });
+  }
+
+ private:
+  struct TlsDepthTracker {
+    static constexpr size_t kInlineSlots = 8;
+    struct Slot {
+      const void* key = nullptr;
+      int depth = 0;
+    };
+    Slot slots[kInlineSlots]{};
+    std::unordered_map<const void*, int> overflow;
+
+    void Adjust(const void* key, int delta) {
+      for (auto& s : slots) {
+        if (s.key == key) {
+          s.depth += delta;
+          if (s.depth <= 0) {
+            s.key = nullptr;
+            s.depth = 0;
+          }
+          return;
+        }
+      }
+      if (delta > 0) {
+        for (auto& s : slots) {
+          if (s.key == nullptr) {
+            s.key = key;
+            s.depth = delta;
+            return;
+          }
+        }
+        overflow[key] += delta;
+      } else {
+        auto it = overflow.find(key);
+        if (it != overflow.end()) {
+          it->second += delta;
+          if (it->second <= 0) {
+            overflow.erase(it);
+          }
+        }
+      }
+    }
+
+    int Depth(const void* key) const {
+      for (const auto& s : slots) {
+        if (s.key == key) {
+          return s.depth;
+        }
+      }
+      auto it = overflow.find(key);
+      return (it == overflow.end()) ? 0 : it->second;
+    }
+  };
+
+  static TlsDepthTracker& Tracker() {
+    thread_local TlsDepthTracker tracker;
+    return tracker;
+  }
+
+  static void AdjustThreadDepth(const void* key, int delta) {
+    Tracker().Adjust(key, delta);
+  }
+
+  static int CurrentThreadDepth(const void* key) {
+    return Tracker().Depth(key);
+  }
+
+  std::atomic<bool> alive_{true};
+  std::atomic<int64_t> in_flight_{0};
+  std::mutex cv_mtx_;
+  std::condition_variable cv_;
+};
+
 // Per-(backend_id, channel_name) ref-counted bridge from V11 plugin transport
 // into DataDispatcher<MessageT>, so Component<...> DAGs (which wait on
 // DataVisitor in MODE_REALITY) are driven cleanly with exactly one dispatch
@@ -163,30 +291,10 @@ class PluginDataDispatchRegistry {
         channel_name,
         [channel_id, state](const void* data, size_t size,
                             const transport::MessageInfo&) {
-          const auto tid = std::this_thread::get_id();
-          {
-            std::lock_guard<std::mutex> slk(state->mtx);
-            if (!state->alive) {
-              return;
-            }
-            ++state->in_flight;
-            ++state->active_threads[tid];
+          LockFreeCallbackGate::ScopedEntry guard(state->gate);
+          if (!guard) {
+            return;
           }
-          struct Guard {
-            std::shared_ptr<DispatchState> s;
-            std::thread::id t;
-            ~Guard() {
-              std::lock_guard<std::mutex> slk(s->mtx);
-              --s->in_flight;
-              auto it = s->active_threads.find(t);
-              if (it != s->active_threads.end() && --it->second == 0) {
-                s->active_threads.erase(it);
-              }
-              if (s->in_flight == 0 || !s->alive) {
-                s->cv.notify_all();
-              }
-            }
-          } guard{state, tid};
 
           auto* dispatcher = data::DataDispatcher<MessageT>::Instance();
           if (!dispatcher->HasBuffers(channel_id)) {
@@ -255,32 +363,21 @@ class PluginDataDispatchRegistry {
       entries_.erase(it);
       cv_.notify_all();
     }
-    if (state) {
-      std::lock_guard<std::mutex> slk(state->mtx);
-      state->alive = false;
+    if (state && state->gate) {
+      state->gate->Close();
     }
     if (sub_id != 0) {
       transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
     }
-    if (state) {
-      const auto self_tid = std::this_thread::get_id();
-      std::unique_lock<std::mutex> slk(state->mtx);
-      state->cv.wait(slk, [&]() {
-        auto it = state->active_threads.find(self_tid);
-        const int self_cnt =
-            (it == state->active_threads.end()) ? 0 : it->second;
-        return state->in_flight == self_cnt;
-      });
+    if (state && state->gate) {
+      state->gate->Drain();
     }
   }
 
  private:
   struct DispatchState {
-    std::mutex mtx;
-    std::condition_variable cv;
-    bool alive = true;
-    int in_flight = 0;
-    std::unordered_map<std::thread::id, int> active_threads;
+    std::shared_ptr<LockFreeCallbackGate> gate =
+        std::make_shared<LockFreeCallbackGate>();
   };
 
   struct Entry {
@@ -350,7 +447,7 @@ class Reader : public ReaderBase {
     std::lock_guard<std::mutex> lk(plugin_mtx_);
     qos_event_cb_ = cb;
     if (plugin_sub_state_) {
-      std::lock_guard<std::mutex> slk(plugin_sub_state_->mtx);
+      std::lock_guard<std::mutex> slk(plugin_sub_state_->qos_cb_mtx);
       plugin_sub_state_->qos_event_cb = std::move(cb);
     }
   }
@@ -379,11 +476,9 @@ class Reader : public ReaderBase {
 
  private:
   struct PluginSubState {
-    std::mutex mtx;
-    std::condition_variable cv;
-    bool alive = true;
-    int in_flight = 0;
-    std::unordered_map<std::thread::id, int> active_threads;
+    std::shared_ptr<detail::LockFreeCallbackGate> gate =
+        std::make_shared<detail::LockFreeCallbackGate>();
+    std::mutex qos_cb_mtx;
     transport::QosEventCallback qos_event_cb;
   };
 
@@ -478,17 +573,10 @@ void Reader<MessageT>::Observe() {
 template <typename MessageT>
 void Reader<MessageT>::DrainPluginState(
     const std::shared_ptr<PluginSubState>& state) {
-  if (!state) {
+  if (!state || !state->gate) {
     return;
   }
-  const auto self_tid = std::this_thread::get_id();
-  std::unique_lock<std::mutex> lk(state->mtx);
-  state->cv.wait(lk, [&]() {
-    auto it = state->active_threads.find(self_tid);
-    const int self_cnt =
-        (it == state->active_threads.end()) ? 0 : it->second;
-    return state->in_flight == self_cnt;
-  });
+  state->gate->Drain();
 }
 
 template <typename MessageT>
@@ -606,44 +694,24 @@ bool Reader<MessageT>::Init() {
           transport::TransportQosFromProto(role_attr_.qos_profile());
       {
         std::lock_guard<std::mutex> lk(plugin_mtx_);
-        std::lock_guard<std::mutex> slk(state->mtx);
+        std::lock_guard<std::mutex> qlk(state->qos_cb_mtx);
         state->qos_event_cb = qos_event_cb_;
       }
       transport::QosEventCallback qos_cb_copy;
       if (qos.HasTimers()) {
         qos_cb_copy = [state](const transport::QosEvent& ev) {
-          const auto tid = std::this_thread::get_id();
+          detail::LockFreeCallbackGate::ScopedEntry guard(state->gate);
+          if (!guard) {
+            return;
+          }
           transport::QosEventCallback cb;
           {
-            std::lock_guard<std::mutex> slk(state->mtx);
-            if (!state->alive) {
-              return;
-            }
+            std::lock_guard<std::mutex> qlk(state->qos_cb_mtx);
             cb = state->qos_event_cb;
-            if (!cb) {
-              return;
-            }
-            ++state->in_flight;
-            ++state->active_threads[tid];
           }
-          struct QosInFlightGuard {
-            std::shared_ptr<PluginSubState> st;
-            std::thread::id tid;
-            ~QosInFlightGuard() {
-              std::lock_guard<std::mutex> slk(st->mtx);
-              --st->in_flight;
-              auto it = st->active_threads.find(tid);
-              if (it != st->active_threads.end() && --it->second <= 0) {
-                st->active_threads.erase(it);
-              }
-              // Shutdown may run from another in-flight callback; DrainPluginState
-              // then waits on this thread's self count, not a zero in_flight.
-              if (st->in_flight == 0 || !st->alive) {
-                st->cv.notify_all();
-              }
-            }
-          } guard{state, tid};
-          cb(ev);
+          if (cb) {
+            cb(ev);
+          }
         };
       }
       const bool component_path = component_input_ || component_dispatch_id_;
@@ -660,30 +728,10 @@ bool Reader<MessageT>::Init() {
           ingress_steady_ns = detail::SteadyNowNs();
         }
         const uint64_t send_time_ns = info.send_time();
-        const auto tid = std::this_thread::get_id();
-        {
-          std::lock_guard<std::mutex> lk(state->mtx);
-          if (!state->alive) {
-            return;
-          }
-          ++state->in_flight;
-          ++state->active_threads[tid];
+        detail::LockFreeCallbackGate::ScopedEntry guard(state->gate);
+        if (!guard) {
+          return;
         }
-        struct InFlightGuard {
-          std::shared_ptr<PluginSubState> s;
-          std::thread::id t;
-          ~InFlightGuard() {
-            std::lock_guard<std::mutex> lk(s->mtx);
-            --s->in_flight;
-            auto it = s->active_threads.find(t);
-            if (it != s->active_threads.end() && --it->second == 0) {
-              s->active_threads.erase(it);
-            }
-            if (s->in_flight == 0 || !s->alive) {
-              s->cv.notify_all();
-            }
-          }
-        } guard{state, tid};
 
         if constexpr (message::IsPodMessageV<MessageT>) {
           const bool dispatched = message::DispatchPodView<MessageT>(
@@ -788,9 +836,8 @@ bool Reader<MessageT>::Init() {
                 role_attr_.channel_id(), role_attr_.channel_name(),
                 routed_backend, qos);
         if (dispatch_key.empty()) {
-          {
-            std::lock_guard<std::mutex> lk(state->mtx);
-            state->alive = false;
+          if (state->gate) {
+            state->gate->Close();
           }
           transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
           DrainPluginState(state);
@@ -820,9 +867,8 @@ bool Reader<MessageT>::Init() {
         }
       }
       if (shutdown_raced) {
-        {
-          std::lock_guard<std::mutex> lk(state->mtx);
-          state->alive = false;
+        if (state->gate) {
+          state->gate->Close();
         }
         transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);
         DrainPluginState(state);
@@ -928,9 +974,8 @@ void Reader<MessageT>::Shutdown() {
     state = std::move(plugin_sub_state_);
   }
   if (plugin_backend != nullptr || state != nullptr || !dispatch_key.empty()) {
-    if (state != nullptr) {
-      std::lock_guard<std::mutex> lk(state->mtx);
-      state->alive = false;
+    if (state != nullptr && state->gate) {
+      state->gate->Close();
     }
     if (sub_id != 0) {
       transport::HybridTransportRouter::Global()->UnsubscribeScoped(sub_id);

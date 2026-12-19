@@ -18,6 +18,7 @@
 #define CYBER_TRANSPORT_DISPATCHER_SHM_DISPATCHER_H_
 
 #include <cstring>
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <thread>
@@ -171,44 +172,52 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
     auto listener_adapter = [listener, self_attr](
                                 const std::shared_ptr<ReadableBlock>& rb,
                                 const MessageInfo& msg_info) {
+      if (!rb || rb->buf == nullptr || rb->validated_msg_size == 0) {
+        return;
+      }
       auto msg = std::make_shared<MessageT>();
-      // TODO(ALL): read config from msg_info
       auto arena_manager = ProtobufArenaManager::Instance();
       auto msg_wrapper = arena_manager->CreateMessageWrapper();
-      memcpy(msg_wrapper->GetData(), rb->buf, 1024);
-      MessageT* msg_p;
+      constexpr size_t kWrapperBytes =
+          sizeof(message::ArenaMessageWrapperDataStruct);
+      const size_t copy_bytes =
+          std::min<size_t>(rb->validated_msg_size, kWrapperBytes);
+      std::memset(msg_wrapper->GetData(), 0, kWrapperBytes);
+      std::memcpy(msg_wrapper->GetData(), rb->buf, copy_bytes);
+      MessageT* msg_p = nullptr;
       if (!message::ParseFromArenaMessageWrapper(msg_wrapper.get(), msg.get(),
-                                                 &msg_p)) {
+                                                 &msg_p) ||
+          msg_p == nullptr) {
         AERROR << "ParseFromArenaMessageWrapper failed";
+        return;
       }
-      // msg->CopyFrom(*msg_p);
-      // msg = arena_manager->LoadMessage<MessageT>(msg_wrapper.get())
       auto segment = arena_manager->GetSegment(self_attr.channel_id());
-      auto msg_addr = reinterpret_cast<uint64_t>(msg_p);
-      msg.reset(reinterpret_cast<MessageT*>(msg_addr),
-                [arena_manager, segment, msg_wrapper](MessageT* p) {
-                  // fprintf(stderr, "msg deleter invoked\n");
-                  // auto related_blocks =
-                  //     arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());
-                  // for (auto block_index : related_blocks) {
-                  //   // segment->ReleaseBlockForReadByIndex(block_index);
-                  //   segment->RemoveBlockReadLock(block_index);
-                  // }
-                });
+      if (!segment) {
+        AERROR << "Arena segment not found for channel: "
+               << self_attr.channel_id();
+        return;
+      }
       auto related_blocks_for_lock =
           arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());
-      for (int i = 0; i < related_blocks_for_lock.size(); ++i) {
+      for (size_t i = 0; i < related_blocks_for_lock.size(); ++i) {
         auto block_index = related_blocks_for_lock[i];
         if (!segment->AddBlockReadLock(block_index)) {
           AWARN << "failed to acquire block for read, channel: "
                 << self_attr.channel_id() << " index: " << block_index;
-          for (int j = 0; j < i; ++j) {
-            // restore the lock
+          for (size_t j = 0; j < i; ++j) {
             segment->RemoveBlockReadLock(related_blocks_for_lock[j]);
           }
           return;
         }
       }
+      msg.reset(msg_p,
+                [segment, msg_wrapper,
+                 locked_blocks = std::move(related_blocks_for_lock)](
+                    MessageT*) {
+                  for (auto block_index : locked_blocks) {
+                    segment->RemoveBlockReadLock(block_index);
+                  }
+                });
 
       auto send_time = msg_info.send_time();
 
@@ -229,12 +238,6 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
       statistics::Statistics::Instance()->SetProcStatus(self_attr,
                                                         recv_time / 1000);
       listener(msg, msg_info);
-      auto related_blocks =
-          arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());
-      for (auto block_index : related_blocks) {
-        // segment->ReleaseBlockForReadByIndex(block_index);
-        segment->RemoveBlockReadLock(block_index);
-      }
     };
 
     AddArenaListener<ReadableBlock>(self_attr, listener_adapter);
@@ -286,43 +289,52 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
     auto listener_adapter = [listener, self_attr](
                                 const std::shared_ptr<ReadableBlock>& rb,
                                 const MessageInfo& msg_info) {
+      if (!rb || rb->buf == nullptr || rb->validated_msg_size == 0) {
+        return;
+      }
       auto msg = std::make_shared<MessageT>();
       auto arena_manager = ProtobufArenaManager::Instance();
       auto msg_wrapper = arena_manager->CreateMessageWrapper();
-      memcpy(msg_wrapper->GetData(), rb->buf, 1024);
-      MessageT* msg_p;
+      constexpr size_t kWrapperBytes =
+          sizeof(message::ArenaMessageWrapperDataStruct);
+      const size_t copy_bytes =
+          std::min<size_t>(rb->validated_msg_size, kWrapperBytes);
+      std::memset(msg_wrapper->GetData(), 0, kWrapperBytes);
+      std::memcpy(msg_wrapper->GetData(), rb->buf, copy_bytes);
+      MessageT* msg_p = nullptr;
       if (!message::ParseFromArenaMessageWrapper(msg_wrapper.get(), msg.get(),
-                                                 &msg_p)) {
+                                                 &msg_p) ||
+          msg_p == nullptr) {
         AERROR << "ParseFromArenaMessageWrapper failed";
+        return;
       }
-      // msg->CopyFrom(*msg_p);
-      // msg = arena_manager->LoadMessage<MessageT>(msg_wrapper.get())
       auto segment = arena_manager->GetSegment(self_attr.channel_id());
-      auto msg_addr = reinterpret_cast<uint64_t>(msg_p);
-      msg.reset(reinterpret_cast<MessageT*>(msg_addr),
-                [arena_manager, segment, msg_wrapper](MessageT* p) {
-                  // fprintf(stderr, "msg deleter invoked\n");
-                  // auto related_blocks =
-                  //     arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());
-                  // for (auto block_index : related_blocks) {
-                  //   // segment->ReleaseBlockForReadByIndex(block_index);
-                  //   segment->RemoveBlockReadLock(block_index);
-                  // }
-                });
+      if (!segment) {
+        AERROR << "Arena segment not found for channel: "
+               << self_attr.channel_id();
+        return;
+      }
       auto related_blocks_for_lock =
           arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());
-      for (int i = 0; i < related_blocks_for_lock.size(); ++i) {
+      for (size_t i = 0; i < related_blocks_for_lock.size(); ++i) {
         auto block_index = related_blocks_for_lock[i];
         if (!segment->AddBlockReadLock(block_index)) {
           AWARN << "failed to acquire block for read, channel: "
                 << self_attr.channel_id() << " index: " << block_index;
-          for (int j = 0; j < i; ++j) {
-            // restore the lock
+          for (size_t j = 0; j < i; ++j) {
             segment->RemoveBlockReadLock(related_blocks_for_lock[j]);
           }
           return;
         }
       }
+      msg.reset(msg_p,
+                [segment, msg_wrapper,
+                 locked_blocks = std::move(related_blocks_for_lock)](
+                    MessageT*) {
+                  for (auto block_index : locked_blocks) {
+                    segment->RemoveBlockReadLock(block_index);
+                  }
+                });
 
       auto send_time = msg_info.send_time();
 
@@ -336,19 +348,13 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
       // sampling in microsecond
       auto tran_diff = (recv_time - send_time) / 1000;
       if (tran_diff > 0) {
+        // sample transport latency in microsecond
         statistics::Statistics::Instance()->SamplingTranLatency<uint64_t>(
             self_attr, tran_diff);
       }
       statistics::Statistics::Instance()->SetProcStatus(self_attr,
                                                         recv_time / 1000);
-
       listener(msg, msg_info);
-      auto related_blocks =
-          arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());
-      for (auto block_index : related_blocks) {
-        // segment->ReleaseBlockForReadByIndex(block_index);
-        segment->RemoveBlockReadLock(block_index);
-      }
     };
 
     AddArenaListener<ReadableBlock>(self_attr, opposite_attr, listener_adapter);

@@ -627,13 +627,19 @@ bool Segment::Recreate(const uint64_t& msg_size) {
   if (msg_size > ShmConf::MaxMessageSize()) {
     return false;
   }
-  if (!Remove()) {
-    return false;
-  }
-  init_ = false;
+  // Mark need_remap BEFORE unlinking the SHM object so peers never split-brain
+  // if this process is SIGKILLed between unlink and state update.
+  const bool prev_need_remap = (state_ != nullptr) ? state_->need_remap() : false;
   if (state_ != nullptr) {
     state_->set_need_remap(true);
   }
+  if (!Remove()) {
+    if (state_ != nullptr) {
+      state_->set_need_remap(prev_need_remap);
+    }
+    return false;
+  }
+  init_ = false;
   Reset();
   conf_.Update(msg_size);
   return OpenOrCreate();

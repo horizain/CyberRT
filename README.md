@@ -322,7 +322,7 @@ RC2 候选包使用 `libcyber.so.11`、传输插件 ABI 6 和默认 v4 通知环
 - **实机环境**：RK3588（`aarch64`，8 核 ARMv8，3.8 GiB RAM，`ulimit -l 64 MiB`，`ulimit -r 0`），Ubuntu 22.04.3 LTS（`jammy`），内核 `Linux 5.10.157 SMP PREEMPT`。
 - **部署与测试覆盖（22 / 22 套全部通过）**：
   - `setup.bash` 在 `bash -euo pipefail` 严格模式下正常生效并自动配置 `CYBER_PATH` 与 `CYBER_ZENOH_PLUGIN_PATH`；`mainboard`、`cyber_monitor`、`cyber_recorder`、`cyber_v11_ctl` 通过 `$ORIGIN/../lib:$ORIGIN/../lib/cyber/plugins` RPATH 零缺失链接运行。
-  - **22 / 22** 核心测试套件实机全部通过，覆盖 SHM Arena 安全（含 Protobuf 3.12 `< 3.15` 兼容）、Futex `SIGKILL` 僵尸写锁自愈、4 MiB `LoanedMessage`、ABI v2 插件 `dlopen`、DMA-BUF `ExtHandle`、`RtTimer`、ARM64 绑核调度、`swap_aarch64.S` 协程切换、MCAP 录制回放、POD 零反序列化、三路隔离、混沌恢复、时钟同步、ACL 安全策略、Lifecycle + Watchdog、QoS、V11 Monitor、Metrics 导出、多传感器同步器、`cyber_v11_ctl` 与 E2E 系统测试（注：该轮交叉编译未链接外部 Rust/C 原生 `zenoh-c` / `iceoryx2-cxx`，对应 4 条子用例按预期自动 skip，走 ABI v2 插件与回退路径）。
+  - **22 / 22** 核心测试套件实机全部通过，覆盖 SHM Arena 安全（含 Protobuf 3.12 `< 3.15` 兼容）、Futex `SIGKILL` 僵尸写锁自愈、4 MiB `LoanedMessage`、ABI v6 插件 `dlopen`、DMA-BUF `ExtHandle`、`RtTimer`、ARM64 绑核调度、`swap_aarch64.S` 协程切换、MCAP 录制回放、POD 零反序列化、三路隔离、混沌恢复、时钟同步、ACL 安全策略、Lifecycle + Watchdog、QoS、V11 Monitor、Metrics 导出、多传感器同步器、`cyber_v11_ctl` 与 E2E 系统测试（注：该轮交叉编译未链接外部 Rust/C 原生 `zenoh-c` / `iceoryx2-cxx`，对应 4 条子用例按预期自动 skip，走 ABI v6 插件与回退路径）。
 - **实机基准数据**：
 
 | 基准项 | 负载规格 | P50 (μs) | P99 (μs) | 对比 / 备注 |

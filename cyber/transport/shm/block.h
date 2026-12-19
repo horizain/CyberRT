@@ -68,6 +68,10 @@ class Block {
   void ReleaseReadLock();
   void SimulateDeadWriterLockForTest(int32_t dead_pid);
   void SimulateDeadReaderLockForTest(int32_t dead_pid);
+  void SimulateReusedPidWriterLockForTest(int32_t pid,
+                                          uint64_t stale_start_time_ticks);
+  void SimulateReusedPidReaderLockForTest(int32_t pid,
+                                          uint64_t stale_start_time_ticks);
 
   static const int32_t kRWLockFree;
   static const int32_t kWriteExclusive;
@@ -91,6 +95,10 @@ class Block {
 
   // Single source of truth for active reader locks (PID leases).
   std::atomic<int32_t> reader_pids_[kMaxTrackedReaders];
+  // /proc/<pid>/stat field 22 (starttime in clock ticks) for PID-reuse
+  // detection during SIGKILL crash recovery (0 = legacy/unset).
+  std::atomic<uint64_t> writer_start_time_ticks_ = {0};
+  std::atomic<uint64_t> reader_start_time_ticks_[kMaxTrackedReaders];
 };
 
 }  // namespace transport
