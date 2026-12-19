@@ -389,7 +389,24 @@ class ZenohTransportBackend final : public ITransportBackend
   }
 #endif
 
-  ~ZenohTransportBackend() override { Shutdown(); }
+  struct HandleLifeGuard {
+    std::shared_mutex mtx;
+    std::atomic<bool> alive{true};
+  };
+
+  ~ZenohTransportBackend() override {
+    {
+      std::unique_lock<std::shared_mutex> glk(handle_life_guard_->mtx);
+      handle_life_guard_->alive.store(false, std::memory_order_release);
+    }
+    Shutdown();
+  }
+
+ private:
+  std::shared_ptr<HandleLifeGuard> handle_life_guard_ =
+      std::make_shared<HandleLifeGuard>();
+
+ public:
 
   std::string Name() const override { return "zenoh"; }
 
@@ -900,6 +917,9 @@ class ZenohTransportBackend final : public ITransportBackend
     config_ = config;
     bulk_pins_ = split_bulk_pins;
     control_pins_ = split_control_pins;
+    has_split_lanes_.store(
+        session_valid_[kControlLane] || session_valid_[kBulkLane],
+        std::memory_order_release);
     lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
     state_ = LifecycleState::kRunning;
     initialized_.store(true, std::memory_order_release);
@@ -935,8 +955,7 @@ class ZenohTransportBackend final : public ITransportBackend
       state_ = LifecycleState::kShuttingDown;
       lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
       initialized_.store(false, std::memory_order_release);
-      bulk_pins_.clear();
-      control_pins_.clear();
+      has_split_lanes_.store(false, std::memory_order_release);
 #if defined(Z_FEATURE_UNSTABLE_API)
       if (shutdown_cancel_valid_) {
         z_cancellation_token_clone(&cancel_to_trigger, z_loan(shutdown_cancel_));
@@ -980,6 +999,11 @@ class ZenohTransportBackend final : public ITransportBackend
     // Wait for all in-flight Publish() calls before dropping publishers/session.
     {
       std::unique_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        bulk_pins_.clear();
+        control_pins_.clear();
+      }
       pubs.clear();
 
 #if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
@@ -1319,6 +1343,352 @@ class ZenohTransportBackend final : public ITransportBackend
     return ITransportBackend::PublishLoaned(channel, std::move(buffer), info);
 #endif
   }
+
+  PublisherHandlePtr CreatePublisherHandle(
+      const std::string& channel) override {
+    if (channel.empty()) {
+      return nullptr;
+    }
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) {
+      return nullptr;
+    }
+    return std::make_shared<BoundPublisherHandle>(
+        this, handle_life_guard_, backend_id(), channel, key);
+  }
+
+ private:
+  class BoundPublisherHandle final : public IPublisherHandle {
+   public:
+    BoundPublisherHandle(ZenohTransportBackend* owner,
+                         std::shared_ptr<HandleLifeGuard> life_guard,
+                         uint64_t bid, std::string channel, std::string key)
+        : owner_(owner),
+          life_guard_(std::move(life_guard)),
+          backend_id_(bid),
+          channel_(std::move(channel)),
+          key_(std::move(key)) {}
+
+    uint64_t backend_id() const noexcept override { return backend_id_; }
+    const std::string& channel() const noexcept override { return channel_; }
+    bool SupportsZeroCopyLoan() const noexcept override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return false;
+      }
+      return owner_->SupportsZeroCopyLoan();
+    }
+
+    LoanedBuffer Loan(size_t size) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return LoanedBuffer{};
+      }
+      return owner_->LoanWithNormalizedKey(key_, size);
+    }
+
+    bool Publish(const void* data, size_t size,
+                 const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return false;
+      }
+      return owner_->PublishBound(key_, data, size, info, &cache_mtx_,
+                                  &cached_pub_, &cached_epoch_,
+                                  &cached_lane_);
+    }
+
+    bool PublishLoaned(LoanedBuffer&& buffer,
+                       const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        buffer.reset();
+        return false;
+      }
+      return owner_->PublishLoanedBound(key_, std::move(buffer), info,
+                                        &cache_mtx_, &cached_pub_,
+                                        &cached_epoch_, &cached_lane_);
+    }
+
+   private:
+    ZenohTransportBackend* owner_;
+    std::shared_ptr<HandleLifeGuard> life_guard_;
+    uint64_t backend_id_;
+    std::string channel_;
+    std::string key_;
+    std::mutex cache_mtx_;
+    std::weak_ptr<PublisherHolder> cached_pub_;
+    uint64_t cached_epoch_{0};
+    int cached_lane_{-1};
+  };
+
+  int SelectLaneForChannelLocked(const std::string& key,
+                                 size_t msg_size) const noexcept {
+    int lane = kPrimaryLane;
+    if (!IsPrimaryReservedKey(key)) {
+      if (control_pins_.count(key)) {
+        if (!session_valid_[kControlLane]) return -1;
+        lane = kControlLane;
+      } else if (bulk_pins_.count(key)) {
+        if (!session_valid_[kBulkLane]) return -1;
+        lane = kBulkLane;
+      } else if (session_valid_[kBulkLane] && msg_size >= bulk_threshold_) {
+        lane = kBulkLane;
+      }
+    }
+    return lane;
+  }
+
+  std::shared_ptr<PublisherHolder> ResolveBoundPublisher(
+      const std::string& key, size_t msg_size, std::mutex* cache_mtx,
+      std::weak_ptr<PublisherHolder>* cached_pub, uint64_t* cached_epoch,
+      int* cached_lane) {
+    const uint64_t cur_epoch =
+        lifecycle_epoch_.load(std::memory_order_acquire);
+    int desired_lane = kPrimaryLane;
+    if (!has_split_lanes_.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> clk(*cache_mtx);
+      if (*cached_epoch == cur_epoch && *cached_lane == kPrimaryLane) {
+        if (auto p = cached_pub->lock(); p && p->valid) {
+          return p;
+        }
+      }
+    }
+    std::shared_ptr<PublisherHolder> pub;
+    std::shared_ptr<PublisherHolder> dropped_probe;
+    uint64_t locked_epoch = cur_epoch;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (state_ != LifecycleState::kRunning) {
+        return nullptr;
+      }
+      desired_lane = SelectLaneForChannelLocked(key, msg_size);
+      if (desired_lane < 0) {
+        return nullptr;
+      }
+      locked_epoch = lifecycle_epoch_.load(std::memory_order_acquire);
+      pub = AcquireDataPublisherLocked(key, msg_size, &dropped_probe);
+    }
+    dropped_probe.reset();
+    if (pub && pub->valid) {
+      std::lock_guard<std::mutex> clk(*cache_mtx);
+      if (*cached_epoch <= locked_epoch) {
+        *cached_pub = pub;
+        *cached_epoch = locked_epoch;
+        *cached_lane = desired_lane;
+      }
+    }
+    return pub;
+  }
+
+  LoanedBuffer LoanWithNormalizedKey(const std::string& key, size_t size) {
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return LoanedBuffer{};
+    }
+#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return LoanedBuffer{};
+    }
+    const size_t pool_bytes = shm_pool_bytes_.load(std::memory_order_acquire);
+    const size_t thresh = shm_threshold_.load(std::memory_order_acquire);
+    if (has_shm_provider_.load(std::memory_order_acquire) && size >= thresh &&
+        size <= (pool_bytes / 4) * 3) {
+      auto state = std::make_shared<ZenohLoanState>();
+      std::lock_guard<std::mutex> shm_lk(shm_mtx_);
+      if (has_shm_provider_.load(std::memory_order_acquire) && shm_provider_ &&
+          shm_provider_->valid) {
+        z_buf_layout_alloc_result_t alloc_res;
+        z_shm_provider_alloc_gc_defrag(
+            &alloc_res, z_loan(shm_provider_->provider), size);
+        if (alloc_res.status == ZC_BUF_LAYOUT_ALLOC_STATUS_OK) {
+          state->provider = shm_provider_;
+          state->shm_buf = alloc_res.buf;
+          state->epoch = lifecycle_epoch_.load(std::memory_order_acquire);
+          state->consumed = false;
+          uint8_t* ptr = z_shm_mut_data_mut(z_loan_mut(state->shm_buf));
+          if (ptr != nullptr || size == 0) {
+            return MakeLoanedBuffer(ptr, size, size, /*is_zero_copy=*/true,
+                                    std::move(state), key);
+          }
+        }
+      }
+    }
+#endif
+    auto buf = std::make_shared<std::vector<uint8_t>>(size);
+    uint8_t* ptr = buf->empty() ? nullptr : buf->data();
+    return MakeLoanedBuffer(ptr, size, size, /*is_zero_copy=*/false,
+                            std::move(buf), key);
+  }
+
+  bool PublishBound(const std::string& key, const void* data, size_t size,
+                    const MessageInfo& info, std::mutex* cache_mtx,
+                    std::weak_ptr<PublisherHolder>* cached_pub,
+                    uint64_t* cached_epoch, int* cached_lane) {
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (size > 0 && data == nullptr) {
+      return false;
+    }
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto pub = ResolveBoundPublisher(key, size, cache_mtx, cached_pub,
+                                     cached_epoch, cached_lane);
+    if (!pub) {
+      return false;
+    }
+    z_owned_bytes_t payload;
+    bool built_payload = false;
+#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
+    const size_t pool_bytes = shm_pool_bytes_.load(std::memory_order_acquire);
+    const size_t thresh = shm_threshold_.load(std::memory_order_acquire);
+    if (has_shm_provider_.load(std::memory_order_acquire) && size >= thresh &&
+        size <= (pool_bytes / 4) * 3) {
+      std::lock_guard<std::mutex> shm_lk(shm_mtx_);
+      if (has_shm_provider_.load(std::memory_order_acquire) && shm_provider_ &&
+          shm_provider_->valid) {
+        z_buf_layout_alloc_result_t alloc_res;
+        z_shm_provider_alloc_gc_defrag(
+            &alloc_res, z_loan(shm_provider_->provider), size);
+        if (alloc_res.status == ZC_BUF_LAYOUT_ALLOC_STATUS_OK) {
+          uint8_t* dst = z_shm_mut_data_mut(z_loan_mut(alloc_res.buf));
+          if (dst != nullptr || size == 0) {
+            if (size > 0) {
+              std::memcpy(dst, data, size);
+            }
+            if (z_bytes_from_shm_mut(&payload, z_move(alloc_res.buf)) == Z_OK) {
+              built_payload = true;
+            }
+          } else {
+            z_drop(z_move(alloc_res.buf));
+          }
+        }
+      }
+    }
+#endif
+    if (!built_payload) {
+      static const uint8_t kEmpty = 0;
+      const uint8_t* src =
+          (size > 0) ? static_cast<const uint8_t*>(data) : &kEmpty;
+      if (z_bytes_copy_from_buf(&payload, src, size) != Z_OK) {
+        return false;
+      }
+    }
+    std::array<uint8_t, kMaxMetaAttachmentBytes> meta_buf{};
+    size_t meta_len = 0;
+    if (!SerializeMetaAttachment(info, &meta_buf, &meta_len)) {
+      z_drop(z_move(payload));
+      return false;
+    }
+    z_owned_bytes_t attachment;
+    if (z_bytes_copy_from_buf(&attachment, meta_buf.data(), meta_len) != Z_OK) {
+      z_drop(z_move(payload));
+      return false;
+    }
+    z_publisher_put_options_t put_opts;
+    z_publisher_put_options_default(&put_opts);
+    put_opts.attachment = z_move(attachment);
+    PreviewPlan preview_plan = PreparePreviewForPut(pub, data, size);
+    const z_result_t rc =
+        z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
+    if (rc == Z_OK) {
+      RecordNativeLatch(key, data, size, info);
+      FinishPreviewPut(pub, std::move(preview_plan));
+    }
+    pub.reset();
+    return rc == Z_OK;
+  }
+
+  bool PublishLoanedBound(const std::string& key, LoanedBuffer&& buffer,
+                          const MessageInfo& info, std::mutex* cache_mtx,
+                          std::weak_ptr<PublisherHolder>* cached_pub,
+                          uint64_t* cached_epoch, int* cached_lane) {
+    if (!buffer.valid()) {
+      return false;
+    }
+    if (buffer.backend_id() != backend_id() || key != buffer.channel_key()) {
+      buffer.reset();
+      return false;
+    }
+#if defined(Z_FEATURE_SHARED_MEMORY) && defined(Z_FEATURE_UNSTABLE_API)
+    if (!buffer.is_zero_copy()) {
+      const bool ok = PublishBound(key, buffer.data(), buffer.size(), info,
+                                   cache_mtx, cached_pub, cached_epoch,
+                                   cached_lane);
+      buffer.reset();
+      return ok;
+    }
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    const size_t logical_size = buffer.size();
+    const size_t cap = buffer.capacity();
+    const uint8_t* raw_data = buffer.data();
+    auto raw_owner = TakeLoanOwner(buffer);
+    auto state = std::static_pointer_cast<ZenohLoanState>(std::move(raw_owner));
+    if (!initialized_.load(std::memory_order_acquire) || !state ||
+        state->consumed ||
+        state->epoch != lifecycle_epoch_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (logical_size != cap) {
+      life_lk.unlock();
+      return PublishBound(key, raw_data, logical_size, info, cache_mtx,
+                          cached_pub, cached_epoch, cached_lane);
+    }
+    auto pub = ResolveBoundPublisher(key, logical_size, cache_mtx, cached_pub,
+                                     cached_epoch, cached_lane);
+    if (!pub) {
+      return false;
+    }
+    std::string latch_copy;
+    bool need_latch = HasNativeLatch(key);
+    if (need_latch && logical_size <= TransportQos::kMaxLatchBytesPerChannel &&
+        raw_data != nullptr && logical_size > 0) {
+      latch_copy.assign(reinterpret_cast<const char*>(raw_data), logical_size);
+    }
+    PreviewPlan preview_plan =
+        PreparePreviewForPut(pub, raw_data, logical_size);
+    z_owned_bytes_t payload;
+    state->consumed = true;
+    if (z_bytes_from_shm_mut(&payload, z_move(state->shm_buf)) != Z_OK) {
+      return false;
+    }
+    std::array<uint8_t, kMaxMetaAttachmentBytes> meta_buf{};
+    size_t meta_len = 0;
+    if (!SerializeMetaAttachment(info, &meta_buf, &meta_len)) {
+      z_drop(z_move(payload));
+      return false;
+    }
+    z_owned_bytes_t attachment;
+    if (z_bytes_copy_from_buf(&attachment, meta_buf.data(), meta_len) != Z_OK) {
+      z_drop(z_move(payload));
+      return false;
+    }
+    z_publisher_put_options_t put_opts;
+    z_publisher_put_options_default(&put_opts);
+    put_opts.attachment = z_move(attachment);
+    const z_result_t rc =
+        z_publisher_put(z_loan(pub->pub), z_move(payload), &put_opts);
+    if (rc == Z_OK) {
+      if (need_latch && logical_size <= TransportQos::kMaxLatchBytesPerChannel) {
+        RecordNativeLatch(key, latch_copy.data(), latch_copy.size(), info);
+      }
+      FinishPreviewPut(pub, std::move(preview_plan));
+    }
+    pub.reset();
+    return rc == Z_OK;
+#else
+    const bool ok = PublishBound(key, buffer.data(), buffer.size(), info,
+                                 cache_mtx, cached_pub, cached_epoch,
+                                 cached_lane);
+    buffer.reset();
+    return ok;
+#endif
+  }
+
+ public:
 
   bool Subscribe(const std::string& channel,
                  RawMessageCallback callback) override {
@@ -1898,6 +2268,7 @@ class ZenohTransportBackend final : public ITransportBackend
   LifecycleState state_ = LifecycleState::kStopped;
   std::atomic<bool> initialized_{false};
   std::atomic<uint64_t> lifecycle_epoch_{0};
+  std::atomic<bool> has_split_lanes_{false};
   bool express_ = true;
   z_congestion_control_t congestion_ = Z_CONGESTION_CONTROL_DROP;
   bool monitor_preview_enabled_ = false;
@@ -1958,6 +2329,7 @@ class ZenohTransportBackend final : public ITransportBackend
             dropped_pub = std::move(pit->second);
           }
           publishers_.erase(pit);
+          lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
         }
       }
     }
@@ -2044,6 +2416,7 @@ class ZenohTransportBackend final : public ITransportBackend
               dropped_pub = std::move(pit->second);
             }
             publishers_.erase(pit);
+            lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
           }
         }
       }
@@ -2223,20 +2596,8 @@ class ZenohTransportBackend final : public ITransportBackend
           }
         }
       }
-      int lane = kPrimaryLane;
-      if (!IsPrimaryReservedKey(key)) {
-        if (control_pins_.count(key)) {
-          if (!session_valid_[kControlLane]) return nullptr;
-          lane = kControlLane;
-        } else if (bulk_pins_.count(key)) {
-          if (!session_valid_[kBulkLane]) return nullptr;
-          lane = kBulkLane;
-        } else if (session_valid_[kBulkLane] &&
-                   msg_size >= bulk_threshold_) {
-          lane = kBulkLane;
-        }
-      }
-      if (!session_valid_[lane]) return nullptr;
+      const int lane = SelectLaneForChannelLocked(key, msg_size);
+      if (lane < 0 || !session_valid_[lane]) return nullptr;
       if (z_declare_publisher(z_loan(sessions_[lane]), &holder->pub,
                               z_loan(ke), &opts) != Z_OK) {
         return nullptr;
@@ -2463,6 +2824,89 @@ class ZenohTransportBackend final : public ITransportBackend
     }
     const std::string key = NormalizeZenohKeyExpr(channel);
     if (key.empty()) return false;
+    return PublishShimKey(key, data, size, info);
+  }
+
+  PublisherHandlePtr CreatePublisherHandle(
+      const std::string& channel) override {
+    if (channel.empty()) {
+      return nullptr;
+    }
+    const std::string key = NormalizeZenohKeyExpr(channel);
+    if (key.empty()) {
+      return nullptr;
+    }
+    return std::make_shared<ShimPublisherHandle>(
+        this, handle_life_guard_, backend_id(), channel, key);
+  }
+
+ private:
+  class ShimPublisherHandle final : public IPublisherHandle {
+   public:
+    ShimPublisherHandle(ZenohTransportBackend* owner,
+                        std::shared_ptr<HandleLifeGuard> life_guard,
+                        uint64_t bid, std::string channel, std::string key)
+        : owner_(owner),
+          life_guard_(std::move(life_guard)),
+          backend_id_(bid),
+          channel_(std::move(channel)),
+          key_(std::move(key)) {}
+
+    uint64_t backend_id() const noexcept override { return backend_id_; }
+    const std::string& channel() const noexcept override { return channel_; }
+    bool SupportsZeroCopyLoan() const noexcept override { return false; }
+
+    LoanedBuffer Loan(size_t size) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return LoanedBuffer{};
+      }
+      return owner_->ITransportBackend::Loan(channel_, size);
+    }
+
+    bool Publish(const void* data, size_t size,
+                 const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return false;
+      }
+      return owner_->PublishShimKey(key_, data, size, info);
+    }
+
+    bool PublishLoaned(LoanedBuffer&& buffer,
+                       const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        buffer.reset();
+        return false;
+      }
+      if (!buffer.valid() || buffer.backend_id() != backend_id_ ||
+          NormalizeZenohKeyExpr(buffer.channel_key()) != key_) {
+        buffer.reset();
+        return false;
+      }
+      const bool ok =
+          owner_->PublishShimKey(key_, buffer.data(), buffer.size(), info);
+      buffer.reset();
+      return ok;
+    }
+
+   private:
+    ZenohTransportBackend* owner_;
+    std::shared_ptr<HandleLifeGuard> life_guard_;
+    uint64_t backend_id_;
+    std::string channel_;
+    std::string key_;
+  };
+
+  bool PublishShimKey(const std::string& key, const void* data, size_t size,
+                      const MessageInfo& info) {
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (size > 0 && data == nullptr) {
+      return false;
+    }
     std::vector<RawMessageCallback> cbs;
     {
       std::lock_guard<std::mutex> lk(mtx_);
@@ -2496,6 +2940,8 @@ class ZenohTransportBackend final : public ITransportBackend
     }
     return true;
   }
+
+ public:
 
   bool Subscribe(const std::string& channel,
                  RawMessageCallback callback) override {

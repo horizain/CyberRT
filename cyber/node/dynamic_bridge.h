@@ -84,6 +84,10 @@ class DynamicBridge {
     state->channel = channel;
     state->counters = counters_;
     state->prewarm = mode == LocalSubscription::kPrewarm;
+    if (auto* router = transport::HybridTransportRouter::Global()) {
+      state->zenoh_pub_handle =
+          router->CreatePublisherHandle(state->zenoh, state->channel);
+    }
 
     if (state->prewarm && !SubscribeLocal(state)) {
       return false;
@@ -184,6 +188,7 @@ class DynamicBridge {
   struct SharedState {
     transport::TransportBackendPtr local;
     transport::TransportBackendPtr zenoh;
+    transport::PublisherHandlePtr zenoh_pub_handle;
     transport::IZenohMatchingBackend* matching = nullptr;
     std::string channel;
     std::shared_ptr<Counters> counters;
@@ -410,9 +415,10 @@ class DynamicBridge {
         if (matched) {
           auto* router = transport::HybridTransportRouter::Global();
           if (router != nullptr) {
-            ok = router->PublishOnBackend(state->zenoh, state->channel,
-                                          msg.payload.data(), msg.payload.size(),
-                                          msg.info);
+            ok = router->PublishWithHandle(state->zenoh,
+                                           state->zenoh_pub_handle,
+                                           state->channel, msg.payload.data(),
+                                           msg.payload.size(), msg.info);
           }
         }
       } catch (...) {

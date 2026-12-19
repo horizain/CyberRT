@@ -76,11 +76,12 @@ class ShmDispatcher : public Dispatcher {
 
  private:
   void AddSegment(const RoleAttributes& self_attr);
-  void ReadMessage(uint64_t channel_id, uint32_t block_index,
-                   uint64_t block_generation = 0);
+  void ReadMessage(const SegmentPtr& segment, uint64_t channel_id,
+                   uint32_t block_index, uint64_t block_generation = 0);
   void OnMessage(uint64_t channel_id, const std::shared_ptr<ReadableBlock>& rb,
                  const MessageInfo& msg_info);
-  void ReadArenaMessage(uint64_t channel_id, uint32_t arena_block_index,
+  void ReadArenaMessage(const SegmentPtr& segment, uint64_t channel_id,
+                        uint32_t arena_block_index,
                         uint64_t arena_block_generation = 0);
   void OnArenaMessage(uint64_t channel_id,
                       const std::shared_ptr<ReadableBlock>& rb,
@@ -94,6 +95,7 @@ class ShmDispatcher : public Dispatcher {
   std::unordered_map<uint64_t, uint32_t> arena_previous_indexes_;
   AtomicHashMap<uint64_t, ListenerHandlerBasePtr> arena_msg_listeners_;
   AtomicRWLock segments_lock_;
+  std::shared_ptr<ReadableBlock> reusable_rb_;
   std::thread thread_;
   NotifierPtr notifier_;
 
@@ -143,7 +145,7 @@ void ShmDispatcher::AddArenaListener(
     handler =
         std::dynamic_pointer_cast<ListenerHandler<MessageT>>(*handler_base);
     if (handler == nullptr) {
-      AERROR << "please ensuore that readers with the same channel["
+      AERROR << "please ensure that readers with the same channel["
              << self_attr.channel_name()
              << "] in the same process have the same message type";
       return;

@@ -407,6 +407,10 @@ bool TransportRegistry::IsV5Capable(const ITransportBackend* backend) const {
   return BackendAbi(backend) >= 5;
 }
 
+bool TransportRegistry::IsV6Capable(const ITransportBackend* backend) const {
+  return BackendAbi(backend) >= 6;
+}
+
 std::vector<std::string> TransportRegistry::ListBackends() const {
   std::lock_guard<std::mutex> lk(mtx_);
   std::vector<std::string> names;
@@ -665,6 +669,8 @@ void HybridTransportRouter::SetSecurityPolicy(
     std::shared_ptr<security::SecurityPolicy> policy) {
   std::lock_guard<std::mutex> lk(mtx_);
   security_policy_ = std::move(policy);
+  has_security_policy_.store(security_policy_ != nullptr,
+                             std::memory_order_release);
 }
 
 std::shared_ptr<security::SecurityPolicy>
@@ -687,6 +693,9 @@ bool HybridTransportRouter::Authorize(security::ResourceType resource,
                                       security::AccessAction action,
                                       const std::string& target,
                                       const std::string& role_override) const {
+  if (!has_security_policy_.load(std::memory_order_acquire)) {
+    return true;
+  }
   std::shared_ptr<security::SecurityPolicy> policy;
   std::string role;
   {
@@ -803,6 +812,8 @@ bool HybridTransportRouter::LoadFromEnvLocked() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!security_policy_ || !sec_ok) {
       security_policy_ = pol;
+      has_security_policy_.store(security_policy_ != nullptr,
+                                 std::memory_order_release);
     }
     if (sec_role_env && sec_role_env[0] != '\0' && security_role_.empty()) {
       security_role_ = TrimCopy(sec_role_env);
@@ -883,7 +894,10 @@ void HybridTransportRouter::RecordLatchSample(const ITransportBackend* backend,
                                               const std::string& channel,
                                               const void* data, size_t size,
                                               const MessageInfo& info) const {
-  if (!backend || channel.empty()) return;
+  if (!backend || channel.empty() ||
+      active_latch_count_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
   const std::string key = MakeChannelKey(backend, channel);
   std::lock_guard<std::mutex> lk(latch_mtx_);
   auto it = latch_caches_.find(key);
@@ -956,6 +970,8 @@ bool HybridTransportRouter::ConfigurePublisher(
     if (!entry) {
       entry = std::make_shared<LatchCache>();
       entry->max_depth = qos.EffectiveDepth();
+      active_latch_count_.store(static_cast<uint32_t>(latch_caches_.size()),
+                                std::memory_order_release);
     } else {
       entry->max_depth = std::max(entry->max_depth, qos.EffectiveDepth());
     }
@@ -985,7 +1001,21 @@ void HybridTransportRouter::ReleasePublisher(
     return;
   }
   pub_refs_.erase(pit);
-  latch_caches_.erase(key);
+  if (latch_caches_.erase(key) > 0) {
+    active_latch_count_.store(static_cast<uint32_t>(latch_caches_.size()),
+                              std::memory_order_release);
+  }
+}
+
+PublisherHandlePtr HybridTransportRouter::CreatePublisherHandle(
+    const TransportBackendPtr& backend, const std::string& channel) const {
+  if (!backend || channel.empty()) {
+    return nullptr;
+  }
+  if (registry_ && !registry_->IsV6Capable(backend.get())) {
+    return nullptr;
+  }
+  return backend->CreatePublisherHandle(channel);
 }
 
 bool HybridTransportRouter::PublishLoanedOnBackend(
@@ -998,7 +1028,9 @@ bool HybridTransportRouter::PublishLoanedOnBackend(
   }
   std::string latch_copy;
   bool need_latch = false;
-  if (buffer.valid() && !BackendSupportsNativeQos(b.get())) {
+  if (buffer.valid() &&
+      active_latch_count_.load(std::memory_order_acquire) > 0 &&
+      !BackendSupportsNativeQos(b.get())) {
     const std::string key = MakeChannelKey(b.get(), channel);
     std::lock_guard<std::mutex> lk(latch_mtx_);
     if (latch_caches_.count(key) > 0 &&
@@ -1011,6 +1043,42 @@ bool HybridTransportRouter::PublishLoanedOnBackend(
     }
   }
   const bool ok = b->PublishLoaned(channel, std::move(buffer), info);
+  if (ok && need_latch) {
+    RecordLatchSample(b.get(), channel, latch_copy.data(), latch_copy.size(),
+                      info);
+  }
+  return ok;
+}
+
+bool HybridTransportRouter::PublishLoanedWithHandle(
+    const TransportBackendPtr& b, const PublisherHandlePtr& handle,
+    const std::string& channel, LoanedBuffer&& buffer,
+    const MessageInfo& info) const {
+  if (!handle || !b || handle->backend_id() != b->backend_id()) {
+    return PublishLoanedOnBackend(b, channel, std::move(buffer), info);
+  }
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, channel)) {
+    buffer.reset();
+    return false;
+  }
+  std::string latch_copy;
+  bool need_latch = false;
+  if (buffer.valid() &&
+      active_latch_count_.load(std::memory_order_acquire) > 0 &&
+      !BackendSupportsNativeQos(b.get())) {
+    const std::string key = MakeChannelKey(b.get(), channel);
+    std::lock_guard<std::mutex> lk(latch_mtx_);
+    if (latch_caches_.count(key) > 0 &&
+        buffer.size() <= TransportQos::kMaxLatchBytesPerChannel) {
+      need_latch = true;
+      if (buffer.data() != nullptr && buffer.size() > 0) {
+        latch_copy.assign(reinterpret_cast<const char*>(buffer.data()),
+                          buffer.size());
+      }
+    }
+  }
+  const bool ok = handle->PublishLoaned(std::move(buffer), info);
   if (ok && need_latch) {
     RecordLatchSample(b.get(), channel, latch_copy.data(), latch_copy.size(),
                       info);
@@ -1035,7 +1103,27 @@ bool HybridTransportRouter::PublishOnBackend(const TransportBackendPtr& b,
     return false;
   }
   const bool ok = b->Publish(channel, data, size, info);
-  if (ok && !BackendSupportsNativeQos(b.get())) {
+  if (ok && active_latch_count_.load(std::memory_order_acquire) > 0 &&
+      !BackendSupportsNativeQos(b.get())) {
+    RecordLatchSample(b.get(), channel, data, size, info);
+  }
+  return ok;
+}
+
+bool HybridTransportRouter::PublishWithHandle(
+    const TransportBackendPtr& b, const PublisherHandlePtr& handle,
+    const std::string& channel, const void* data, size_t size,
+    const MessageInfo& info) const {
+  if (!handle || !b || handle->backend_id() != b->backend_id()) {
+    return PublishOnBackend(b, channel, data, size, info);
+  }
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, channel)) {
+    return false;
+  }
+  const bool ok = handle->Publish(data, size, info);
+  if (ok && active_latch_count_.load(std::memory_order_acquire) > 0 &&
+      !BackendSupportsNativeQos(b.get())) {
     RecordLatchSample(b.get(), channel, data, size, info);
   }
   return ok;
