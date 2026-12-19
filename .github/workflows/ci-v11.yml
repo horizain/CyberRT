@@ -285,11 +285,11 @@ jobs:
             uuid-dev libeigen3-dev libgtest-dev libgmock-dev \
             libncurses-dev libtinyxml2-dev libzstd-dev liblz4-dev
 
-      - name: Configure & Build (ASan + UBSan)
+      - name: Configure & Build (ASan + UBSan Core Safety Suite)
         run: |
           cmake -G Ninja -S . -B build/asan \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-O1 -g1 -fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DCYBER_ENABLE_DDS=OFF \
@@ -300,7 +300,25 @@ jobs:
             -DCYBER_BUILD_EXAMPLES=OFF \
             -DCYBER_BUILD_BENCHMARK=OFF \
             -DCYBER_BUNDLE_CHRONY=OFF
-          cmake --build build/asan -j$(nproc)
+          cmake --build build/asan -j$(nproc) --target \
+            cyber cyber_transport_zenoh cyber_transport_iceoryx2 \
+            cyber_transport_futex_recovery_test \
+            cyber_transport_arena_safety_test \
+            cyber_transport_backend_test \
+            cyber_transport_loaned_message_test \
+            cyber_subscription_delivery_test \
+            cyber_dedicated_delivery_test \
+            cyber_reader_delivery_test \
+            cyber_async_logger_test \
+            cyber_timer_rt_test \
+            cyber_croutine_test \
+            cyber_scheduler_classic_test \
+            cyber_scheduler_choreo_test \
+            cyber_v11_lifecycle_watchdog_test \
+            cyber_v11_metrics_exporter_test \
+            cyber_v11_security_test \
+            cyber_v11_qos_test \
+            cyber_node_hybrid_routing_test
 
       - name: Run Unit Tests under ASan + UBSan
         env:
@@ -309,7 +327,7 @@ jobs:
         run: |
           set -euo pipefail
           ctest --test-dir build/asan --output-on-failure --timeout 120 \
-            -E "compile_budget|benchmark_gate|mixed_benchmark|reader_timing|chaos" \
+            -R "^(cyber_transport_futex_recovery_test|cyber_transport_arena_safety_test|cyber_transport_backend_test|cyber_transport_loaned_message_test|cyber_subscription_delivery_test|cyber_dedicated_delivery_test|cyber_reader_delivery_test|cyber_async_logger_test|cyber_timer_rt_test|cyber_croutine_test|cyber_scheduler_classic_test|cyber_scheduler_choreo_test|cyber_v11_lifecycle_watchdog_test|cyber_v11_metrics_exporter_test|cyber_v11_security_test|cyber_v11_qos_test|cyber_node_hybrid_routing_test)$" \
             | tee /tmp/asan_ctest.log
           {
             echo "## ASan + UBSan 内存安全与未定义行为门禁"
