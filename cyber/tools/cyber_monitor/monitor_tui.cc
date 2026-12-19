@@ -26,9 +26,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <locale>
 #include <sstream>
 #include <string>
@@ -107,7 +109,10 @@ V11MonitorTui::V11MonitorTui(V11MonitorEngine* engine, TuiOptions opts)
   opts_.refresh_ms = std::clamp(opts_.refresh_ms, 50, 2000);
 }
 
-V11MonitorTui::~V11MonitorTui() { ShutdownCurses(); }
+V11MonitorTui::~V11MonitorTui() {
+  StopTrendTracking();
+  ShutdownCurses();
+}
 
 bool V11MonitorTui::InitCurses() {
   if (curses_active_) return true;
@@ -214,8 +219,41 @@ void V11MonitorTui::ToggleSelectedPodRow() {
   }
 }
 
+void V11MonitorTui::StartTrendForSelectedRow() {
+  if (engine_ == nullptr || !pod_view_active_ || last_pod_rows_.empty()) {
+    SetStatusMessage("No POD field selected");
+    return;
+  }
+  const int idx = std::clamp(pod_selected_row_, 0,
+                             static_cast<int>(last_pod_rows_.size()) - 1);
+  const auto& row = last_pod_rows_[static_cast<size_t>(idx)];
+  if (row.path.empty() || row.truncated ||
+      (row.kind != apollo::cyber::message::PodRowKind::kField &&
+       row.kind != apollo::cyber::message::PodRowKind::kArrayElement)) {
+    SetStatusMessage("Selected row is not a numeric scalar field");
+    return;
+  }
+  StopTrendTracking();
+  std::string err;
+  if (!engine_->StartPodTrend(active_channel_, row.path, &err)) {
+    SetStatusMessage("Trend unavailable: " +
+                     (err.empty() ? "field is not numeric" : err));
+    return;
+  }
+  trend_active_ = true;
+  trend_follow_ = true;
+  trend_channel_ = active_channel_;
+  trend_path_ = row.path;
+  trend_window_ns_ = 10e9L;
+  trend_view_end_ns_ = 0.0L;
+  trend_points_.clear();
+  trend_status_.clear();
+  view_mode_ = ViewMode::kTrend;
+}
+
 void V11MonitorTui::EnterChannel(const std::string& channel_name) {
   if (channel_name.empty()) return;
+  StopTrendTracking();
   std::string err;
   if (!engine_->AttachChannel(channel_name, /*pin=*/false, &err)) {
     SetStatusMessage("Attach failed: " + err);
@@ -231,6 +269,7 @@ void V11MonitorTui::EnterChannel(const std::string& channel_name) {
 }
 
 void V11MonitorTui::LeaveChannel() {
+  StopTrendTracking();
   if (!active_channel_.empty()) {
     // Auto-detach transient inspection to restore zero observer effect.
     engine_->DetachChannel(active_channel_, /*force_unpin=*/false);
@@ -239,6 +278,24 @@ void V11MonitorTui::LeaveChannel() {
   detail_scroll_ = 0;
   ResetPodViewState();
   view_mode_ = ViewMode::kOverview;
+}
+
+void V11MonitorTui::ResetTrendState() {
+  trend_active_ = false;
+  trend_follow_ = true;
+  trend_channel_.clear();
+  trend_path_.clear();
+  trend_window_ns_ = 10e9L;
+  trend_view_end_ns_ = 0.0L;
+  trend_points_.clear();
+  trend_status_.clear();
+}
+
+void V11MonitorTui::StopTrendTracking() {
+  if (engine_ != nullptr && !trend_channel_.empty()) {
+    engine_->StopPodTrend(trend_channel_);
+  }
+  ResetTrendState();
 }
 
 int V11MonitorTui::Run(volatile std::sig_atomic_t* stop_flag) {
@@ -309,6 +366,9 @@ void V11MonitorTui::RenderFrame(const MonitorOverview& ov) {
     case ViewMode::kDetail:
       RenderDetail(width, height);
       break;
+    case ViewMode::kTrend:
+      RenderTrend(width, height);
+      break;
     case ViewMode::kHelp:
       RenderHelp(width, height);
       break;
@@ -370,13 +430,17 @@ void V11MonitorTui::RenderFooter(int width, int height) {
   } else if (view_mode_ == ViewMode::kDetail) {
     if (pod_view_active_) {
       DrawFullRow(height - 1, width, kPairHeader,
-                  " Esc/Left:Back  j/k:Field  Enter/e:Expand  E:All  /:Search  "
-                  "x:Hex  p:Pause  Space:Pin  i:Topo  q:Quit");
+                  " Esc/Left:Back  g:Trend  j/k:Field  Enter/e:Expand  E:All  "
+                  "/:Search  x:Hex  p:Pause  Space:Pin  i:Topo  q:Quit");
     } else {
       DrawFullRow(height - 1, width, kPairHeader,
                   " Esc/Left:Back(Auto-Detach)  b:Payload  i:Topology  x:Hex  "
                   "p:Pause  Space:Pin  j/k/PgUp/PgDn:Scroll  q:Quit");
     }
+  } else if (view_mode_ == ViewMode::kTrend) {
+    DrawFullRow(height - 1, width, kPairHeader,
+                " [/]:PanTime  +/-:Zoom  End:Live  g/Esc:Back  p:Pause  "
+                "Space:Pin  h:Help  q:Quit");
   } else {
     DrawFullRow(height - 1, width, kPairHeader,
                 " Press Esc, Backspace, or h to close help | q:Quit");
@@ -759,17 +823,83 @@ void V11MonitorTui::RenderDetail(int width, int height) {
   }
 }
 
+void V11MonitorTui::RenderTrend(int width, int height) {
+  std::vector<PodTrendPoint> all;
+  std::string status;
+  const bool engine_active =
+      engine_->GetPodTrend(trend_channel_, &all, &status);
+  trend_points_ = std::move(all);
+  trend_status_ = status;
+  if (!engine_active && trend_status_.empty()) trend_status_ = "inactive";
+  const bool paused = trend_status_.find("paused") != std::string::npos ||
+                      trend_status_.find("PAUSED") != std::string::npos;
+
+  const uint64_t latest_ns =
+      trend_points_.empty() ? 0 : trend_points_.back().time_ns;
+  auto to_u64 = [](long double v) -> uint64_t {
+    if (v <= 0) return 0;
+    const long double max_u64 =
+        static_cast<long double>(std::numeric_limits<uint64_t>::max());
+    if (v >= max_u64) return std::numeric_limits<uint64_t>::max();
+    return static_cast<uint64_t>(v);
+  };
+  uint64_t view_end_ns = trend_follow_ ? latest_ns : to_u64(trend_view_end_ns_);
+  if (!trend_follow_ && !trend_points_.empty()) {
+    const uint64_t earliest_ns = trend_points_.front().time_ns;
+    view_end_ns = std::clamp(view_end_ns, earliest_ns, latest_ns);
+  }
+  const uint64_t window_ns = to_u64(trend_window_ns_);
+  const uint64_t view_start_ns =
+      view_end_ns >= window_ns ? view_end_ns - window_ns : 0;
+  size_t in_view = 0;
+  for (const auto& p : trend_points_) {
+    if (p.time_ns >= view_start_ns && p.time_ns <= view_end_ns) ++in_view;
+  }
+
+  int y = 1;
+  if (y < height - 1) {
+    std::ostringstream meta1;
+    meta1.imbue(std::locale::classic());
+    meta1 << "Channel: " << trend_channel_ << "   Field: " << trend_path_
+          << "   Mode: " << (trend_follow_ ? "LIVE" : "HISTORY");
+    if (paused) meta1 << " [PAUSED]";
+    if (!trend_follow_) {
+      const long double age_s =
+          latest_ns > view_end_ns
+              ? static_cast<long double>(latest_ns - view_end_ns) / 1e9L
+              : 0.0L;
+      meta1 << "   AgeFromLatest: " << std::fixed << std::setprecision(2)
+            << static_cast<double>(age_s) << "s";
+    }
+    attron(A_BOLD | COLOR_PAIR(trend_follow_ ? kPairGreen : kPairYellow));
+    DrawClipped(y++, 0, width, meta1.str());
+    attroff(A_BOLD | COLOR_PAIR(trend_follow_ ? kPairGreen : kPairYellow));
+  }
+
+  if (y < height - 1) {
+    std::ostringstream meta2;
+    meta2.imbue(std::locale::classic());
+    meta2 << "Points: " << trend_points_.size() << "  InView: " << in_view
+          << "  Window: " << std::fixed << std::setprecision(2)
+          << (static_cast<double>(trend_window_ns_) / 1e9) << "s"
+          << "  Status: " << (trend_status_.empty() ? "OK" : trend_status_);
+    if (!trend_points_.empty() && in_view == 0) {
+      meta2 << "  [no samples in view]";
+    }
+    DrawClipped(y++, 0, width, meta2.str());
+  }
+
+  const int body_h = height - y - 1;
+  if (body_h <= 0) return;
+  const auto lines =
+      RenderPodTrend(trend_points_, width, body_h, view_start_ns, view_end_ns);
+  for (int i = 0; i < body_h && i < static_cast<int>(lines.size()); ++i) {
+    DrawClipped(y + i, 0, width, lines[static_cast<size_t>(i)]);
+  }
+}
+
 void V11MonitorTui::RenderHelp(int width, int height) {
-  static const char* const kHelpLines[] = {
-      "CyberRT V11 Monitor -- Zero-DDS Lazy-Subscribing Interactive TUI",
-      "",
-      "Design Principles:",
-      "  * Zero Observer Effect: channels are NOT subscribed until inspected or pinned.",
-      "  * Single Shared Node: avoids creating N nodes for N channels.",
-      "  * Lock-Free Hot Path: atomic Hz/BW counters + throttled bounded payload preview.",
-      "  * Capped Redraw Rate: kernel-blocked getch() timeout; <0.5% idle CPU.",
-      "  * Zenoh Preview (--zenoh-preview): reads sampled preview keys; ~ marks approximate stats.",
-      "",
+  static const char* const kOverviewLines[] = {
       "Overview Keys:",
       "  Up / Down / k / j / w / s   Move selection",
       "  PgUp / PgDn / ^u / ^d       Page scroll",
@@ -781,7 +911,8 @@ void V11MonitorTui::RenderHelp(int width, int height) {
       "  c                           Clear accumulated counters",
       "  h / ?                       Toggle this help screen",
       "  q / Q                       Quit",
-      "",
+  };
+  static const char* const kDetailLines[] = {
       "Detail View Keys:",
       "  Left / Backspace / Esc / a  Return to overview (auto-detaches if not pinned)",
       "  b                           Payload view (Structured POD / ExternalMemory / Protobuf / Hex)",
@@ -790,17 +921,64 @@ void V11MonitorTui::RenderHelp(int width, int height) {
       "  E                           Expand / collapse all POD arrays & nested structs",
       "  /                           Search POD fields by name, path, or type (Esc to clear)",
       "  x                           Toggle Raw Hex view vs Structured POD view",
-      "  p                           Pause / Resume payload preview (Hz/BW keep updating)",
+      "  p                           Pause / Resume payload preview & trend sampling (only Hz/BW keep updating)",
       "  Space                       Pin / Unpin channel so it stays active after leaving",
+      "  g                           Open trend view for selected numeric POD field",
   };
+  static const char* const kTrendLines[] = {
+      "Trend View Keys:",
+      "  Left / Esc / g              Return to field detail (stops trend tracking)",
+      "  [ / ]                       Pan viewport to past / future (freezes HISTORY view)",
+      "  + / -                       Zoom in / out time window",
+      "  End                         Resume LIVE follow at latest sample",
+      "  p                           Pause / Resume payload preview & trend sampling (only Hz/BW keep updating)",
+      "  Space                       Pin / Unpin channel",
+  };
+  static const char* const kDesignLines[] = {
+      "Design Principles:",
+      "  * Zero Observer Effect: channels are NOT subscribed until inspected or pinned.",
+      "  * Single Shared Node: avoids creating N nodes for N channels.",
+      "  * Lock-Free Hot Path: atomic Hz/BW counters + throttled bounded payload preview.",
+      "  * Capped Redraw Rate: kernel-blocked getch() timeout; <0.5% idle CPU.",
+      "  * Zenoh Preview (--zenoh-preview): reads sampled preview keys; ~ marks approximate stats.",
+  };
+  struct Group {
+    const char* const* lines;
+    int count;
+  };
+  const Group overview{kOverviewLines,
+                        static_cast<int>(std::size(kOverviewLines))};
+  const Group detail{kDetailLines, static_cast<int>(std::size(kDetailLines))};
+  const Group trend{kTrendLines, static_cast<int>(std::size(kTrendLines))};
+  const Group design{kDesignLines, static_cast<int>(std::size(kDesignLines))};
+  const Group* ordered[4] = {&overview, &detail, &trend, &design};
+  const Group* priority = &overview;
+  if (help_return_mode_ == ViewMode::kDetail) {
+    priority = &detail;
+  } else if (help_return_mode_ == ViewMode::kTrend) {
+    priority = &trend;
+  }
+  const Group* order[4];
+  int n = 0;
+  order[n++] = priority;
+  for (const Group* g : ordered) {
+    if (g != priority) order[n++] = g;
+  }
 
+  const int bottom = height - 1;
   int y = 2;
-  for (const char* line : kHelpLines) {
-    if (y >= height - 1) break;
-    DrawClipped(y++, 2, width, line);
+  DrawClipped(y++, 2, width,
+              "CyberRT V11 Monitor -- Zero-DDS Lazy-Subscribing Interactive TUI");
+  bool first = true;
+  for (const Group* g : order) {
+    if (g != priority && y + (first ? 0 : 1) + g->count > bottom) continue;
+    if (!first && y < bottom) ++y;
+    first = false;
+    for (int i = 0; i < g->count && y < bottom; ++i) {
+      DrawClipped(y++, 2, width, g->lines[i]);
+    }
   }
 }
-
 void V11MonitorTui::HandleFilterKey(int ch) {
   if (ch == '\n' || ch == '\r') {
     editing_filter_ = false;
@@ -855,6 +1033,90 @@ void V11MonitorTui::HandleFieldFilterKey(int ch) {
   }
 }
 
+bool V11MonitorTui::HandleTrendKey(int ch) {
+  const long double latest =
+      trend_points_.empty()
+          ? 0.0L
+          : static_cast<long double>(trend_points_.back().time_ns);
+  const long double earliest =
+      trend_points_.empty()
+          ? 0.0L
+          : static_cast<long double>(trend_points_.front().time_ns);
+  const long double min_window = 1.0e6L;
+  const long double max_window = 604800.0L * 1e9L;
+  auto clamp_frozen = [&]() {
+    if (trend_points_.empty()) return;
+    trend_view_end_ns_ = std::clamp(trend_view_end_ns_, earliest, latest);
+  };
+
+  switch (ch) {
+    case 27:
+    case KEY_LEFT:
+    case KEY_BACKSPACE:
+    case 127:
+    case 'g':
+    case 'G':
+      StopTrendTracking();
+      view_mode_ = ViewMode::kDetail;
+      break;
+    case '[': {
+      if (trend_follow_) {
+        trend_view_end_ns_ = latest;
+        trend_follow_ = false;
+      }
+      trend_view_end_ns_ -= trend_window_ns_ * 0.25L;
+      clamp_frozen();
+      SetStatusMessage("Trend viewport frozen (HISTORY)");
+      break;
+    }
+    case ']': {
+      if (trend_follow_) {
+        trend_view_end_ns_ = latest;
+        trend_follow_ = false;
+      } else {
+        trend_view_end_ns_ += trend_window_ns_ * 0.25L;
+        clamp_frozen();
+      }
+      SetStatusMessage("Trend viewport frozen (HISTORY)");
+      break;
+    }
+    case '+':
+    case '=':
+      trend_window_ns_ =
+          std::clamp(trend_window_ns_ * 0.5L, min_window, max_window);
+      if (!trend_follow_) clamp_frozen();
+      SetStatusMessage("Trend zoom IN");
+      break;
+    case '-':
+    case '_':
+      trend_window_ns_ =
+          std::clamp(trend_window_ns_ * 2.0L, min_window, max_window);
+      if (!trend_follow_) clamp_frozen();
+      SetStatusMessage("Trend zoom OUT");
+      break;
+    case KEY_END:
+      trend_follow_ = true;
+      SetStatusMessage("Trend LIVE follow resumed");
+      break;
+    case 'p':
+    case 'P': {
+      const bool now_paused = engine_->TogglePause(active_channel_);
+      SetStatusMessage(now_paused ? "Preview PAUSED" : "Preview RESUMED");
+      break;
+    }
+    case ' ': {
+      std::string err;
+      if (!engine_->TogglePin(active_channel_, &err)) {
+        SetStatusMessage(err);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return true;
+}
+
 bool V11MonitorTui::HandleKey(int ch, const MonitorOverview& ov) {
   if (editing_filter_) {
     HandleFilterKey(ch);
@@ -881,6 +1143,10 @@ bool V11MonitorTui::HandleKey(int ch, const MonitorOverview& ov) {
     help_return_mode_ = view_mode_;
     view_mode_ = ViewMode::kHelp;
     return true;
+  }
+
+  if (view_mode_ == ViewMode::kTrend) {
+    return HandleTrendKey(ch);
   }
 
   if (view_mode_ == ViewMode::kOverview) {
@@ -1099,9 +1365,16 @@ bool V11MonitorTui::HandleKey(int ch, const MonitorOverview& ov) {
       }
       break;
     case KEY_HOME:
-    case 'g':
       pod_selected_row_ = 0;
       detail_scroll_ = 0;
+      break;
+    case 'g':
+      if (detail_tab_ == DetailTab::kPayload && pod_view_active_) {
+        StartTrendForSelectedRow();
+      } else {
+        pod_selected_row_ = 0;
+        detail_scroll_ = 0;
+      }
       break;
     case KEY_END:
     case 'G':

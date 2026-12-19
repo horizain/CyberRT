@@ -979,18 +979,50 @@ void DecodePodPayload(const void* data, size_t size,
                          std::to_string(schema->size) + " B)";
     return;
   }
-  uint64_t effective_layout = schema->layout_hash;
-  if (!schema->fields.empty()) {
+  const bool has_fields = !schema->fields.empty();
+  uint64_t effective_layout = 0;
+  if (!has_fields) {
+    if (schema->layout_hash != 0) {
+      out->status = PodDecodeStatus::kLayoutConflict;
+      out->status_detail =
+          "schema '" + schema->name +
+          "' has no fields but carries layout fingerprint 0x" +
+          FormatPodHexU64(schema->layout_hash) + " -- refusing mis-parse";
+      return;
+    }
+  } else {
+    if (schema->layout_hash == kPodOpaqueLayoutHash) {
+      out->status = PodDecodeStatus::kLayoutConflict;
+      out->status_detail =
+          "schema '" + schema->name +
+          "' carries reserved opaque layout fingerprint -- refusing mis-parse";
+      return;
+    }
     const uint64_t recomputed = ComputePodSchemaLayoutHash(*schema);
-    if (effective_layout != 0 && effective_layout != recomputed) {
+    if (recomputed == 0) {
+      out->status = PodDecodeStatus::kLayoutConflict;
+      out->status_detail =
+          "schema '" + schema->name +
+          "' has incomplete nested struct layout -- refusing mis-parse";
+      return;
+    }
+    if (recomputed == kPodOpaqueLayoutHash) {
+      out->status = PodDecodeStatus::kLayoutConflict;
+      out->status_detail = "schema '" + schema->name +
+                           "' has invalid field layout fingerprint -- "
+                           "refusing mis-parse";
+      return;
+    }
+    if (schema->layout_hash != 0 && schema->layout_hash != recomputed) {
       out->status = PodDecodeStatus::kLayoutConflict;
       out->status_detail =
           "schema field layout fingerprint mismatch (stored 0x" +
-          FormatPodHexU64(effective_layout) + " vs recomputed 0x" +
+          FormatPodHexU64(schema->layout_hash) + " vs recomputed 0x" +
           FormatPodHexU64(recomputed) + ") -- refusing mis-parse";
       return;
     }
-    if (effective_layout == 0) effective_layout = recomputed;
+    effective_layout =
+        (schema->layout_hash != 0) ? schema->layout_hash : recomputed;
   }
   if (hdr.reserved != 0) {
     if (effective_layout == 0) {
@@ -1012,11 +1044,12 @@ void DecodePodPayload(const void* data, size_t size,
     }
   }
 
-  out->layout_verified = (hdr.reserved != 0 && effective_layout != 0 &&
+  out->layout_verified = (has_fields && hdr.reserved != 0 &&
+                          effective_layout != 0 &&
                           hdr.reserved == effective_layout);
   out->status = PodDecodeStatus::kOk;
 
-  if (schema->fields.empty()) {
+  if (!has_fields) {
     DecodedPodRow note;
     note.kind = PodRowKind::kInfoNote;
     note.label = "(no fields)";

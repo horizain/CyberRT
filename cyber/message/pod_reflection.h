@@ -102,6 +102,7 @@ namespace pod_reflect {
 
 inline constexpr std::size_t kMaxAutoReflectFields = 64;
 inline constexpr std::size_t kMaxReflectDepth = 16;
+inline constexpr std::size_t kMaxPodArrayDimensions = 32;
 
 // Detect std::array<T, N> so it is reflected as an array rather than recursing
 // into libstdc++ / libc++ internal member names (e.g. `_M_elems`).
@@ -967,6 +968,66 @@ inline constexpr bool kCanAutoReflectV = []() consteval {
   }
 }();
 
+// A root type is "incomplete" when the root itself is auto-reflectable but a
+// nested kStruct member (through any C-array / std::array nesting) cannot be
+// reflected further: nested reflection disabled, union/pointer/over-limit
+// rejection, or truncation by kMaxReflectDepth. Array ranks beyond
+// kMaxPodArrayDimensions are also incomplete. Root opaque types stay false.
+template <typename StructT, std::size_t Depth>
+consteval bool PodStructHasIncompleteLayout();
+
+template <typename FieldT, std::size_t Depth>
+consteval bool PodFieldHasIncompleteLayout() {
+  using CleanField = std::remove_cv_t<FieldT>;
+  using BaseT = typename ArrayTraits<CleanField>::BaseType;
+  constexpr PodFieldType ft = ClassifyBaseType<BaseT>();
+  if constexpr (ArrayTraits<CleanField>::kRank > kMaxPodArrayDimensions) {
+    return true;
+  } else if constexpr (ft == PodFieldType::kStruct) {
+    if constexpr (Depth >= kMaxReflectDepth) {
+      return true;
+    } else {
+      return PodStructHasIncompleteLayout<BaseT, Depth + 1>();
+    }
+  } else {
+    return false;
+  }
+}
+
+template <typename Tuple, std::size_t Depth, std::size_t... Is>
+consteval bool PodTupleHasIncompleteLayout(std::index_sequence<Is...>) {
+  return (... || PodFieldHasIncompleteLayout<
+                   std::remove_cv_t<std::remove_pointer_t<
+                       std::tuple_element_t<Is, Tuple>>>,
+                   Depth>());
+}
+
+template <typename StructT, std::size_t Depth>
+consteval bool PodStructHasIncompleteLayout() {
+  using Clean = std::remove_cv_t<StructT>;
+  if constexpr (!kCanAutoReflectV<Clean>) {
+    return true;
+  } else {
+    constexpr std::size_t N = AggregateFieldCount<Clean>();
+    using Tuple = decltype(TieAsPtrTuple<N>(std::declval<const Clean&>()));
+    return PodTupleHasIncompleteLayout<Tuple, Depth>(
+        std::make_index_sequence<N>{});
+  }
+}
+
+template <typename T>
+inline constexpr bool kHasIncompletePodLayoutV = []() consteval {
+  using Clean = std::remove_cv_t<T>;
+  if constexpr (!kCanAutoReflectV<Clean>) {
+    return false;
+  } else {
+    constexpr std::size_t N = AggregateFieldCount<Clean>();
+    using Tuple = decltype(TieAsPtrTuple<N>(std::declval<const Clean&>()));
+    return PodTupleHasIncompleteLayout<Tuple, 0>(
+        std::make_index_sequence<N>{});
+  }
+}();
+
 // =============================================================================
 // Compile-Time Member Name & Clean Type Name Extraction via NTTP
 // =============================================================================
@@ -1155,6 +1216,10 @@ void MixStructLayout(uint64_t& h) noexcept {
 template <typename T>
 uint64_t ComputePodLayoutHashUncached(uint32_t version) noexcept {
   using Clean = std::remove_cv_t<T>;
+  if constexpr (!kCanAutoReflectV<Clean> ||
+                kHasIncompletePodLayoutV<Clean>) {
+    return 0ull;
+  }
   uint64_t h = 14695981039346656037ull;
   MixU64(h, static_cast<uint64_t>(version));
   MixStructLayout<Clean, 0>(h);
@@ -1169,7 +1234,8 @@ uint64_t ComputePodLayoutHashUncached(uint32_t version) noexcept {
 template <typename T>
 uint64_t ComputePodLayoutHash(uint32_t version) noexcept {
   using Clean = std::remove_cv_t<T>;
-  if constexpr (!kCanAutoReflectV<Clean>) {
+  if constexpr (!kCanAutoReflectV<Clean> ||
+                kHasIncompletePodLayoutV<Clean>) {
     return 0ull;
   } else {
     static const uint32_t cached_version = version;

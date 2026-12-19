@@ -569,6 +569,7 @@ if(CYBER_BUILD_TESTS)
     plugins/pod_schema_lifecycle_test.cc
     plugins/pod_decoder_regression_test.cc
     plugins/pod_large_reflection_test.cc
+    plugins/pod_numeric_test.cc
   )
   add_dependencies(cyber_pod_schema_test cyber_transport_zenoh)
   target_compile_definitions(cyber_pod_schema_test PRIVATE
@@ -656,6 +657,10 @@ if(CYBER_BUILD_TESTS)
     LABELS "plugin"
   )
   cyber_add_gtest(cyber_v11_monitor_test plugins/cyber_v11_monitor_test.cc)
+  target_sources(cyber_v11_monitor_test PRIVATE
+    plugins/pod_monitor_trend_test.cc
+    plugins/pod_trend_render_test.cc
+  )
   add_dependencies(cyber_v11_monitor_test cyber_transport_zenoh)
   target_compile_definitions(cyber_v11_monitor_test PRIVATE
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"
@@ -670,6 +675,11 @@ if(CYBER_BUILD_TESTS)
     LABELS "plugin"
   )
   cyber_add_gtest(cyber_v11_mcap_recorder_test plugins/cyber_v11_mcap_recorder_test.cc)
+  target_sources(cyber_v11_mcap_recorder_test PRIVATE
+    plugins/pod_mcap_test.cc
+    plugins/pod_offline_test.cc
+    plugins/pod_roundtrip_test.cc
+  )
   add_dependencies(cyber_v11_mcap_recorder_test cyber_transport_zenoh)
   target_compile_definitions(cyber_v11_mcap_recorder_test PRIVATE
     CYBER_ZENOH_PLUGIN_PATH="$<TARGET_FILE:cyber_transport_zenoh>"

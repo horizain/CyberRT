@@ -37,6 +37,7 @@
 #include "cyber/init.h"
 #include "cyber/record/mcap_reader.h"
 #include "cyber/record/mcap_writer.h"
+#include "cyber/record/pod_inspector.h"
 #include "cyber/tools/cyber_recorder/info.h"
 #include "cyber/tools/cyber_recorder/player/player.h"
 #include "cyber/tools/cyber_recorder/recorder.h"
@@ -296,6 +297,7 @@ void DisplayUsage(const std::string& binary) {
             << "\trecord\tRecord topics (.record or zero-DDS .mcap).\n"
             << "\tsplit\tSplit an exist record.\n"
             << "\trecover\tRecover an exist record.\n"
+            << "\tdecode\tDecode POD messages from an MCAP or legacy .record file.\n"
             << "\tconvert\tConvert an exist record to MCAP v0 (-f in.record -o out.mcap [-z zstd|lz4|none]).\n"
             << std::endl;
 }
@@ -335,6 +337,21 @@ void DisplayUsage(const std::string& binary, const std::string& command) {
     std::cout << "usage: " << binary
               << " convert -f <input.record> [-o <output.mcap>] [-z zstd|lz4|none] [--to-mcap]"
               << std::endl;
+  } else if (command == "decode") {
+    std::cout << "usage: " << binary
+              << " decode -f <in.mcap|in.record> [-c TOPIC] [--field PATH]"
+                 " [--schema FILE.json] [--format text|csv|plot]"
+                 " [--limit N] [--begin-ns N] [--end-ns N]"
+              << std::endl;
+    std::cout << "\t-f, --file <file>\t\tinput MCAP or legacy .record file\n"
+              << "\t-c, --channel <topic>\t\tdecode only the specified channel\n"
+              << "\t--field <path>\t\t\tnumeric scalar field path (required for csv/plot)\n"
+              << "\t--schema <file>\t\texplicit POD schema JSON (raw MCAP / legacy .record)\n"
+              << "\t--format <text|csv|plot>\toutput format (default: text)\n"
+              << "\t--limit <N>\t\t\tstop after N decoded messages\n"
+              << "\t--begin-ns <N>\t\t\tinclude log_time >= N\n"
+              << "\t--end-ns <N>\t\t\tinclude log_time <= N\n"
+              << "\t-h, --help\t\t\tshow help message\n";
   } else {
     std::cout << "Unknown command: " << command << std::endl;
     DisplayUsage(binary);
@@ -421,6 +438,184 @@ void DisplayUsage(const std::string& binary, const std::string& command,
   }
 }
 
+namespace {
+
+bool ParseDecodeU64(const std::string& s, uint64_t* out) {
+  if (s.empty() || out == nullptr) return false;
+  uint64_t v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    const uint64_t d = static_cast<uint64_t>(c - '0');
+    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+    v = v * 10 + d;
+  }
+  *out = v;
+  return true;
+}
+
+void PrintDecodeUsage(const std::string& binary) {
+  DisplayUsage(binary, "decode");
+}
+
+int RunDecodeCommand(int argc, char** argv, const std::string& binary) {
+  apollo::cyber::record::PodDecodeOptions opts;
+  bool seen_file = false;
+  bool seen_channel = false;
+  bool seen_field = false;
+  bool seen_schema = false;
+  bool seen_format = false;
+  bool seen_limit = false;
+  bool seen_begin = false;
+  bool seen_end = false;
+
+  auto option_error = [&](const std::string& msg) {
+    std::cerr << "decode: " << msg << std::endl;
+    return 2;
+  };
+
+  for (int i = 2; i < argc; ++i) {
+    std::string arg(argv[i]);
+    std::string name = arg;
+    std::string inline_value;
+    bool has_inline = false;
+    if (arg.rfind("--", 0) == 0) {
+      const size_t eq = arg.find('=');
+      if (eq != std::string::npos) {
+        name = arg.substr(0, eq);
+        inline_value = arg.substr(eq + 1);
+        has_inline = true;
+      }
+    }
+    if ((name == "-h" || name == "--help") && !has_inline) {
+      PrintDecodeUsage(binary);
+      return 0;
+    }
+    auto take_value = [&](const std::string& opt, std::string* out) -> bool {
+      if (has_inline) {
+        *out = inline_value;
+        return true;
+      }
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for option: " << opt << std::endl;
+        return false;
+      }
+      *out = argv[++i];
+      return true;
+    };
+
+    if (name == "-f" || name == "--file") {
+      if (seen_file) return option_error("duplicate -f/--file option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      if (value.empty()) return option_error("empty input file path");
+      opts.input_file = value;
+      seen_file = true;
+    } else if (name == "-c" || name == "--channel" ||
+               name == "--white-channel") {
+      if (seen_channel) return option_error("duplicate -c/--channel option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      if (value.empty()) return option_error("empty channel name");
+      opts.channel = value;
+      seen_channel = true;
+    } else if (name == "--field") {
+      if (seen_field) return option_error("duplicate --field option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      if (value.empty()) return option_error("empty --field path");
+      opts.field = value;
+      seen_field = true;
+    } else if (name == "--schema") {
+      if (seen_schema) return option_error("duplicate --schema option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      if (value.empty()) return option_error("empty --schema file path");
+      opts.schema_file = value;
+      seen_schema = true;
+    } else if (name == "--format") {
+      if (seen_format) return option_error("duplicate --format option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      if (value == "text") {
+        opts.format = apollo::cyber::record::PodDecodeFormat::kText;
+      } else if (value == "csv") {
+        opts.format = apollo::cyber::record::PodDecodeFormat::kCsv;
+      } else if (value == "plot") {
+        opts.format = apollo::cyber::record::PodDecodeFormat::kPlot;
+      } else {
+        return option_error("unsupported --format value: " + value);
+      }
+      seen_format = true;
+    } else if (name == "--limit") {
+      if (seen_limit) return option_error("duplicate --limit option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      uint64_t parsed = 0;
+      if (!ParseDecodeU64(value, &parsed)) {
+        return option_error("invalid --limit value: " + value);
+      }
+      opts.has_limit = true;
+      opts.limit = parsed;
+      seen_limit = true;
+    } else if (name == "--begin-ns") {
+      if (seen_begin) return option_error("duplicate --begin-ns option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      uint64_t parsed = 0;
+      if (!ParseDecodeU64(value, &parsed)) {
+        return option_error("invalid --begin-ns value: " + value);
+      }
+      opts.has_begin_ns = true;
+      opts.begin_ns = parsed;
+      seen_begin = true;
+    } else if (name == "--end-ns") {
+      if (seen_end) return option_error("duplicate --end-ns option");
+      std::string value;
+      if (!take_value(name, &value)) return 2;
+      uint64_t parsed = 0;
+      if (!ParseDecodeU64(value, &parsed)) {
+        return option_error("invalid --end-ns value: " + value);
+      }
+      opts.has_end_ns = true;
+      opts.end_ns = parsed;
+      seen_end = true;
+    } else {
+      return option_error("unknown option: " + arg);
+    }
+  }
+
+  if (opts.input_file.empty()) {
+    return option_error("must specify input file (-f)");
+  }
+  if ((opts.format == apollo::cyber::record::PodDecodeFormat::kCsv ||
+       opts.format == apollo::cyber::record::PodDecodeFormat::kPlot) &&
+      opts.field.empty()) {
+    return option_error("--format csv/plot requires --field <PATH>");
+  }
+  if (opts.format == apollo::cyber::record::PodDecodeFormat::kPlot &&
+      opts.channel.empty()) {
+    return option_error("--format plot requires a single channel (-c TOPIC)");
+  }
+  if (opts.has_begin_ns && opts.has_end_ns &&
+      opts.begin_ns > opts.end_ns) {
+    return option_error("--begin-ns must be <= --end-ns");
+  }
+  opts.out = &std::cout;
+  opts.err = &std::cerr;
+  const auto result = apollo::cyber::record::InspectPodFile(opts);
+  if (result.fatal) return 1;
+  if (result.decoded == 0) {
+    if (result.failed == 0) {
+      std::cerr << "decode: no decoded data" << std::endl;
+    }
+    return 1;
+  }
+  if (result.failed > 0) return 1;
+  return 0;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
   std::string binary = GetFileName(std::string(argv[0]));
   if (argc < 2) {
@@ -428,6 +623,9 @@ int main(int argc, char** argv) {
     return -1;
   }
   const std::string command(argv[1]);
+  if (command == "decode") {
+    return RunDecodeCommand(argc, argv, binary);
+  }
   if (command == "convert") {
     std::string input_file;
     std::string output_file;

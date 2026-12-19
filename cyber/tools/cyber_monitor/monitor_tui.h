@@ -26,6 +26,7 @@
 
 #include "cyber/message/pod_decoder.h"
 #include "cyber/tools/cyber_monitor/monitor_engine.h"
+#include "cyber/tools/pod_trend.h"
 
 namespace apollo {
 namespace cyber {
@@ -54,6 +55,7 @@ class V11MonitorTui {
     kOverview,
     kDetail,
     kHelp,
+    kTrend,
   };
 
   enum class DetailTab {
@@ -68,15 +70,20 @@ class V11MonitorTui {
   void RenderFooter(int width, int height);
   void RenderOverview(const MonitorOverview& ov, int width, int height);
   void RenderDetail(int width, int height);
+  void RenderTrend(int width, int height);
   void RenderHelp(int width, int height);
 
   bool HandleKey(int ch, const MonitorOverview& ov);
+  bool HandleTrendKey(int ch);
   void HandleFilterKey(int ch);
   void HandleFieldFilterKey(int ch);
   void EnterChannel(const std::string& channel_name);
   void LeaveChannel();
   void ResetPodViewState();
   void ToggleSelectedPodRow();
+  void StartTrendForSelectedRow();
+  void StopTrendTracking();
+  void ResetTrendState();
   void SetStatusMessage(const std::string& msg);
 
   V11MonitorEngine* engine_;
@@ -111,6 +118,16 @@ class V11MonitorTui {
   uint64_t pod_last_sampled_msgs_ = 0;
   std::unordered_map<std::string, std::string> pod_prev_values_;
   std::unordered_map<std::string, std::string> pod_curr_values_;
+
+  // Trend view state (Detail -> selected numeric field -> 'g').
+  bool trend_active_ = false;
+  bool trend_follow_ = true;
+  std::string trend_channel_;
+  std::string trend_path_;
+  long double trend_window_ns_ = 10e9L;
+  long double trend_view_end_ns_ = 0.0L;
+  std::vector<PodTrendPoint> trend_points_;
+  std::string trend_status_;
 
   std::string status_msg_;
   uint64_t status_expire_ns_ = 0;

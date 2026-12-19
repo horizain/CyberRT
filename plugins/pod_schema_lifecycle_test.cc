@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +28,7 @@
 
 #include "cyber/proto/role_attributes.pb.h"
 
+#include "cyber/message/pod_decoder.h"
 #include "cyber/message/pod_schema.h"
 #include "cyber/message/pod_traits.h"
 #include "cyber/node/writer.h"
@@ -95,6 +99,95 @@ struct ScopedEnvVar {
       ::unsetenv(name.c_str());
   }
 };
+struct ScopedTempDir {
+  std::string path;
+  explicit ScopedTempDir(const std::string& tag) {
+    const char* out = std::getenv("OUT");
+    const std::string base = (out != nullptr && out[0] != '\0') ? out : ".";
+    static int counter = 0;
+    path = base + "/pod_schema_lifecycle_" + tag + "_" +
+           std::to_string(getpid()) + "_" + std::to_string(++counter);
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    std::filesystem::create_directories(path, ec);
+  }
+  ~ScopedTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+bool WriteTextFile(const std::string& path, const std::string& content) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) return false;
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  return out.good();
+}
+bool ReadTextFile(const std::string& path, std::string* out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) return false;
+  out->assign((std::istreambuf_iterator<char>(in)),
+              std::istreambuf_iterator<char>());
+  return in.good() || in.eof();
+}
+std::string ManualSchemaJson(const std::string& name, uint64_t type_hash,
+                             uint64_t layout_hash, uint32_t version,
+                             uint32_t size, uint32_t align,
+                             const std::string& fields_json) {
+  return "{\"schema_format\":1,\"name\":\"" + name + "\",\"version\":" +
+         std::to_string(version) + ",\"type_hash\":\"" +
+         FormatPodHexU64(type_hash) + "\",\"layout_hash\":\"" +
+         FormatPodHexU64(layout_hash) + "\",\"size\":" +
+         std::to_string(size) + ",\"align\":" + std::to_string(align) +
+         ",\"endian\":\"little\",\"fields\":" + fields_json + "}";
+}
+std::string MakePodWire(const PodSchemaDesc& schema, uint64_t reserved) {
+  PodWireHeader hdr{};
+  hdr.magic = kPodWireMagic;
+  hdr.version = schema.version;
+  hdr.type_hash = schema.type_hash;
+  hdr.payload_size = schema.size;
+  hdr.payload_offset = static_cast<uint16_t>(sizeof(PodWireHeader));
+  hdr.flags = NativePodEndianFlag();
+  hdr.reserved = reserved;
+  std::string wire(sizeof(PodWireHeader) + schema.size, '\0');
+  std::memcpy(wire.data(), &hdr, sizeof(hdr));
+  return wire;
+}
+PodSchemaDesc MakeDimsSchema(size_t dims_count) {
+  PodSchemaDesc schema;
+  schema.name = "DimsPod";
+  schema.version = 1;
+  schema.type_hash = 0x3333444455556666ULL;
+  schema.size = 2;
+  schema.align = 1;
+  PodFieldDesc field;
+  field.name = "samples";
+  field.type = PodFieldType::kUInt8;
+  field.type_name = "uint8";
+  field.offset = 0;
+  field.size = 2;
+  field.elem_size = 1;
+  field.align = 1;
+  field.dims.assign(dims_count, 1);
+  field.dims.back() = 2;
+  schema.fields.push_back(std::move(field));
+  schema.layout_hash = ComputePodSchemaLayoutHash(schema);
+  return schema;
+}
+std::string DimsSchemaJson(uint64_t type_hash, uint64_t layout_hash,
+                           size_t dims_count) {
+  std::string dims = "[";
+  for (size_t i = 0; i < dims_count; ++i) {
+    if (i != 0) dims += ",";
+    dims += (i + 1 == dims_count) ? "2" : "1";
+  }
+  dims += "]";
+  return ManualSchemaJson(
+      "DimsPod", type_hash, layout_hash, 1, 2, 1,
+      "[{\"name\":\"samples\",\"type\":\"uint8\",\"offset\":0,\"size\":2,"
+      "\"elem_size\":1,\"align\":1,\"dims\":" +
+          dims + "}]");
+}
 using DriveA = pod_lifecycle_test::layout_a::DrivePod;
 using DriveB = pod_lifecycle_test::layout_b::DrivePod;
 constexpr uint32_t kDriveVersion = PodMessageTraits<DriveA>::kVersion;
@@ -508,6 +601,194 @@ TEST(PodSchemaLifecycleTest, RestartBackendReExposesWriterSchema) {
   w2.Shutdown();
   z.Shutdown();
 }
+TEST(PodSchemaLifecycleTest, RejectsForgedEmptySchemaInJsonRegistryAndDecoder) {
+  ScopedEnvVar no_cache("CYBER_POD_SCHEMA_DIR", "");
+  PodSchemaRegistry::Instance()->ClearForTest();
+  const uint64_t type_hash = 0x1234567890ABCDEFULL;
+  const uint64_t layout_hash = 0xFEDCBA0987654321ULL;
+  PodSchemaDesc forged;
+  forged.name = "ForgedEmpty";
+  forged.version = 1;
+  forged.type_hash = type_hash;
+  forged.layout_hash = layout_hash;
+  forged.size = 8;
+  forged.align = 4;
+  const std::string forged_json =
+      ManualSchemaJson(forged.name, type_hash, layout_hash, 1, 8, 4, "[]");
+  std::string serialized;
+  EXPECT_FALSE(SerializePodSchemaJson(forged, &serialized));
+  PodSchemaDesc parsed;
+  EXPECT_FALSE(DeserializePodSchemaJson(forged_json, &parsed));
+  EXPECT_FALSE(PodSchemaRegistry::Instance()->Register(forged, false));
+  const auto mem =
+      PodSchemaRegistry::Instance()->LookupInMemory(type_hash, layout_hash, 1, 8);
+  EXPECT_NE(mem.status, PodSchemaLookupStatus::kFound);
+
+  const std::string wire = MakePodWire(forged, layout_hash);
+  DecodedPodMessage decoded;
+  DecodePodPayload(wire.data(), wire.size(), &forged, PodDecodeOptions{},
+                   &decoded);
+  EXPECT_NE(decoded.status, PodDecodeStatus::kOk);
+  EXPECT_FALSE(decoded.layout_verified);
+
+  // Root-empty legacy schema with layout 0 remains accepted for compatibility.
+  const uint64_t legacy_type = 0x0F0E0D0C0B0A0908ULL;
+  const std::string legacy_json =
+      ManualSchemaJson("LegacyEmpty", legacy_type, 0, 1, 8, 4, "[]");
+  PodSchemaDesc legacy;
+  ASSERT_TRUE(DeserializePodSchemaJson(legacy_json, &legacy));
+  EXPECT_TRUE(legacy.fields.empty());
+  EXPECT_EQ(legacy.layout_hash, 0u);
+  ASSERT_TRUE(PodSchemaRegistry::Instance()->Register(legacy, false));
+  EXPECT_EQ(PodSchemaRegistry::Instance()
+                ->LookupInMemory(legacy_type, 0, 1, 8)
+                .status,
+            PodSchemaLookupStatus::kFound);
+  PodSchemaRegistry::Instance()->ClearForTest();
+}
+
+TEST(PodSchemaLifecycleTest, RejectsPartialNestedStructSchema) {
+  ScopedEnvVar no_cache("CYBER_POD_SCHEMA_DIR", "");
+  PodSchemaRegistry::Instance()->ClearForTest();
+  const uint64_t type_hash = 0x2222333344445555ULL;
+  const uint64_t layout_hash = 0x6666777788889999ULL;
+  const std::string field_prefix =
+      "{\"name\":\"inner\",\"type\":\"struct\",\"type_name\":\"Inner\","
+      "\"offset\":0,\"size\":8,\"elem_size\":8,\"align\":4";
+  PodSchemaDesc parsed;
+  EXPECT_FALSE(DeserializePodSchemaJson(
+      ManualSchemaJson("PartialEmpty", type_hash, layout_hash, 1, 8, 4,
+                       "[" + field_prefix + ",\"fields\":[]}]"),
+      &parsed));
+  EXPECT_FALSE(DeserializePodSchemaJson(
+      ManualSchemaJson("PartialMissing", type_hash, layout_hash, 1, 8, 4,
+                       "[" + field_prefix + "}]"),
+      &parsed));
+
+  PodSchemaDesc partial;
+  partial.name = "PartialStruct";
+  partial.version = 1;
+  partial.type_hash = type_hash;
+  partial.size = 8;
+  partial.align = 4;
+  PodFieldDesc inner;
+  inner.name = "inner";
+  inner.type = PodFieldType::kStruct;
+  inner.type_name = "Inner";
+  inner.offset = 0;
+  inner.size = 8;
+  inner.elem_size = 8;
+  inner.align = 4;
+  partial.fields.push_back(inner);
+  partial.layout_hash = ComputePodSchemaLayoutHash(partial);
+  std::string serialized;
+  EXPECT_FALSE(SerializePodSchemaJson(partial, &serialized));
+  EXPECT_FALSE(PodSchemaRegistry::Instance()->Register(partial, false));
+
+  const std::string wire = MakePodWire(partial, partial.layout_hash);
+  DecodedPodMessage decoded;
+  DecodePodPayload(wire.data(), wire.size(), &partial, PodDecodeOptions{},
+                   &decoded);
+  EXPECT_NE(decoded.status, PodDecodeStatus::kOk);
+  EXPECT_FALSE(decoded.layout_verified);
+  PodSchemaRegistry::Instance()->ClearForTest();
+}
+
+TEST(PodSchemaLifecycleTest,
+     StaleExactCacheFileRepairedOnFirstAndRepeatedRegister) {
+  ScopedTempDir dir("stale");
+  ScopedEnvVar cache_env("CYBER_POD_SCHEMA_DIR", dir.path);
+  PodSchemaRegistry::Instance()->ClearForTest();
+  const PodSchemaDesc valid =
+      BuildPodSchemaDesc<pod_lifecycle_test::RestartPod>();
+  ASSERT_FALSE(valid.fields.empty());
+  ASSERT_NE(valid.layout_hash, 0u);
+  const std::string exact = dir.path + "/" +
+                            FormatPodHexU64(valid.type_hash) + "_" +
+                            FormatPodHexU64(valid.layout_hash) + ".json";
+  const std::string latest =
+      dir.path + "/" + FormatPodHexU64(valid.type_hash) + "_latest.json";
+  const std::string forged_json =
+      ManualSchemaJson("Fake", valid.type_hash, valid.layout_hash,
+                       valid.version, valid.size, valid.align, "[]");
+  ASSERT_TRUE(WriteTextFile(exact, forged_json));
+  auto bad = PodSchemaRegistry::Instance()->LookupLocalFile(
+      valid.type_hash, valid.layout_hash, valid.version, valid.size);
+  EXPECT_NE(bad.status, PodSchemaLookupStatus::kFound);
+
+  ASSERT_TRUE(PodSchemaRegistry::Instance()->Register(valid, true));
+  std::string raw;
+  ASSERT_TRUE(ReadTextFile(exact, &raw));
+  PodSchemaDesc persisted;
+  ASSERT_TRUE(DeserializePodSchemaJson(raw, &persisted));
+  EXPECT_EQ(persisted.name, valid.name);
+  EXPECT_EQ(persisted.fields.size(), valid.fields.size());
+  auto first = PodSchemaRegistry::Instance()->LookupLocalFile(
+      valid.type_hash, valid.layout_hash, valid.version, valid.size);
+  ASSERT_EQ(first.status, PodSchemaLookupStatus::kFound);
+  EXPECT_EQ(first.schema.name, valid.name);
+  EXPECT_EQ(first.schema.fields.size(), valid.fields.size());
+
+  std::error_code ec;
+  std::filesystem::remove(latest, ec);
+  ASSERT_TRUE(WriteTextFile(exact, forged_json));
+  ASSERT_TRUE(PodSchemaRegistry::Instance()->Register(valid, true));
+  raw.clear();
+  ASSERT_TRUE(ReadTextFile(exact, &raw));
+  PodSchemaDesc repersisted;
+  ASSERT_TRUE(DeserializePodSchemaJson(raw, &repersisted));
+  EXPECT_EQ(repersisted.name, valid.name);
+  EXPECT_EQ(repersisted.fields.size(), valid.fields.size());
+  auto second = PodSchemaRegistry::Instance()->LookupLocalFile(
+      valid.type_hash, valid.layout_hash, valid.version, valid.size);
+  ASSERT_EQ(second.status, PodSchemaLookupStatus::kFound);
+  EXPECT_EQ(second.schema.name, valid.name);
+  EXPECT_EQ(second.schema.fields.size(), valid.fields.size());
+  PodSchemaRegistry::Instance()->ClearForTest();
+}
+
+TEST(PodSchemaLifecycleTest, ArrayDimensionsNineRoundTripAndOver32Rejected) {
+  ScopedEnvVar no_cache("CYBER_POD_SCHEMA_DIR", "");
+  PodSchemaRegistry::Instance()->ClearForTest();
+  const PodSchemaDesc dims9 = MakeDimsSchema(9);
+  ASSERT_NE(dims9.layout_hash, 0u);
+  EXPECT_EQ(dims9.fields.at(0).dims.size(), 9u);
+  std::string serialized;
+  ASSERT_TRUE(SerializePodSchemaJson(dims9, &serialized));
+  PodSchemaDesc parsed;
+  ASSERT_TRUE(DeserializePodSchemaJson(serialized, &parsed));
+  ASSERT_EQ(parsed.fields.size(), 1u);
+  EXPECT_EQ(parsed.fields.at(0).dims, dims9.fields.at(0).dims);
+  ASSERT_TRUE(PodSchemaRegistry::Instance()->Register(dims9, false));
+  EXPECT_EQ(PodSchemaRegistry::Instance()
+                ->LookupInMemory(dims9.type_hash, dims9.layout_hash, 1, 2)
+                .status,
+            PodSchemaLookupStatus::kFound);
+  PodSchemaDesc parsed_json;
+  ASSERT_TRUE(DeserializePodSchemaJson(
+      DimsSchemaJson(0x3333444455556667ULL, dims9.layout_hash, 9),
+      &parsed_json));
+  ASSERT_EQ(parsed_json.fields.size(), 1u);
+  EXPECT_EQ(parsed_json.fields.at(0).dims.size(), 9u);
+
+  const PodSchemaDesc dims33 = MakeDimsSchema(33);
+  EXPECT_EQ(ComputePodSchemaLayoutHash(dims33), 0u);
+  PodSchemaDesc over_limit = dims33;
+  over_limit.type_hash = 0x3333444455556667ULL;
+  const uint64_t bad_layout = 0x5555666677778888ULL;
+  over_limit.layout_hash = bad_layout;
+  EXPECT_FALSE(SerializePodSchemaJson(over_limit, &serialized));
+  PodSchemaDesc rejected;
+  EXPECT_FALSE(DeserializePodSchemaJson(
+      DimsSchemaJson(over_limit.type_hash, bad_layout, 33), &rejected));
+  EXPECT_FALSE(PodSchemaRegistry::Instance()->Register(over_limit, false));
+  EXPECT_NE(PodSchemaRegistry::Instance()
+                ->LookupInMemory(over_limit.type_hash, bad_layout, 1, 2)
+                .status,
+            PodSchemaLookupStatus::kFound);
+  PodSchemaRegistry::Instance()->ClearForTest();
+}
+
 TEST(PodSchemaLifecycleTest, DISABLED_ChildPublisherWorker) {
   const char* layout = std::getenv("CYBER_POD_CHILD_LAYOUT");
   const char* port = std::getenv("CYBER_POD_CHILD_PORT");

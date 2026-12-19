@@ -51,6 +51,7 @@
 #include "cyber/cyber.h"
 #include "cyber/message/external_memory_handle.h"
 #include "cyber/message/pod_decoder.h"
+#include "cyber/message/pod_numeric.h"
 #include "cyber/message/pod_schema.h"
 #include "cyber/message/protobuf_factory.h"
 #include "cyber/message/raw_message.h"
@@ -59,6 +60,7 @@
 #include "cyber/proto/role_attributes.pb.h"
 #include "cyber/proto/topology_change.pb.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
+#include "cyber/tools/pod_trend.h"
 #include "cyber/transport/backend/monitor_preview.h"
 #include "cyber/transport/backend/transport_backend.h"
 
@@ -182,6 +184,15 @@ inline uint64_t NowMonoNs() {
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
           .count());
+}
+
+// True only when all bytes of a resolved field fall inside the captured
+// payload prefix (`avail` comes from TryParsePodWireHeader).
+inline bool PodFieldBytesAvailable(
+    const message::PodNumericField& field, size_t avail) noexcept {
+  const uint64_t captured = static_cast<uint64_t>(avail);
+  return field.offset <= captured &&
+         static_cast<uint64_t>(field.elem_size) <= captured - field.offset;
 }
 
 inline std::string ToLowerAscii(const std::string& s) {
@@ -1166,6 +1177,8 @@ class V11MonitorEngine {
       rt->preview_bytes.clear();
       rt->preview_orig_size = 0;
       rt->preview_truncated = false;
+      rt->preview_sample_ns = 0;
+      if (rt->trend) rt->trend->ClearHistory();
     }
   }
 
@@ -1310,6 +1323,145 @@ class V11MonitorEngine {
     return true;
   }
 
+  bool StartPodTrend(const std::string& channel, const std::string& path,
+                     std::string* error = nullptr) {
+    if (error != nullptr) error->clear();
+    auto fail = [error](std::string msg) {
+      if (error != nullptr) *error = std::move(msg);
+      return false;
+    };
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      return fail("Monitor engine is shutting down");
+    }
+    if (channel.empty()) return fail("empty channel name");
+    if (path.empty()) return fail("empty field path");
+    std::shared_ptr<ChannelRuntime> rt;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = channels_.find(channel);
+      if (it == channels_.end()) {
+        return fail("channel not found: " + channel);
+      }
+      rt = it->second->runtime;
+    }
+    std::lock_guard<std::mutex> plk(rt->preview_mtx);
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      return fail("Monitor engine is shutting down");
+    }
+    if (rt->preview_bytes.empty()) {
+      return fail("no captured frame for channel: " + channel);
+    }
+    message::PodWireHeader hdr{};
+    size_t avail = 0;
+    if (!message::TryParsePodWireHeader(rt->preview_bytes.data(),
+                                        rt->preview_bytes.size(), &hdr,
+                                        &avail)) {
+      return fail("captured frame is not a POD1 wire message");
+    }
+    if (hdr.reserved == message::kPodOpaqueLayoutHash) {
+      return fail("POD OPAQUE layout frame is not trendable");
+    }
+    if (CheckExternalMemoryDescriptorHeader(hdr).match !=
+        ExternalMemoryHeaderMatch::kNotExternalMemory) {
+      return fail("ExternalMemoryDescriptor frame is not trendable");
+    }
+    auto* reg = message::PodSchemaRegistry::Instance();
+    auto lookup = reg->LookupInMemory(hdr.type_hash, hdr.reserved, hdr.version,
+                                      hdr.payload_size);
+    if (lookup.status == message::PodSchemaLookupStatus::kNotFound) {
+      return fail("POD schema not found in memory for type 0x" +
+                  message::FormatPodHexU64(hdr.type_hash) + " layout 0x" +
+                  message::FormatPodHexU64(hdr.reserved) + " v" +
+                  std::to_string(hdr.version));
+    }
+    if (lookup.status == message::PodSchemaLookupStatus::kConflict) {
+      return fail("POD schema conflict: " +
+                  (lookup.conflict_detail.empty()
+                       ? std::string("layout/version mismatch")
+                       : lookup.conflict_detail));
+    }
+    message::PodNumericField field;
+    std::string resolve_err;
+    if (!message::ResolvePodNumericField(lookup.schema, path, &field,
+                                         &resolve_err)) {
+      return fail("field '" + path + "' not usable: " +
+                  (resolve_err.empty() ? std::string("resolve failed")
+                                       : resolve_err));
+    }
+    if (!field.valid || field.type_hash != hdr.type_hash ||
+        field.version != hdr.version ||
+        field.payload_size != hdr.payload_size || field.layout_hash == 0 ||
+        field.layout_hash == message::kPodOpaqueLayoutHash) {
+      return fail("resolved field does not match captured POD frame");
+    }
+    if (hdr.reserved != 0 && hdr.reserved != field.layout_hash) {
+      return fail("resolved field layout does not match captured POD frame");
+    }
+    const bool legacy = (hdr.reserved == 0);
+    auto state = std::make_shared<PodTrendState>(field, legacy);
+    const uint64_t sample_ns =
+        rt->preview_sample_ns != 0
+            ? rt->preview_sample_ns
+            : rt->last_sample_ns.load(std::memory_order_acquire);
+    long double initial_value = 0.0L;
+    if (!detail::PodFieldBytesAvailable(field, avail)) {
+      state->NoteTruncated();
+    } else if (!message::ReadPodNumericField(
+                   field, rt->preview_bytes.data(), rt->preview_bytes.size(),
+                   &initial_value, /*allow_partial_payload=*/true) ||
+               !std::isfinite(initial_value)) {
+      state->NoteNonFinite();
+    } else if (sample_ns != 0) {
+      state->AddInitial(sample_ns, initial_value);
+    }
+    rt->trend = std::move(state);
+    return true;
+  }
+
+  void StopPodTrend(const std::string& channel) {
+    std::shared_ptr<ChannelRuntime> rt;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = channels_.find(channel);
+      if (it == channels_.end()) return;
+      rt = it->second->runtime;
+    }
+    std::lock_guard<std::mutex> plk(rt->preview_mtx);
+    rt->trend.reset();
+  }
+
+  bool GetPodTrend(const std::string& channel,
+                   std::vector<PodTrendPoint>* out,
+                   std::string* status = nullptr) const {
+    if (out != nullptr) out->clear();
+    if (status != nullptr) status->clear();
+    std::shared_ptr<ChannelRuntime> rt;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      auto it = channels_.find(channel);
+      if (it != channels_.end()) rt = it->second->runtime;
+    }
+    if (!rt) {
+      if (status != nullptr) *status = "inactive";
+      return false;
+    }
+    std::lock_guard<std::mutex> plk(rt->preview_mtx);
+    if (!rt->trend) {
+      if (status != nullptr) *status = "inactive";
+      return false;
+    }
+    const PodTrendState& state = *rt->trend;
+    if (state.Invalidated()) {
+      if (status != nullptr) *status = state.InvalidStatus();
+      return false;
+    }
+    if (out != nullptr) state.CopyPoints(out);
+    if (status != nullptr) {
+      *status = state.Status(rt->paused.load(std::memory_order_acquire));
+    }
+    return true;
+  }
+
   void Shutdown() {
     std::lock_guard<std::mutex> sub_lk(sub_mtx_);
     shutting_down_.store(true, std::memory_order_release);
@@ -1341,10 +1493,12 @@ class V11MonitorEngine {
       std::shared_ptr<Reader<apollo::cyber::message::RawMessage>> reader;
     };
     std::vector<ReaderDrop> readers_to_drop;
+    std::vector<std::shared_ptr<ChannelRuntime>> runtimes_to_clear;
     std::shared_ptr<Node> node_to_drop;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       for (auto& kv : channels_) {
+        runtimes_to_clear.push_back(kv.second->runtime);
         if (kv.second->reader) {
           const std::string& reader_ch = kv.second->reader_channel.empty()
                                              ? kv.first
@@ -1357,6 +1511,10 @@ class V11MonitorEngine {
         kv.second->use_preview = false;
       }
       node_to_drop = std::move(shared_node_);
+    }
+    for (auto& rt : runtimes_to_clear) {
+      std::lock_guard<std::mutex> plk(rt->preview_mtx);
+      rt->trend.reset();
     }
 
     for (auto& item : readers_to_drop) {
@@ -1372,6 +1530,183 @@ class V11MonitorEngine {
   }
 
  private:
+  // All accesses are serialized by the owning ChannelRuntime::preview_mtx.
+  struct PodTrendState {
+    static constexpr size_t kCapacity = 4096;
+    enum class Invalid : uint8_t {
+      kNone = 0,
+      kTypeHash = 1,
+      kVersion = 2,
+      kPayloadSize = 3,
+      kLayout = 4,
+      kOpaque = 5,
+      kLegacy = 6,
+    };
+
+    PodTrendState(const message::PodNumericField& f, bool legacy_frame)
+        : field(f), legacy_track(legacy_frame) {
+      ring.resize(kCapacity);
+    }
+
+    bool Invalidated() const noexcept { return invalid_kind != Invalid::kNone; }
+
+    void NoteTruncated() noexcept { saw_truncated = true; }
+
+    void NoteNonFinite() noexcept { saw_nonfinite = true; }
+
+    void AddInitial(uint64_t time_ns, long double value) noexcept {
+      if (time_ns == 0 || !std::isfinite(value)) return;
+      Append(time_ns, value);
+    }
+
+    void ClearHistory() noexcept {
+      head = 0;
+      count = 0;
+      saw_truncated = false;
+      saw_nonfinite = false;
+      saw_invalid = false;
+    }
+
+    void CopyPoints(std::vector<PodTrendPoint>* out) const {
+      out->reserve(count);
+      for (size_t i = 0; i < count; ++i) {
+        out->push_back(ring[(head + i) % kCapacity]);
+      }
+    }
+
+    std::string InvalidStatus() const {
+      switch (invalid_kind) {
+        case Invalid::kTypeHash:
+          return "invalidated: type_hash changed to 0x" +
+                 message::FormatPodHexU64(bad_type);
+        case Invalid::kVersion:
+          return "invalidated: version changed to v" +
+                 std::to_string(bad_version);
+        case Invalid::kPayloadSize:
+          return "invalidated: payload_size changed to " +
+                 std::to_string(bad_size) + " B";
+        case Invalid::kLayout:
+          return "invalidated: layout hash changed to 0x" +
+                 message::FormatPodHexU64(bad_layout);
+        case Invalid::kOpaque:
+          return "invalidated: opaque layout frame";
+        case Invalid::kLegacy:
+          return "invalidated: legacy flag changed (reserved=0 vs verified "
+                 "layout)";
+        default:
+          return "invalidated";
+      }
+    }
+
+    std::string Status(bool paused) const {
+      std::string out;
+      auto append = [&out](const char* s) {
+        if (!out.empty()) out += "; ";
+        out += s;
+      };
+      if (legacy_track) {
+        append("LEGACY: reserved=0 (legacy frame, layout unverified)");
+      }
+      if (paused) append("paused");
+      if (saw_truncated) append("truncated sample skipped");
+      if (saw_nonfinite) append("non-finite/NaN sample skipped");
+      if (saw_invalid) append("invalid sample skipped");
+      return out;
+    }
+
+    void Sample(const void* wire, size_t wire_size, bool sample_truncated,
+                uint64_t sample_ns) noexcept {
+      if (Invalidated()) return;
+      message::PodWireHeader hdr{};
+      size_t avail = 0;
+      if (!message::TryParsePodWireHeader(wire, wire_size, &hdr, &avail)) {
+        if (sample_truncated && wire_size < sizeof(message::PodWireHeader)) {
+          NoteTruncated();
+        } else {
+          saw_invalid = true;
+        }
+        return;
+      }
+      if (hdr.type_hash != field.type_hash) {
+        bad_type = hdr.type_hash;
+        MarkInvalid(Invalid::kTypeHash);
+        return;
+      }
+      if (hdr.version != field.version) {
+        bad_version = hdr.version;
+        MarkInvalid(Invalid::kVersion);
+        return;
+      }
+      if (hdr.payload_size != field.payload_size) {
+        bad_size = hdr.payload_size;
+        MarkInvalid(Invalid::kPayloadSize);
+        return;
+      }
+      if (hdr.reserved == message::kPodOpaqueLayoutHash) {
+        MarkInvalid(Invalid::kOpaque);
+        return;
+      }
+      if (hdr.reserved != 0 && hdr.reserved != field.layout_hash) {
+        bad_layout = hdr.reserved;
+        MarkInvalid(Invalid::kLayout);
+        return;
+      }
+      if ((hdr.reserved == 0) != legacy_track) {
+        MarkInvalid(Invalid::kLegacy);
+        return;
+      }
+      if (!detail::PodFieldBytesAvailable(field, avail)) {
+        NoteTruncated();
+        return;
+      }
+      long double value = 0.0L;
+      if (!message::ReadPodNumericField(field, wire, wire_size, &value,
+                                        /*allow_partial_payload=*/true) ||
+          !std::isfinite(value)) {
+        NoteNonFinite();
+        return;
+      }
+      if (sample_ns == 0) return;
+      Append(sample_ns, value);
+    }
+
+    void MarkInvalid(Invalid kind) noexcept {
+      if (invalid_kind == Invalid::kNone) invalid_kind = kind;
+    }
+
+    void Append(uint64_t time_ns, long double value) noexcept {
+      if (count != 0) {
+        const size_t last = (head + count - 1) % kCapacity;
+        if (time_ns <= ring[last].time_ns) return;
+      }
+      size_t idx = 0;
+      if (count < kCapacity) {
+        idx = (head + count) % kCapacity;
+        ++count;
+      } else {
+        idx = head;
+        head = (head + 1) % kCapacity;
+      }
+      ring[idx].time_ns = time_ns;
+      ring[idx].value = value;
+    }
+
+    message::PodNumericField field;
+    bool legacy_track = false;
+    Invalid invalid_kind = Invalid::kNone;
+    uint64_t bad_type = 0;
+    uint64_t bad_layout = 0;
+    uint32_t bad_version = 0;
+    uint32_t bad_size = 0;
+    bool saw_truncated = false;
+    bool saw_nonfinite = false;
+    bool saw_invalid = false;
+
+    std::vector<PodTrendPoint> ring;
+    size_t head = 0;
+    size_t count = 0;
+  };
+
   struct ChannelRuntime {
     std::atomic<uint64_t> total_msgs{0};
     std::atomic<uint64_t> total_bytes{0};
@@ -1393,6 +1728,8 @@ class V11MonitorEngine {
     std::string preview_bytes;
     uint64_t preview_orig_size = 0;
     bool preview_truncated = false;
+    uint64_t preview_sample_ns = 0;
+    std::shared_ptr<PodTrendState> trend;
   };
 
   struct ChannelEntry {
@@ -1521,6 +1858,7 @@ class V11MonitorEngine {
                               bool force_unpin) {
     std::shared_ptr<Reader<apollo::cyber::message::RawMessage>> old_reader;
     std::shared_ptr<Node> node_ref;
+    std::shared_ptr<ChannelRuntime> trend_rt;
     std::string old_reader_channel;
     {
       std::lock_guard<std::mutex> lk(mtx_);
@@ -1536,6 +1874,11 @@ class V11MonitorEngine {
       it->second->cached_hz = 0.0;
       it->second->cached_bps = 0.0;
       node_ref = shared_node_;
+      trend_rt = it->second->runtime;
+    }
+    if (trend_rt) {
+      std::lock_guard<std::mutex> plk(trend_rt->preview_mtx);
+      trend_rt->trend.reset();
     }
     // Remove reader from Node::readers_ map and shut down outside mtx_ so
     // zero observer effect is restored and subsequent re-attach succeeds.
@@ -1595,7 +1938,8 @@ class V11MonitorEngine {
   static bool StorePreviewSample(const std::shared_ptr<ChannelRuntime>& rt,
                                  std::string_view prefix,
                                  uint64_t original_size,
-                                 size_t max_preview_bytes) {
+                                 size_t max_preview_bytes,
+                                 uint64_t sample_ns) {
     const size_t copy_len = std::min(prefix.size(), max_preview_bytes);
     const bool truncated = original_size > static_cast<uint64_t>(copy_len);
     std::unique_lock<std::mutex> lk(rt->preview_mtx, std::try_to_lock);
@@ -1603,6 +1947,11 @@ class V11MonitorEngine {
     rt->preview_bytes.assign(prefix.data(), copy_len);
     rt->preview_orig_size = original_size;
     rt->preview_truncated = truncated;
+    rt->preview_sample_ns = sample_ns;
+    if (rt->trend) {
+      rt->trend->Sample(rt->preview_bytes.data(), copy_len, truncated,
+                        sample_ns);
+    }
     return true;
   }
 
@@ -1675,7 +2024,8 @@ class V11MonitorEngine {
     rt->last_msg_ns.store(now_ns, std::memory_order_release);
 
     if (!TryBeginSample(rt, now_ns, sample_interval_ns) ||
-        !StorePreviewSample(rt, prefix, orig_size, max_preview_bytes)) {
+        !StorePreviewSample(rt, prefix, orig_size, max_preview_bytes,
+                            now_ns)) {
       rt->throttled_msgs.fetch_add(msgs, std::memory_order_relaxed);
       return;
     }
@@ -1736,7 +2086,7 @@ class V11MonitorEngine {
     rt->last_msg_ns.store(now_ns, std::memory_order_release);
 
     if (!TryBeginSample(rt, now_ns, sample_interval_ns) ||
-        !StorePreviewSample(rt, payload, sz, max_preview_bytes)) {
+        !StorePreviewSample(rt, payload, sz, max_preview_bytes, now_ns)) {
       rt->throttled_msgs.fetch_add(1, std::memory_order_relaxed);
       return;
     }
