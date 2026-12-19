@@ -29,6 +29,11 @@ bool Init(const char* binary_name, const std::string& dag_info = "");
 void Clear();
 void OnShutdown(int sig);
 
+// Opt-in real-time memory locking: invokes mlockall(MCL_CURRENT | MCL_FUTURE)
+// and optionally pre-faults the calling thread's stack to prevent runtime page
+// faults. Gracefully warns and returns false when lacking CAP_IPC_LOCK.
+bool LockProcessMemory(bool prefault_stack = true);
+
 }  // namespace cyber
 }  // namespace apollo
 

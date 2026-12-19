@@ -49,6 +49,7 @@ constexpr size_t REGISTERS_SIZE = 56;
 typedef void (*func)(void*);
 
 size_t ResolveDefaultStackSize();
+bool ResolveStackPrefaultEnabled();
 
 struct RoutineContext {
   RoutineContext();
@@ -67,6 +68,7 @@ struct RoutineContext {
   void* mmap_base = nullptr;
   size_t mmap_size = 0;
   bool has_guard_page = false;
+  bool is_prefaulted = false;
 #if defined __aarch64__
 } __attribute__((aligned(16)));
 #else

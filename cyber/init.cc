@@ -17,12 +17,21 @@
 #include "cyber/init.h"
 
 #include <libgen.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <memory>
@@ -57,8 +66,98 @@ const std::string& kClockChannel = "/clock";
 const std::string& kClockNode = "clock";
 
 bool g_atexit_registered = false;
+std::atomic<bool> g_memory_locked{false};
+std::atomic<bool> g_memory_locked_by_init{false};
+std::mutex g_mlock_mutex;
 std::mutex g_mutex;
 std::unique_ptr<Node> clock_node;
+
+bool IsTruthyEnv(const char* name) {
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0') {
+    return false;
+  }
+  std::string lower(v);
+  for (char& ch : lower) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return lower == "1" || lower == "true" || lower == "yes" || lower == "on";
+}
+
+#if defined(__linux__)
+size_t GetSystemPageSize() {
+  static const size_t page_size = []() {
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    return ps > 0 ? static_cast<size_t>(ps) : 4096U;
+  }();
+  return page_size;
+}
+
+size_t QueryRemainingStackBytes() {
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+    return 0;
+  }
+  void* stack_addr = nullptr;
+  size_t stack_size = 0;
+  const int rc = pthread_attr_getstack(&attr, &stack_addr, &stack_size);
+  pthread_attr_destroy(&attr);
+  if (rc != 0 || stack_addr == nullptr || stack_size == 0) {
+    return 0;
+  }
+  const uintptr_t low = reinterpret_cast<uintptr_t>(stack_addr);
+  const uintptr_t cur =
+      reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  if (cur <= low || cur > low + stack_size) {
+    return 0;
+  }
+  return static_cast<size_t>(cur - low);
+}
+
+__attribute__((noinline)) void PrefaultStackFrames(size_t bytes) {
+  constexpr size_t kChunkBytes = 4096U;
+  if (bytes == 0) {
+    return;
+  }
+  volatile uint8_t buf[kChunkBytes];
+  buf[0] = 0;
+  buf[kChunkBytes - 1] = 0;
+  asm volatile("" : : "r"(buf) : "memory");
+  if (bytes > kChunkBytes) {
+    PrefaultStackFrames(bytes - kChunkBytes);
+  }
+}
+
+void PrefaultCurrentThreadStack(size_t requested_bytes) {
+  constexpr size_t kMaxPrefaultBytes = 1024U * 1024U;
+  constexpr size_t kStackSafetyMargin = 64U * 1024U;
+  size_t limit = std::min(requested_bytes, kMaxPrefaultBytes);
+
+  // Respect RLIMIT_MEMLOCK if finite so prefaulting cannot trigger SIGSEGV.
+  struct rlimit rl {};
+  if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+    const size_t rlimit_cap = static_cast<size_t>(rl.rlim_cur / 4U);
+    limit = std::min(limit, rlimit_cap);
+  }
+
+  // Respect the calling thread's actual remaining stack headroom.
+  const size_t remaining = QueryRemainingStackBytes();
+  if (remaining > 0) {
+    if (remaining <= kStackSafetyMargin) {
+      AWARN << "Skipping stack prefault: remaining stack (" << remaining
+            << " B) <= safety margin";
+      return;
+    }
+    limit = std::min(limit, remaining - kStackSafetyMargin);
+  }
+
+  const size_t page_size = GetSystemPageSize();
+  if (limit < page_size) {
+    return;
+  }
+  PrefaultStackFrames(limit);
+}
+#endif
 
 logger::AsyncLogger* async_logger = nullptr;
 
@@ -86,6 +185,50 @@ void InitLogger(const char* binary_name) {
 void StopLogger() { delete async_logger; }
 
 }  // namespace
+
+bool LockProcessMemory(bool prefault_stack) {
+#if defined(__linux__)
+  std::lock_guard<std::mutex> lk(g_mlock_mutex);
+  if (::mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+    AWARN << "mlockall(MCL_CURRENT | MCL_FUTURE) failed (errno=" << errno
+          << ": " << std::strerror(errno)
+          << "). Grant CAP_IPC_LOCK or raise RLIMIT_MEMLOCK for hard RT.";
+    return false;
+  }
+  if (prefault_stack) {
+    size_t stack_kb = 64;
+    if (const char* env_kb = std::getenv("CYBER_RT_PREFAULT_STACK_KB");
+        env_kb != nullptr && env_kb[0] != '\0') {
+      if (std::isdigit(static_cast<unsigned char>(env_kb[0]))) {
+        char* end = nullptr;
+        errno = 0;
+        unsigned long parsed = std::strtoul(env_kb, &end, 10);
+        if (errno == 0 && end != env_kb && *end == '\0' && parsed > 0) {
+          stack_kb =
+              std::clamp<size_t>(static_cast<size_t>(parsed), 4U, 1024U);
+          if (stack_kb != parsed) {
+            AWARN << "CYBER_RT_PREFAULT_STACK_KB=" << parsed
+                  << " clamped to " << stack_kb << " KB";
+          }
+        } else {
+          AWARN << "Ignoring invalid CYBER_RT_PREFAULT_STACK_KB='" << env_kb
+                << "'";
+        }
+      } else {
+        AWARN << "Ignoring invalid CYBER_RT_PREFAULT_STACK_KB='" << env_kb
+              << "'";
+      }
+    }
+    PrefaultCurrentThreadStack(stack_kb * 1024U);
+  }
+  g_memory_locked.store(true, std::memory_order_release);
+  AINFO << "Process memory locked via mlockall(MCL_CURRENT | MCL_FUTURE).";
+  return true;
+#else
+  (void)prefault_stack;
+  return false;
+#endif
+}
 
 void OnShutdown(int sig) {
   (void)sig;
@@ -165,6 +308,14 @@ bool Init(const char* binary_name, const std::string& dag_info) {
   google::SetCommandLineOption("bvar_dump", "true");
 #endif
 
+  // Lock memory after core runtime subsystems are initialized so tight
+  // RLIMIT_MEMLOCK environments do not fail mid-Init().
+  if (IsTruthyEnv("CYBER_RT_MLOCKALL")) {
+    if (LockProcessMemory(/*prefault_stack=*/true)) {
+      g_memory_locked_by_init.store(true, std::memory_order_release);
+    }
+  }
+
   return true;
 }
 
@@ -190,6 +341,18 @@ static void ClearImpl(bool process_exit) {
     registry->UnloadAllPlugins();
   }
   StopLogger();
+#if defined(__linux__)
+  if (!process_exit) {
+    std::lock_guard<std::mutex> lk(g_mlock_mutex);
+    if (g_memory_locked_by_init.exchange(false, std::memory_order_acq_rel)) {
+      g_memory_locked.store(false, std::memory_order_release);
+      if (::munlockall() != 0) {
+        AWARN << "munlockall() failed during Clear(): "
+              << std::strerror(errno);
+      }
+    }
+  }
+#endif
   SetState(STATE_SHUTDOWN);
 }
 

@@ -221,6 +221,65 @@ TEST(Croutine, RoutineFactoryReleasesInputsBeforeYield) {
   VerifyRoutineFactoryReleases<Msg, Msg, Msg, Msg>("/cr_factory_4", true);
 }
 
+TEST(Croutine, StackPrefaultEnvToggleAndGuardPagePreserved) {
+  const char* prev = std::getenv("CYBER_CROUTINE_PREFAULT_STACK");
+  const bool had_prev = (prev != nullptr);
+  const std::string prev_val = had_prev ? prev : "";
+  const char* prev_mlock = std::getenv("CYBER_RT_MLOCKALL");
+  const bool had_mlock = (prev_mlock != nullptr);
+  const std::string prev_mlock_val = had_mlock ? prev_mlock : "";
+  const char* prev_sz = std::getenv("CYBER_CROUTINE_STACK_SIZE_KB");
+  const bool had_sz = (prev_sz != nullptr);
+  const std::string prev_sz_val = had_sz ? prev_sz : "";
+
+  ::unsetenv("CYBER_CROUTINE_PREFAULT_STACK");
+  ::unsetenv("CYBER_RT_MLOCKALL");
+  {
+    RoutineContext ctx(64 * 1024);
+    EXPECT_NE(ctx.stack, nullptr);
+    EXPECT_TRUE(ctx.has_guard_page);
+    EXPECT_FALSE(ctx.is_prefaulted);
+
+    // Enabling prefault later should prefault an already-allocated pooled slot.
+    ::setenv("CYBER_CROUTINE_PREFAULT_STACK", "1", 1);
+    EXPECT_TRUE(ctx.EnsureAllocated());
+    EXPECT_TRUE(ctx.is_prefaulted);
+  }
+
+  // CYBER_RT_MLOCKALL=1 also enables stack prefaulting.
+  ::unsetenv("CYBER_CROUTINE_PREFAULT_STACK");
+  ::setenv("CYBER_RT_MLOCKALL", "true", 1);
+  EXPECT_TRUE(ResolveStackPrefaultEnabled());
+  {
+    RoutineContext ctx(64 * 1024);
+    EXPECT_NE(ctx.stack, nullptr);
+    EXPECT_TRUE(ctx.has_guard_page);
+    EXPECT_TRUE(ctx.is_prefaulted);
+  }
+
+  // Negative / leading-space stack size env must be ignored (not clamped to max).
+  ::setenv("CYBER_CROUTINE_STACK_SIZE_KB", " -1", 1);
+  EXPECT_EQ(ResolveDefaultStackSize(), STACK_SIZE);
+  ::setenv("CYBER_CROUTINE_STACK_SIZE_KB", "128", 1);
+  EXPECT_EQ(ResolveDefaultStackSize(), 128U * 1024U);
+
+  if (had_prev) {
+    ::setenv("CYBER_CROUTINE_PREFAULT_STACK", prev_val.c_str(), 1);
+  } else {
+    ::unsetenv("CYBER_CROUTINE_PREFAULT_STACK");
+  }
+  if (had_mlock) {
+    ::setenv("CYBER_RT_MLOCKALL", prev_mlock_val.c_str(), 1);
+  } else {
+    ::unsetenv("CYBER_RT_MLOCKALL");
+  }
+  if (had_sz) {
+    ::setenv("CYBER_CROUTINE_STACK_SIZE_KB", prev_sz_val.c_str(), 1);
+  } else {
+    ::unsetenv("CYBER_CROUTINE_STACK_SIZE_KB");
+  }
+}
+
 }  // namespace croutine
 }  // namespace cyber
 }  // namespace apollo

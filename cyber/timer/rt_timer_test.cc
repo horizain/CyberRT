@@ -14,12 +14,15 @@
  * limitations under the License.
  *****************************************************************************/
 
+#include <sched.h>
+
 #include <atomic>
 #include <chrono>
 #include <thread>
 
 #include "gtest/gtest.h"
 
+#include "cyber/init.h"
 #include "cyber/time/clock.h"
 #include "cyber/time/time.h"
 #include "cyber/timer/rt_timer.h"
@@ -67,6 +70,210 @@ TEST(RtTimerTest, PeriodicFiringAndInstantStop) {
   EXPECT_GE(fired.load(), 6);
   EXPECT_GE(timer.ticks(), 6U);
   EXPECT_LT(stop_elapsed_ms, 50.0);
+}
+
+TEST(RtTimerGroupTest, MultiplexMultipleTimersDynamicAddRemoveAndOneshot) {
+  RtThreadConfig cfg;
+  cfg.thread_name = "rt_timer_grp_long_name_truncated";
+  const int cur_cpu = sched_getcpu();
+  if (cur_cpu >= 0) {
+    cfg.cpu_affinity = {cur_cpu};
+  }
+
+  RtTimerGroup group(cfg);
+  std::atomic<int> fast_hits{0};
+  std::atomic<int> slow_hits{0};
+  std::atomic<int> oneshot_hits{0};
+
+  const auto fast_id = group.AddTimer(
+      4000, [&]() { fast_hits.fetch_add(1, std::memory_order_release); },
+      false);
+  const auto oneshot_id = group.AddTimer(
+      6000, [&]() { oneshot_hits.fetch_add(1, std::memory_order_release); },
+      true);
+  ASSERT_NE(fast_id, RtTimerGroup::kInvalidTimerId);
+  ASSERT_NE(oneshot_id, RtTimerGroup::kInvalidTimerId);
+  EXPECT_EQ(group.Size(), 2U);
+
+  ASSERT_TRUE(group.Start());
+
+  // Dynamically add a third timer while running.
+  const auto slow_id = group.AddTimer(
+      10000, [&]() { slow_hits.fetch_add(1, std::memory_order_release); },
+      false);
+  ASSERT_NE(slow_id, RtTimerGroup::kInvalidTimerId);
+  EXPECT_EQ(group.Size(), 3U);
+
+  for (int i = 0; i < 100 &&
+                  (fast_hits.load(std::memory_order_acquire) < 5 ||
+                   slow_hits.load(std::memory_order_acquire) < 2 ||
+                   oneshot_hits.load(std::memory_order_acquire) < 1);
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  EXPECT_GE(fast_hits.load(), 5);
+  EXPECT_GE(slow_hits.load(), 2);
+  EXPECT_EQ(oneshot_hits.load(), 1);
+
+  uint64_t fast_ticks = 0;
+  uint64_t fast_overruns = 0;
+  ASSERT_TRUE(group.GetStats(fast_id, &fast_ticks, &fast_overruns));
+  EXPECT_GE(fast_ticks, 5U);
+
+  // Remove fast timer dynamically and verify it stops firing.
+  ASSERT_TRUE(group.RemoveTimer(fast_id));
+  const int after_remove = fast_hits.load(std::memory_order_acquire);
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  EXPECT_LE(fast_hits.load(std::memory_order_acquire), after_remove + 1);
+
+  const auto stop_t0 = Time::MonoNow();
+  group.Stop();
+  const auto stop_elapsed_ms = (Time::MonoNow() - stop_t0).ToSecond() * 1000.0;
+  EXPECT_LT(stop_elapsed_ms, 50.0);
+}
+
+TEST(RtTimerGroupTest, SelfRemoveInsideCallbackDoesNotDeadlock) {
+  RtTimerGroup group;
+  std::atomic<int> hits{0};
+  RtTimerGroup::TimerId id = RtTimerGroup::kInvalidTimerId;
+  id = group.AddTimer(
+      4000,
+      [&]() {
+        if (hits.fetch_add(1, std::memory_order_acq_rel) == 1) {
+          group.RemoveTimer(id);
+        }
+      },
+      false);
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  for (int i = 0; i < 100 && hits.load(std::memory_order_acquire) < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(hits.load(std::memory_order_acquire), 2);
+  group.Stop();
+}
+
+TEST(RtTimerTest, InvalidArgsOneshotSelfStopAndRestart) {
+  RtTimer invalid_zero(0, []() {}, false);
+  EXPECT_FALSE(invalid_zero.Start());
+
+  RtTimer invalid_cb(1000, nullptr, false);
+  EXPECT_FALSE(invalid_cb.Start());
+
+  // Oneshot + restart
+  std::atomic<int> oneshot_hits{0};
+  RtTimer oneshot(
+      3000, [&]() { oneshot_hits.fetch_add(1, std::memory_order_release); },
+      true);
+  ASSERT_TRUE(oneshot.Start());
+  for (int i = 0; i < 100 && oneshot_hits.load(std::memory_order_acquire) < 1;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(oneshot_hits.load(std::memory_order_acquire), 1);
+  oneshot.Stop();
+  ASSERT_TRUE(oneshot.Start());
+  for (int i = 0; i < 100 && oneshot_hits.load(std::memory_order_acquire) < 2;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(oneshot_hits.load(std::memory_order_acquire), 2);
+  oneshot.Stop();
+
+  // Self-stop inside callback
+  std::atomic<int> self_stop_hits{0};
+  RtTimer* self_ptr = nullptr;
+  RtTimer self_stopper(
+      3000,
+      [&]() {
+        if (self_stop_hits.fetch_add(1, std::memory_order_acq_rel) == 1) {
+          self_ptr->Stop();
+        }
+      },
+      false);
+  self_ptr = &self_stopper;
+  ASSERT_TRUE(self_stopper.Start());
+  for (int i = 0; i < 100 && self_stop_hits.load(std::memory_order_acquire) < 2;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(self_stop_hits.load(std::memory_order_acquire), 2);
+  self_stopper.Stop();
+}
+
+TEST(RtTimerGroupTest, InvalidArgsRestartAndSelfStop) {
+  RtTimerGroup group;
+  EXPECT_EQ(group.AddTimer(0, []() {}, false), RtTimerGroup::kInvalidTimerId);
+  EXPECT_EQ(group.AddTimer(1000, nullptr, false),
+            RtTimerGroup::kInvalidTimerId);
+  EXPECT_FALSE(group.RemoveTimer(RtTimerGroup::kInvalidTimerId));
+  EXPECT_FALSE(group.RemoveTimer(999999));
+  uint64_t ticks = 0;
+  uint64_t overruns = 0;
+  EXPECT_FALSE(group.GetStats(999999, &ticks, &overruns));
+
+  std::atomic<int> hits{0};
+  const auto id = group.AddTimer(
+      4000, [&]() { hits.fetch_add(1, std::memory_order_release); }, false);
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  for (int i = 0; i < 100 && hits.load(std::memory_order_acquire) < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_GE(hits.load(std::memory_order_acquire), 2);
+  group.Stop();
+
+  // Entries survive Stop() so Restart works cleanly.
+  const int after_stop = hits.load(std::memory_order_acquire);
+  RtThreadConfig cfg;
+  cfg.thread_name = "rt_grp_restarted";
+  group.SetThreadConfig(cfg);
+  ASSERT_TRUE(group.Start());
+  for (int i = 0;
+       i < 100 && hits.load(std::memory_order_acquire) < after_stop + 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_GE(hits.load(std::memory_order_acquire), after_stop + 2);
+  group.Stop();
+
+  // Self-stop inside callback
+  RtTimerGroup self_group;
+  std::atomic<int> self_hits{0};
+  self_group.AddTimer(
+      4000,
+      [&]() {
+        if (self_hits.fetch_add(1, std::memory_order_acq_rel) == 1) {
+          self_group.Stop();
+        }
+      },
+      false);
+  ASSERT_TRUE(self_group.Start());
+  for (int i = 0; i < 100 && self_hits.load(std::memory_order_acquire) < 2;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(self_hits.load(std::memory_order_acquire), 2);
+  self_group.Stop();
+}
+
+TEST(RtThreadConfigAndMlockTest, InvalidConfigsAndMlockSmoke) {
+  RtThreadConfig bad_cpu;
+  bad_cpu.cpu_affinity = {-1, 999999};
+  EXPECT_FALSE(ApplyRtThreadConfig(bad_cpu));
+
+  RtThreadConfig bad_policy;
+  bad_policy.sched_policy = 9999;
+  EXPECT_FALSE(ApplyRtThreadConfig(bad_policy));
+
+  // LockProcessMemory must gracefully return true (with CAP_IPC_LOCK) or false
+  // (without privilege) without crashing.
+  const bool locked = LockProcessMemory(/*prefault_stack=*/true);
+  (void)locked;
+  SUCCEED();
 }
 
 }  // namespace cyber
