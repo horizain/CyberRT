@@ -241,3 +241,31 @@ cyber_monitor --plugin /opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zen
 - 外部内存预览按捕获长度和原始长度校验有效性。POD1 封装描述符只需 `payload_offset` 加 `payload_size` 范围落在已捕获数据内，尾部对齐填充可被截断。无头旧版 192 字节描述符要求完整原始帧。
 - 数值数组仅在完整捕获且元素数大于 4 时显示 min、max、mean 统计，整型按 64 位值域取值并用 128 位累加求均值以避免溢出。
 - 字段搜索 `/` 匹配路径、字段名和类型文本，命中嵌套结构体类型时会展示其子字段。
+
+### 9.1 POD 数值趋势与离线解码
+
+`cyber_monitor` 结构化详情中选中数值标量字段按 `g` 进入趋势视图。`[` 与 `]` 平移时间窗并切换到 `HISTORY`，`+` 与 `-` 缩放窗口，`End` 恢复 `LIVE` 跟随最新采样，`p` 暂停或恢复预览采样，`Esc` 或 `g` 返回字段详情并停止跟踪。趋势按预览采样节奏保留最近 4096 点，只跟踪当前选中字段，切换字段或遇到布局变化时不会混入旧布局数据。当尾部对齐预览被截断时，只要选中数值字段本身字节完整即可继续追踪，无效值或不完整采样会跳过。
+
+MCAP 录制会为可解析 POD 消息嵌入 `cyber.pod.schema.v1` Schema，Channel 保持原 topic 并使用 `cyber.pod.v1` 编码，payload 仍为原始 POD1 帧。`cyber_recorder decode` 纯离线读取文件内 Schema 与数据，不启动网络或传输插件，默认 `text` 格式，支持 `text`、`csv` 与 `plot`；`text` 未指定 `--field` 时默认输出字段摘要，数组保持折叠不全量展开，指定后输出单个数值字段。旧 `.record` 与缺少 Schema 描述的 MCAP 从本地 Schema 缓存读取，或通过 `--schema FILE.json` 指定。`OPAQUE` 布局与不兼容布局按冲突拒绝，不做猜测，`--begin-ns` 与 `--end-ns` 按 `log_time_ns` 闭区间过滤。
+
+```shell
+# 文本查看 /review/imu 的 pos.x 并按时间范围过滤
+cyber_recorder decode -f run.mcap -c /review/imu --field pos.x --begin-ns 1700000000000000000 --end-ns 1700000005000000000
+
+# 导出 CSV，列固定为 log_time_ns,publish_time_ns,topic,field,value
+cyber_recorder decode -f run.mcap -c /review/imu --field pos.x --format csv > imu_pos.csv
+
+# 绘制数组元素字段趋势，plot 仅支持单通道字段
+cyber_recorder decode -f run.record -c /review/imu --field 'ranges[3]' --format plot
+```
+
+`--format csv` 必须提供 `--field`，`-c` 可选（省略时处理全部通道）；`--format plot` 必须同时提供 `-c` 与 `--field`。`plot` 保留最近 4096 点，`--limit N` 限制解码条数，无解码数据或存在解码失败时返回非零退出码。
+
+### 9.2 POD 反射完整性、手工布局与缓存
+
+- 自动反射完整性要求根类型启用自动反射时，嵌套结构体成员和数组必须递归完整且不超过 32 维。否则布局不完整，布局指纹为 0。写帧、分发、数值解析、解码校验和 Schema 注册与 JSON 序列化都会拒绝。不完整子结构只保留外层字段用于诊断。
+- 手工布局适用于非聚合、禁用反射、超过 64 个直接字段或不完整类型。可通过 `CYBER_POD_SCHEMA_CUSTOMIZE` 提供完整字段描述。构建时统一校验并计算有效布局指纹。结果只缓存一次，供发送头、接收校验、动态描述和数值解析共用，不逐帧重建。校验失败按不可用处理并拒绝发送和分发。
+- 合法顶层 `OPAQUE` 类型仍按原版本进行 typed 发送和接收。自动反射根类型存在嵌套不完整时不能发送或接收。业务类型接收按类型和版本规则判断。工具按描述解析时，`reserved=0` 只在已知完整 Schema 时兼容。
+- 旧 `OPAQUE` 帧不能与新手工布局互认。建议两端同时升级，布局或指纹变化时同步提升顶层版本。不要假设滚动升级无损。历史原始帧需另行按旧结构核对。
+- 数组维数上限统一为 32，`pod_reflect::kMaxPodArrayDimensions` 即该值。9 维可自动反射、JSON 往返、消息帧读写和数值路径解析。33 维在反射、Schema 校验、注册、JSON 和消息帧发送处拒绝。
+- 本地 Schema 缓存按 `(type_hash, layout_hash)` 校验精确文件内容。过期或不匹配文件会重写或拒绝，同时维护 `_latest.json` 回退。重复注册幂等。权限导致写入失败时保留进程内注册和已有正确缓存。

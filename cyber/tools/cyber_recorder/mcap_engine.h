@@ -27,6 +27,7 @@
 #include <csignal>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -39,8 +40,11 @@
 #include <utility>
 #include <vector>
 
+#include "cyber/message/pod_numeric.h"
+#include "cyber/message/pod_schema.h"
 #include "cyber/record/mcap_reader.h"
 #include "cyber/record/mcap_writer.h"
+#include "cyber/record/pod_mcap.h"
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/time/clock_sync.h"
 #include "cyber/transport/backend/transport_backend.h"
@@ -178,6 +182,12 @@ class V11McapRecorder {
 
     state_ = std::make_shared<SharedState>();
     state_->max_pending_messages = opts_.max_pending_messages;
+    if (pinned_backend_ptr_) {
+      state_->query_backends.push_back(pinned_backend_ptr_);
+    }
+    if (beacon_backend && beacon_backend != pinned_backend_ptr_) {
+      state_->query_backends.push_back(beacon_backend);
+    }
     state_->alive.store(true, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
@@ -185,7 +195,49 @@ class V11McapRecorder {
         "cyber_v11_recorder_" + std::to_string(getpid()) + "_" +
         std::to_string(v11_detail::NowMonoNs() & 0xFFFFFu);
 
-    writer_thread_ = std::thread([this, st = state_]() { WriterLoop(st); });
+    channel_ids_.clear();
+    channel_seqs_.clear();
+    pod_schema_ids_.clear();
+    pod_lookup_.clear();
+    pod_channel_ids_.clear();
+
+    try {
+      writer_thread_ = std::thread([this, st = state_]() {
+        try {
+          WriterLoop(st);
+        } catch (...) {
+          st->alive.store(false, std::memory_order_release);
+          st->writer_failed.store(true, std::memory_order_release);
+        }
+        {
+          std::lock_guard<std::mutex> lk(st->queue_mtx);
+          st->query_records_drained = true;
+        }
+        st->query_cv.notify_all();
+        st->queue_cv.notify_all();
+      });
+    } catch (...) {
+      RollbackStartFailure();
+      if (error) *error = "Failed to start recorder writer thread";
+      return false;
+    }
+    try {
+      query_thread_ = std::thread([this, st = state_]() {
+        try {
+          QueryLoop(st);
+        } catch (...) {
+          {
+            std::lock_guard<std::mutex> lk(st->queue_mtx);
+            st->query_finished = true;
+          }
+          st->queue_cv.notify_all();
+        }
+      });
+    } catch (...) {
+      RollbackStartFailure();
+      if (error) *error = "Failed to start recorder query thread";
+      return false;
+    }
 
     // Subscribe immediately to explicitly requested channels.
     for (const auto& ch : opts_.white_channels) {
@@ -249,9 +301,65 @@ class V11McapRecorder {
     std::string payload;
   };
 
+  struct PodWireKey {
+    uint64_t type_hash = 0;
+    uint64_t layout_hash = 0;
+    uint32_t version = 0;
+    uint32_t payload_size = 0;
+    bool operator==(const PodWireKey& o) const = default;
+  };
+
+  static uint64_t MixHash(uint64_t h, uint64_t v) noexcept {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+
+  struct PodWireKeyHash {
+    std::size_t operator()(const PodWireKey& k) const noexcept {
+      uint64_t h = std::hash<uint64_t>{}(k.type_hash);
+      h = MixHash(h, k.layout_hash);
+      h = MixHash(h, k.version);
+      h = MixHash(h, k.payload_size);
+      return static_cast<std::size_t>(h);
+    }
+  };
+
+  struct PodChannelKey {
+    std::string topic;
+    PodWireKey key;
+    uint16_t schema_id = 0;
+    bool operator==(const PodChannelKey& o) const = default;
+  };
+
+  struct PodChannelKeyHash {
+    std::size_t operator()(const PodChannelKey& k) const noexcept {
+      uint64_t h = static_cast<uint64_t>(std::hash<std::string>{}(k.topic));
+      h = MixHash(h, PodWireKeyHash{}(k.key));
+      h = MixHash(h, k.schema_id);
+      return static_cast<std::size_t>(h);
+    }
+  };
+
+  struct PodQueryResult {
+    PodWireKey key;
+    message::PodSchemaLookupResult result;
+  };
+
+  enum class PodLookupState : uint8_t {
+    kQueued = 0,
+    kFailed = 1,
+    kConflict = 2,
+  };
+
+  struct PodLookupEntry {
+    PodLookupState state = PodLookupState::kFailed;
+    uint64_t retry_at_ns = 0;
+  };
+
   struct SharedState {
     std::atomic<bool> alive{false};
     std::atomic<bool> stop_writer{false};
+    std::atomic<bool> writer_failed{false};
     std::size_t max_pending_messages = 4096;
     std::mutex queue_mtx;
     std::condition_variable queue_cv;
@@ -259,6 +367,16 @@ class V11McapRecorder {
     std::vector<std::pair<std::string, std::string>> pending_subs;
     std::atomic<uint64_t> recorded_messages{0};
     std::atomic<uint64_t> dropped_messages{0};
+
+    // Bounded asynchronous POD schema discovery.
+    std::condition_variable query_cv;
+    std::deque<PodWireKey> query_queue;
+    std::deque<PodQueryResult> query_results;
+    std::vector<transport::TransportBackendPtr> query_backends;
+    std::atomic<bool> query_stop{false};
+    std::atomic<uint64_t> query_deadline_ns{0};
+    bool query_records_drained = false;
+    bool query_finished = false;
   };
 
   bool StopInternal(std::string* error) {
@@ -272,14 +390,21 @@ class V11McapRecorder {
     // 1. Stop beacon first so no new dynamic subscriptions arrive.
     beacon_.Stop();
 
-    // 2. Wake writer thread to finish any in-flight work and exit.
+    // 2. Wake writer/query threads to finish in-flight work with a bounded
+    //    drain window for late remote schemas.
     if (st) {
       {
         std::lock_guard<std::mutex> qlk(st->queue_mtx);
         st->pending_subs.clear();
         st->stop_writer.store(true, std::memory_order_release);
+        st->query_deadline_ns.store(
+            v11_detail::SaturatingAdd(v11_detail::NowMonoNs(),
+                                      kPodStopDrainNs),
+            std::memory_order_release);
+        st->query_stop.store(true, std::memory_order_release);
       }
       st->queue_cv.notify_all();
+      st->query_cv.notify_all();
     }
 
     // 3. Unsubscribe all channels BEFORE joining writer thread so no new
@@ -301,6 +426,9 @@ class V11McapRecorder {
     if (writer_thread_.joinable()) {
       writer_thread_.join();
     }
+    if (query_thread_.joinable()) {
+      query_thread_.join();
+    }
 
     // Re-check sub_handles_ in case writer_thread_ subscribed just before stop.
     sub_ids.clear();
@@ -317,12 +445,64 @@ class V11McapRecorder {
 
     channel_ids_.clear();
     channel_seqs_.clear();
+    pod_schema_ids_.clear();
+    pod_lookup_.clear();
+    pod_channel_ids_.clear();
+    if (st) {
+      std::lock_guard<std::mutex> qlk(st->queue_mtx);
+      st->query_queue.clear();
+      st->query_results.clear();
+      st->query_backends.clear();
+    }
     pinned_backend_ptr_.reset();
+    const bool writer_failed =
+        st && st->writer_failed.load(std::memory_order_acquire);
     const bool closed = writer_.Close();
+    if (writer_failed) {
+      if (error) *error = "Recorder writer thread failed";
+      return false;
+    }
     if (!closed && error) {
       *error = "Failed to finalize MCAP file";
     }
     return closed;
+  }
+
+  void RollbackStartFailure() {
+    auto st = state_;
+    if (st) {
+      st->alive.store(false, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> qlk(st->queue_mtx);
+        st->stop_writer.store(true, std::memory_order_release);
+        st->query_stop.store(true, std::memory_order_release);
+        st->query_deadline_ns.store(
+            v11_detail::SaturatingAdd(v11_detail::NowMonoNs(),
+                                      kPodStopDrainNs),
+            std::memory_order_release);
+        if (!query_thread_.joinable()) st->query_finished = true;
+      }
+      st->queue_cv.notify_all();
+      st->query_cv.notify_all();
+    }
+    if (writer_thread_.joinable()) writer_thread_.join();
+    if (query_thread_.joinable()) query_thread_.join();
+    running_.store(false, std::memory_order_release);
+    channel_ids_.clear();
+    channel_seqs_.clear();
+    pod_schema_ids_.clear();
+    pod_lookup_.clear();
+    pod_channel_ids_.clear();
+    if (st) {
+      std::lock_guard<std::mutex> qlk(st->queue_mtx);
+      st->query_queue.clear();
+      st->query_results.clear();
+      st->query_backends.clear();
+      st->pending_subs.clear();
+    }
+    state_.reset();
+    pinned_backend_ptr_.reset();
+    (void)writer_.Close();
   }
 
   bool ChannelAllowed(const std::string& ch) const {
@@ -420,6 +600,10 @@ class V11McapRecorder {
 
     {
       std::lock_guard<std::mutex> qlk(st->queue_mtx);
+      if (!st->alive.load(std::memory_order_acquire) ||
+          st->stop_writer.load(std::memory_order_acquire)) {
+        return;
+      }
       if (st->queue.size() >= st->max_pending_messages) {
         st->dropped_messages.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -429,25 +613,333 @@ class V11McapRecorder {
     st->queue_cv.notify_one();
   }
 
+  static constexpr std::size_t kMaxPendingPodQueries = 256;
+  static constexpr uint64_t kPodRemoteQueryTimeoutMs = 100;
+  static constexpr int kPodRemoteQueryAttempts = 2;
+  static constexpr uint64_t kPodLookupRetryNs =
+      2ULL * 1000ULL * 1000ULL * 1000ULL;
+  static constexpr uint64_t kPodStopDrainNs = 250ULL * 1000ULL * 1000ULL;
+
+  static bool PodSchemaMatchesWireKey(const message::PodSchemaDesc& schema,
+                                      const PodWireKey& key) noexcept {
+    if (key.layout_hash == message::kPodOpaqueLayoutHash) return false;
+    if (schema.type_hash != key.type_hash || schema.version != key.version ||
+        schema.size != key.payload_size) {
+      return false;
+    }
+    if (key.layout_hash != 0 && schema.layout_hash != key.layout_hash) {
+      return false;
+    }
+    return true;
+  }
+
+  static bool ValidatePodSchemaForMcap(const PodWireKey& key,
+                                       const message::PodSchemaDesc& schema,
+                                       std::string* json) {
+    if (!PodSchemaMatchesWireKey(schema, key)) return false;
+    uint64_t computed = 0;
+    if (!message::ValidatePodFieldSchema(schema, &computed) ||
+        schema.layout_hash != computed) {
+      return false;
+    }
+    if (!message::SerializePodSchemaJson(schema, json)) return false;
+    message::PodSchemaDesc parsed;
+    if (!message::DeserializePodSchemaJson(*json, &parsed)) return false;
+    uint64_t parsed_computed = 0;
+    if (!message::ValidatePodFieldSchema(parsed, &parsed_computed) ||
+        parsed.layout_hash != parsed_computed || parsed_computed != computed) {
+      return false;
+    }
+    return PodSchemaMatchesWireKey(parsed, key);
+  }
+
+  uint16_t EmbedPodSchema(const PodWireKey& key,
+                          const message::PodSchemaDesc& schema) {
+    auto it = pod_schema_ids_.find(key);
+    if (it != pod_schema_ids_.end()) return it->second;
+    std::string json;
+    if (!ValidatePodSchemaForMcap(key, schema, &json)) return 0;
+    const std::string name = schema.name.empty()
+                                 ? message::FormatPodHexU64(key.type_hash)
+                                 : schema.name;
+    const uint16_t sid =
+        writer_.AddSchema(name, kPodMcapSchemaEncoding, json);
+    if (sid == 0) return 0;
+    pod_schema_ids_.emplace(key, sid);
+    pod_lookup_.erase(key);
+    return sid;
+  }
+
+  bool EnqueuePodRemoteQuery(const std::shared_ptr<SharedState>& st,
+                             const PodWireKey& key) {
+    if (!st || key.type_hash == 0 ||
+        key.layout_hash == message::kPodOpaqueLayoutHash) {
+      return false;
+    }
+    bool has_rpc = false;
+    for (const auto& backend : st->query_backends) {
+      if (backend && backend->SupportsRpc()) {
+        has_rpc = true;
+        break;
+      }
+    }
+    if (!has_rpc) return false;
+    {
+      std::lock_guard<std::mutex> lk(st->queue_mtx);
+      if (st->query_records_drained || st->query_finished) return false;
+      if (st->query_stop.load(std::memory_order_acquire) &&
+          v11_detail::NowMonoNs() >=
+              st->query_deadline_ns.load(std::memory_order_acquire)) {
+        return false;
+      }
+      if (st->query_queue.size() >= kMaxPendingPodQueries) return false;
+      for (const auto& queued : st->query_queue) {
+        if (queued == key) return true;
+      }
+      st->query_queue.push_back(key);
+    }
+    st->query_cv.notify_one();
+    return true;
+  }
+
+  uint16_t ResolvePodSchema(const std::shared_ptr<SharedState>& st,
+                            const PodWireKey& key) {
+    if (key.layout_hash == message::kPodOpaqueLayoutHash) return 0;
+    if (key.layout_hash != 0) {
+      auto sit = pod_schema_ids_.find(key);
+      if (sit != pod_schema_ids_.end()) return sit->second;
+    }
+    const uint64_t now_ns = v11_detail::NowMonoNs();
+    auto lit = pod_lookup_.find(key);
+    if (lit != pod_lookup_.end()) {
+      if (lit->second.state == PodLookupState::kQueued) return 0;
+      if (now_ns < lit->second.retry_at_ns) return 0;
+    }
+    auto* registry = message::PodSchemaRegistry::Instance();
+    const auto mem = registry->LookupInMemory(
+        key.type_hash, key.layout_hash, key.version, key.payload_size);
+    if (mem.status == message::PodSchemaLookupStatus::kFound) {
+      const uint16_t sid = EmbedPodSchema(key, mem.schema);
+      if (sid != 0) return sid;
+    }
+    // A legacy wire frame carries no layout fingerprint; if the registry holds
+    // multiple layouts for this type, never fall back to a single local/remote
+    // schema and risk binding the wrong layout.
+    const bool legacy_conflict =
+        key.layout_hash == 0 &&
+        mem.status == message::PodSchemaLookupStatus::kConflict;
+    message::PodSchemaLookupResult local;
+    if (!legacy_conflict) {
+      local = registry->LookupLocalFile(
+          key.type_hash, key.layout_hash, key.version, key.payload_size);
+      if (local.status == message::PodSchemaLookupStatus::kFound) {
+        const uint16_t sid = EmbedPodSchema(key, local.schema);
+        if (sid != 0) return sid;
+      }
+    }
+    PodLookupState state =
+        (mem.status == message::PodSchemaLookupStatus::kConflict ||
+         local.status == message::PodSchemaLookupStatus::kConflict)
+            ? PodLookupState::kConflict
+            : PodLookupState::kFailed;
+    if (!legacy_conflict && EnqueuePodRemoteQuery(st, key)) {
+      state = PodLookupState::kQueued;
+    }
+    const uint64_t retry_at_ns =
+        v11_detail::SaturatingAdd(now_ns, kPodLookupRetryNs);
+    auto entry = PodLookupEntry{state, retry_at_ns};
+    if (lit != pod_lookup_.end()) {
+      lit->second = entry;
+    } else {
+      pod_lookup_.emplace(key, entry);
+    }
+    return 0;
+  }
+
+  uint16_t GetOrCreatePodChannel(const std::string& topic,
+                                 const std::string& backend,
+                                 const PodMcapIdentity& id,
+                                 const PodWireKey& key, uint16_t schema_id) {
+    PodChannelKey ck{topic, key, schema_id};
+    auto it = pod_channel_ids_.find(ck);
+    if (it != pod_channel_ids_.end()) return it->second;
+    std::map<std::string, std::string> meta;
+    if (!backend.empty()) meta["backend"] = backend;
+    meta["pod_type_hash"] = message::FormatPodHexU64(id.type_hash);
+    meta["pod_layout_hash"] = message::FormatPodHexU64(id.layout_hash);
+    meta["pod_version"] = std::to_string(id.version);
+    meta["pod_payload_size"] = std::to_string(id.payload_size);
+    if (id.opaque) meta["pod_opaque"] = "true";
+    const uint16_t cid =
+        writer_.AddChannel(topic, kPodMcapMessageEncoding, schema_id, meta);
+    if (cid != 0) pod_channel_ids_.emplace(std::move(ck), cid);
+    return cid;
+  }
+
+  void ProcessPodQueryResults(std::deque<PodQueryResult>& results) {
+    for (auto& qr : results) {
+      if (pod_schema_ids_.find(qr.key) != pod_schema_ids_.end()) continue;
+      const bool legacy_ambiguous =
+          qr.key.layout_hash == 0 &&
+          message::PodSchemaRegistry::Instance()
+                  ->LookupInMemory(qr.key.type_hash, 0, qr.key.version,
+                                   qr.key.payload_size)
+                  .status == message::PodSchemaLookupStatus::kConflict;
+      if (!legacy_ambiguous &&
+          qr.result.status == message::PodSchemaLookupStatus::kFound) {
+        const uint16_t sid = EmbedPodSchema(qr.key, qr.result.schema);
+        if (sid != 0) continue;
+      }
+      const PodLookupState next =
+          (legacy_ambiguous ||
+           qr.result.status == message::PodSchemaLookupStatus::kConflict)
+              ? PodLookupState::kConflict
+              : PodLookupState::kFailed;
+      const PodLookupEntry entry{
+          next,
+          v11_detail::SaturatingAdd(v11_detail::NowMonoNs(), kPodLookupRetryNs)};
+      auto it = pod_lookup_.find(qr.key);
+      if (it == pod_lookup_.end()) {
+        pod_lookup_.emplace(qr.key, entry);
+      } else if (it->second.state == PodLookupState::kQueued) {
+        it->second = entry;
+      }
+    }
+  }
+
+  message::PodSchemaLookupResult ExecutePodRemoteQuery(
+      const std::shared_ptr<SharedState>& st, const PodWireKey& key) {
+    auto* registry = message::PodSchemaRegistry::Instance();
+    const auto mem = registry->LookupInMemory(
+        key.type_hash, key.layout_hash, key.version, key.payload_size);
+    if (mem.status == message::PodSchemaLookupStatus::kFound) return mem;
+    message::PodSchemaLookupResult last;
+    last.status = message::PodSchemaLookupStatus::kNotFound;
+    auto deadline_passed = [&]() {
+      return st->query_stop.load(std::memory_order_acquire) &&
+             v11_detail::NowMonoNs() >=
+                 st->query_deadline_ns.load(std::memory_order_acquire);
+    };
+    for (int attempt = 0; attempt < kPodRemoteQueryAttempts; ++attempt) {
+      if (deadline_passed()) return last;
+      for (const auto& backend : st->query_backends) {
+        if (!backend || !backend->SupportsRpc()) continue;
+        if (deadline_passed()) return last;
+        auto res = registry->QueryRemote(
+            backend, key.type_hash, key.layout_hash, key.version,
+            key.payload_size, kPodRemoteQueryTimeoutMs);
+        if (res.status == message::PodSchemaLookupStatus::kFound ||
+            res.status == message::PodSchemaLookupStatus::kConflict) {
+          return res;
+        }
+        last = std::move(res);
+        if (st->query_stop.load(std::memory_order_acquire)) return last;
+      }
+      if (attempt + 1 < kPodRemoteQueryAttempts &&
+          !st->query_stop.load(std::memory_order_acquire)) {
+        for (int i = 0; i < 10; ++i) {
+          if (deadline_passed()) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+      }
+    }
+    return last;
+  }
+
+  void QueryLoop(std::shared_ptr<SharedState> st) {
+    while (true) {
+      PodWireKey key;
+      bool have_key = false;
+      {
+        std::unique_lock<std::mutex> lk(st->queue_mtx);
+        for (;;) {
+          if (!st->query_queue.empty()) {
+            if (st->query_stop.load(std::memory_order_acquire) &&
+                v11_detail::NowMonoNs() >=
+                    st->query_deadline_ns.load(std::memory_order_acquire)) {
+              break;
+            }
+            key = st->query_queue.front();
+            st->query_queue.pop_front();
+            have_key = true;
+            break;
+          }
+          if (st->query_stop.load(std::memory_order_acquire)) {
+            if (st->query_records_drained ||
+                v11_detail::NowMonoNs() >=
+                    st->query_deadline_ns.load(std::memory_order_acquire)) {
+              break;
+            }
+            st->query_cv.wait_for(lk, std::chrono::milliseconds(5), [&]() {
+              return !st->query_queue.empty() || st->query_records_drained;
+            });
+            continue;
+          }
+          st->query_cv.wait(lk, [&]() {
+            return !st->query_queue.empty() ||
+                   st->query_stop.load(std::memory_order_acquire);
+          });
+        }
+        if (!have_key) {
+          st->query_finished = true;
+          lk.unlock();
+          st->queue_cv.notify_all();
+          return;
+        }
+      }
+      if (st->query_stop.load(std::memory_order_acquire) &&
+          v11_detail::NowMonoNs() >=
+              st->query_deadline_ns.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(st->queue_mtx);
+        st->query_finished = true;
+        st->queue_cv.notify_all();
+        return;
+      }
+      PodQueryResult out;
+      out.key = key;
+      out.result = ExecutePodRemoteQuery(st, key);
+      {
+        std::lock_guard<std::mutex> lk(st->queue_mtx);
+        st->query_results.push_back(std::move(out));
+      }
+      st->queue_cv.notify_all();
+    }
+  }
+
   void WriterLoop(std::shared_ptr<SharedState> st) {
     std::deque<PendingRecord> batch;
     std::vector<std::pair<std::string, std::string>> subs_to_add;
+    std::deque<PodQueryResult> pod_results;
     while (true) {
       batch.clear();
       subs_to_add.clear();
+      pod_results.clear();
       {
         std::unique_lock<std::mutex> qlk(st->queue_mtx);
+        if (st->stop_writer.load(std::memory_order_acquire) &&
+            st->queue.empty() && st->pending_subs.empty() &&
+            !st->query_records_drained) {
+          st->query_records_drained = true;
+          st->query_cv.notify_all();
+        }
         st->queue_cv.wait(qlk, [&]() {
           return !st->queue.empty() || !st->pending_subs.empty() ||
-                 st->stop_writer.load(std::memory_order_acquire);
+                 !st->query_results.empty() ||
+                 (st->stop_writer.load(std::memory_order_acquire) &&
+                  (!st->query_records_drained || st->query_finished));
         });
         if (st->queue.empty() && st->pending_subs.empty() &&
-            st->stop_writer.load(std::memory_order_acquire)) {
+            st->query_results.empty() &&
+            st->stop_writer.load(std::memory_order_acquire) &&
+            st->query_finished) {
           break;
         }
         batch.swap(st->queue);
         subs_to_add.swap(st->pending_subs);
+        pod_results.swap(st->query_results);
       }
+
+      if (!pod_results.empty()) ProcessPodQueryResults(pod_results);
 
       // Process deferred subscriptions on non-Tokio thread.
       if (running_.load(std::memory_order_acquire)) {
@@ -458,15 +950,41 @@ class V11McapRecorder {
 
       for (auto& rec : batch) {
         uint16_t cid = 0;
+        const auto mt_it = opts_.channel_message_types.find(rec.topic);
+        const bool explicit_proto =
+            mt_it != opts_.channel_message_types.end() &&
+            !mt_it->second.empty();
+        if (!explicit_proto) {
+          PodMcapIdentity pid;
+          if (ParsePodMcapIdentity(rec.payload.data(), rec.payload.size(),
+                                   &pid)) {
+            PodWireKey key{pid.type_hash, pid.layout_hash, pid.version,
+                           pid.payload_size};
+            uint16_t sid = 0;
+            if (!pid.opaque) sid = ResolvePodSchema(st, key);
+            cid = GetOrCreatePodChannel(rec.topic, rec.backend, pid, key, sid);
+            if (cid == 0) {
+              st->dropped_messages.fetch_add(1, std::memory_order_relaxed);
+              continue;
+            }
+            const uint32_t seq = ++channel_seqs_[cid];
+            if (writer_.WriteMessage(cid, seq, rec.log_time_ns,
+                                     rec.publish_time_ns, rec.payload.data(),
+                                     rec.payload.size())) {
+              st->recorded_messages.fetch_add(1, std::memory_order_release);
+            } else {
+              st->dropped_messages.fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+          }
+        }
         auto it = channel_ids_.find(rec.topic);
         if (it == channel_ids_.end()) {
           std::map<std::string, std::string> meta;
           if (!rec.backend.empty()) meta["backend"] = rec.backend;
           uint16_t sid = 0;
           std::string msg_encoding = "raw";
-          auto mt_it = opts_.channel_message_types.find(rec.topic);
-          if (mt_it != opts_.channel_message_types.end() &&
-              !mt_it->second.empty()) {
+          if (explicit_proto) {
             sid = writer_.AddProtobufSchemaByName(mt_it->second);
             if (sid != 0) {
               msg_encoding = "protobuf";
@@ -509,11 +1027,16 @@ class V11McapRecorder {
   std::unordered_map<std::string, uint64_t> sub_handles_;
 
   std::thread writer_thread_;
+  std::thread query_thread_;
 
   // Owned exclusively by writer_thread_ (and cleared/closed after join).
   McapWriter writer_;
   std::unordered_map<std::string, uint16_t> channel_ids_;
   std::unordered_map<uint16_t, uint32_t> channel_seqs_;
+  std::unordered_map<PodWireKey, uint16_t, PodWireKeyHash> pod_schema_ids_;
+  std::unordered_map<PodWireKey, PodLookupEntry, PodWireKeyHash> pod_lookup_;
+  std::unordered_map<PodChannelKey, uint16_t, PodChannelKeyHash>
+      pod_channel_ids_;
 
   // Declared LAST so its destructor runs FIRST.
   service_discovery::ZenohTopologyBeacon beacon_;
