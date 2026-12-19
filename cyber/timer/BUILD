@@ -6,14 +6,16 @@ package(default_visibility = ["//visibility:public"])
 apollo_cc_library(
     name = "cyber_timer",
     srcs = [
+        "rt_timer.cc",
         "timer.cc",
         "timing_wheel.cc",
     ],
     hdrs = [
+        "rt_timer.h",
         "timer.h",
         "timer_task.h",
         "timer_bucket.h",
-        "timing_wheel.h"
+        "timing_wheel.h",
     ],
     deps = [
         "//cyber/common:cyber_common",
@@ -26,6 +28,17 @@ apollo_cc_test(
     name = "timer_test",
     size = "small",
     srcs = ["timer_test.cc"],
+    deps = [
+        "//cyber",
+        "@com_google_googletest//:gtest_main",
+    ],
+    linkstatic = True,
+)
+
+apollo_cc_test(
+    name = "rt_timer_test",
+    size = "small",
+    srcs = ["rt_timer_test.cc"],
     deps = [
         "//cyber",
         "@com_google_googletest//:gtest_main",

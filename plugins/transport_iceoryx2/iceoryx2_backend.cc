@@ -133,7 +133,16 @@ bool ParseUnsignedU64(const std::string& s, uint64_t* out) {
  */
 class Iceoryx2TransportBackend final : public ITransportBackend {
  public:
+  struct HandleLifeGuard {
+    std::shared_mutex mtx;
+    std::atomic<bool> alive{true};
+  };
+
   ~Iceoryx2TransportBackend() override {
+    {
+      std::unique_lock<std::shared_mutex> glk(handle_life_guard_->mtx);
+      handle_life_guard_->alive.store(false, std::memory_order_release);
+    }
     Shutdown();
 #ifdef CYBER_HAS_ICEORYX2
     ReapRetiredSubscribers();
@@ -141,6 +150,12 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   }
 
   std::string Name() const override { return "iceoryx2"; }
+
+ private:
+  std::shared_ptr<HandleLifeGuard> handle_life_guard_ =
+      std::make_shared<HandleLifeGuard>();
+
+ public:
 
 #ifdef CYBER_HAS_ICEORYX2
   bool Init(const std::string& config) override {
@@ -480,6 +495,334 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     (void)state->pub_entry->notifier->notify();
     return true;
   }
+
+  PublisherHandlePtr CreatePublisherHandle(
+      const std::string& channel) override {
+    if (channel.empty()) {
+      return nullptr;
+    }
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) {
+      return nullptr;
+    }
+    return std::make_shared<BoundPublisherHandle>(
+        this, handle_life_guard_, backend_id(), channel, key);
+  }
+
+ private:
+  struct PubEntry;
+
+  class BoundPublisherHandle final : public IPublisherHandle {
+   public:
+    BoundPublisherHandle(Iceoryx2TransportBackend* owner,
+                         std::shared_ptr<HandleLifeGuard> life_guard,
+                         uint64_t bid, std::string channel, std::string key)
+        : owner_(owner),
+          life_guard_(std::move(life_guard)),
+          backend_id_(bid),
+          channel_(std::move(channel)),
+          key_(std::move(key)) {}
+
+    uint64_t backend_id() const noexcept override { return backend_id_; }
+    const std::string& channel() const noexcept override { return channel_; }
+    bool SupportsZeroCopyLoan() const noexcept override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return false;
+      }
+      return owner_->initialized_.load(std::memory_order_acquire);
+    }
+
+    LoanedBuffer Loan(size_t size) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return LoanedBuffer{};
+      }
+      return owner_->LoanBound(key_, size, &cache_mtx_, &cached_entry_,
+                               &cached_node_, &cached_epoch_);
+    }
+
+    bool Publish(const void* data, size_t size,
+                 const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return false;
+      }
+      return owner_->PublishBound(key_, data, size, info, &cache_mtx_,
+                                  &cached_entry_, &cached_node_,
+                                  &cached_epoch_);
+    }
+
+    bool PublishLoaned(LoanedBuffer&& buffer,
+                       const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        buffer.reset();
+        return false;
+      }
+      return owner_->PublishLoanedBound(key_, std::move(buffer), info,
+                                        &cache_mtx_, &cached_entry_,
+                                        &cached_node_, &cached_epoch_);
+    }
+
+   private:
+    Iceoryx2TransportBackend* owner_;
+    std::shared_ptr<HandleLifeGuard> life_guard_;
+    uint64_t backend_id_;
+    std::string channel_;
+    std::string key_;
+    std::mutex cache_mtx_;
+    std::weak_ptr<PubEntry> cached_entry_;
+    std::weak_ptr<iox2::Node<iox2::ServiceType::Ipc>> cached_node_;
+    uint64_t cached_epoch_{0};
+  };
+
+  bool ResolveBoundEntry(
+      const std::string& key, size_t size_hint, std::mutex* cache_mtx,
+      std::weak_ptr<PubEntry>* cached_entry,
+      std::weak_ptr<iox2::Node<iox2::ServiceType::Ipc>>* cached_node,
+      uint64_t* cached_epoch, std::shared_ptr<PubEntry>* out_entry,
+      std::shared_ptr<iox2::Node<iox2::ServiceType::Ipc>>* out_node,
+      uint64_t* out_epoch) {
+    const uint64_t cur_epoch =
+        lifecycle_epoch_.load(std::memory_order_acquire);
+    {
+      std::lock_guard<std::mutex> clk(*cache_mtx);
+      if (*cached_epoch == cur_epoch) {
+        auto e = cached_entry->lock();
+        auto n = cached_node->lock();
+        if (e && n) {
+          *out_entry = std::move(e);
+          *out_node = std::move(n);
+          *out_epoch = cur_epoch;
+          return true;
+        }
+      }
+    }
+    std::shared_ptr<PubEntry> entry;
+    std::shared_ptr<iox2::Node<iox2::ServiceType::Ipc>> node_ref;
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (!initialized_.load(std::memory_order_acquire) || !node_) {
+        return false;
+      }
+      node_ref = node_;
+      const uint64_t locked_epoch =
+          lifecycle_epoch_.load(std::memory_order_acquire);
+      auto it = publishers_.find(key);
+      if (it != publishers_.end()) {
+        entry = it->second;
+      } else {
+        entry = CreatePublisherEntryLocked(key, static_cast<uint64_t>(size_hint));
+        if (!entry) {
+          return false;
+        }
+        publishers_.emplace(key, entry);
+      }
+      *out_epoch = locked_epoch;
+    }
+    {
+      std::lock_guard<std::mutex> clk(*cache_mtx);
+      if (*cached_epoch <= *out_epoch) {
+        *cached_entry = entry;
+        *cached_node = node_ref;
+        *cached_epoch = *out_epoch;
+      }
+    }
+    *out_entry = std::move(entry);
+    *out_node = std::move(node_ref);
+    return true;
+  }
+
+  bool PublishBound(
+      const std::string& key, const void* data, size_t size,
+      const MessageInfo& info, std::mutex* cache_mtx,
+      std::weak_ptr<PubEntry>* cached_entry,
+      std::weak_ptr<iox2::Node<iox2::ServiceType::Ipc>>* cached_node,
+      uint64_t* cached_epoch) {
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (size > 0 && data == nullptr) {
+      return false;
+    }
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    std::shared_ptr<PubEntry> entry;
+    std::shared_ptr<iox2::Node<iox2::ServiceType::Ipc>> node_ref;
+    uint64_t epoch = 0;
+    if (!ResolveBoundEntry(key, size, cache_mtx, cached_entry, cached_node,
+                           cached_epoch, &entry, &node_ref, &epoch)) {
+      return false;
+    }
+    std::lock_guard<std::mutex> pub_lk(entry->mtx);
+    if (entry->active_loans >= entry->max_loaned_samples) {
+      return false;
+    }
+    auto sample_res = entry->publisher.loan_slice_uninit(size);
+    if (!sample_res.has_value()) {
+      return false;
+    }
+    auto sample = std::move(sample_res.value());
+    CyberIox2Header& hdr = sample.user_header_mut();
+    if (MessageInfo::kSize > sizeof(hdr.meta_bytes)) {
+      return false;
+    }
+    hdr.meta_len = static_cast<uint32_t>(MessageInfo::kSize);
+    hdr.reserved = 0;
+    hdr.send_time = info.send_time();
+    if (!info.SerializeTo(reinterpret_cast<char*>(hdr.meta_bytes),
+                          hdr.meta_len)) {
+      return false;
+    }
+    if (hdr.meta_len < sizeof(hdr.meta_bytes)) {
+      std::memset(hdr.meta_bytes + hdr.meta_len, 0,
+                  sizeof(hdr.meta_bytes) - hdr.meta_len);
+    }
+    if (size > 0) {
+      auto dst = sample.payload_mut();
+      std::memcpy(dst.data(), data, size);
+    }
+    auto send_res = iox2::send(iox2::assume_init(std::move(sample)));
+    if (!send_res.has_value()) {
+      (void)entry->notifier->notify();
+      return false;
+    }
+    RecordNativeLatch(key, data, size, info);
+    (void)entry->notifier->notify();
+    return true;
+  }
+
+  LoanedBuffer LoanBound(
+      const std::string& key, size_t size, std::mutex* cache_mtx,
+      std::weak_ptr<PubEntry>* cached_entry,
+      std::weak_ptr<iox2::Node<iox2::ServiceType::Ipc>>* cached_node,
+      uint64_t* cached_epoch) {
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return LoanedBuffer{};
+    }
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return LoanedBuffer{};
+    }
+    std::shared_ptr<PubEntry> entry;
+    std::shared_ptr<iox2::Node<iox2::ServiceType::Ipc>> node_ref;
+    uint64_t epoch = 0;
+    if (!ResolveBoundEntry(key, size, cache_mtx, cached_entry, cached_node,
+                           cached_epoch, &entry, &node_ref, &epoch)) {
+      return LoanedBuffer{};
+    }
+    auto state = std::make_shared<Iox2LoanState>();
+    state->node = std::move(node_ref);
+    state->pub_entry = entry;
+    state->epoch = epoch;
+    {
+      std::lock_guard<std::mutex> pub_lk(entry->mtx);
+      if (entry->active_loans >= entry->max_loaned_samples) {
+        return LoanedBuffer{};
+      }
+      auto sample_res = entry->publisher.loan_slice_uninit(size);
+      if (!sample_res.has_value()) {
+        return LoanedBuffer{};
+      }
+      state->sample.emplace(std::move(sample_res.value()));
+      ++entry->active_loans;
+    }
+    uint8_t* dst_ptr = nullptr;
+    if (size > 0) {
+      auto dst = state->sample->payload_mut();
+      dst_ptr = dst.data();
+    }
+    return MakeLoanedBuffer(dst_ptr, size, size, /*is_zero_copy=*/true,
+                            std::move(state), key);
+  }
+
+  bool PublishLoanedBound(
+      const std::string& key, LoanedBuffer&& buffer, const MessageInfo& info,
+      std::mutex* cache_mtx, std::weak_ptr<PubEntry>* cached_entry,
+      std::weak_ptr<iox2::Node<iox2::ServiceType::Ipc>>* cached_node,
+      uint64_t* cached_epoch) {
+    if (!buffer.valid()) {
+      return false;
+    }
+    if (buffer.backend_id() != backend_id() || key != buffer.channel_key()) {
+      buffer.reset();
+      return false;
+    }
+    if (!buffer.is_zero_copy()) {
+      const bool ok = PublishBound(key, buffer.data(), buffer.size(), info,
+                                   cache_mtx, cached_entry, cached_node,
+                                   cached_epoch);
+      buffer.reset();
+      return ok;
+    }
+    std::shared_lock<std::shared_mutex> life_lk(lifecycle_mtx_);
+    const size_t logical_size = buffer.size();
+    const size_t cap = buffer.capacity();
+    const uint8_t* raw_data = buffer.data();
+    auto raw_owner = TakeLoanOwner(buffer);
+    auto state = std::static_pointer_cast<Iox2LoanState>(std::move(raw_owner));
+    if (!initialized_.load(std::memory_order_acquire) || !state ||
+        state->consumed || !state->sample.has_value() || !state->pub_entry ||
+        state->epoch != lifecycle_epoch_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (logical_size != cap) {
+      std::vector<uint8_t> tmp;
+      if (logical_size > 0 && raw_data != nullptr) {
+        tmp.assign(raw_data, raw_data + logical_size);
+      }
+      state.reset();
+      life_lk.unlock();
+      static const uint8_t kEmptyByte = 0;
+      const uint8_t* ptr = tmp.empty() ? &kEmptyByte : tmp.data();
+      return PublishBound(key, ptr, logical_size, info, cache_mtx, cached_entry,
+                          cached_node, cached_epoch);
+    }
+    CyberIox2Header& hdr = state->sample->user_header_mut();
+    if (MessageInfo::kSize > sizeof(hdr.meta_bytes)) {
+      return false;
+    }
+    hdr.meta_len = static_cast<uint32_t>(MessageInfo::kSize);
+    hdr.reserved = 0;
+    hdr.send_time = info.send_time();
+    if (!info.SerializeTo(reinterpret_cast<char*>(hdr.meta_bytes),
+                          hdr.meta_len)) {
+      return false;
+    }
+    if (hdr.meta_len < sizeof(hdr.meta_bytes)) {
+      std::memset(hdr.meta_bytes + hdr.meta_len, 0,
+                  sizeof(hdr.meta_bytes) - hdr.meta_len);
+    }
+    std::string latch_copy;
+    const bool need_latch =
+        HasNativeLatch(key) &&
+        logical_size <= TransportQos::kMaxLatchBytesPerChannel;
+    if (need_latch && logical_size > 0 && raw_data != nullptr) {
+      latch_copy.assign(reinterpret_cast<const char*>(raw_data), logical_size);
+    }
+    std::lock_guard<std::mutex> pub_lk(state->pub_entry->mtx);
+    auto sample = std::move(*state->sample);
+    state->sample.reset();
+    state->consumed = true;
+    auto send_res = iox2::send(iox2::assume_init(std::move(sample)));
+    if (state->pub_entry->active_loans > 0) {
+      --state->pub_entry->active_loans;
+    }
+    if (!send_res.has_value()) {
+      (void)state->pub_entry->notifier->notify();
+      return false;
+    }
+    if (need_latch) {
+      RecordNativeLatch(key, latch_copy.data(), latch_copy.size(), info);
+    }
+    (void)state->pub_entry->notifier->notify();
+    return true;
+  }
+
+ public:
 
   bool Subscribe(const std::string& channel,
                  RawMessageCallback callback) override {
@@ -986,6 +1329,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
         if (pit != publishers_.end()) {
           dropped_pub = std::move(pit->second);
           publishers_.erase(pit);
+          lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
         }
       }
       if (qos.IsTransientLocal()) {
@@ -1021,6 +1365,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
           if (pit != publishers_.end()) {
             dropped_pub = std::move(pit->second);
             publishers_.erase(pit);
+            lifecycle_epoch_.fetch_add(1, std::memory_order_acq_rel);
           }
           std::lock_guard<std::mutex> llk(latch_mtx_);
           latch_caches_.erase(key);
@@ -1155,11 +1500,91 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     if (!initialized_.load(std::memory_order_acquire) || channel.empty()) {
       return false;
     }
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) return false;
+    return PublishShimKey(key, data, size, info);
+  }
+
+  PublisherHandlePtr CreatePublisherHandle(
+      const std::string& channel) override {
+    if (channel.empty()) {
+      return nullptr;
+    }
+    const std::string key = NormalizeIox2Key(channel);
+    if (key.empty()) {
+      return nullptr;
+    }
+    return std::make_shared<ShimPublisherHandle>(
+        this, handle_life_guard_, backend_id(), channel, key);
+  }
+
+ private:
+  class ShimPublisherHandle final : public IPublisherHandle {
+   public:
+    ShimPublisherHandle(Iceoryx2TransportBackend* owner,
+                        std::shared_ptr<HandleLifeGuard> life_guard,
+                        uint64_t bid, std::string channel, std::string key)
+        : owner_(owner),
+          life_guard_(std::move(life_guard)),
+          backend_id_(bid),
+          channel_(std::move(channel)),
+          key_(std::move(key)) {}
+
+    uint64_t backend_id() const noexcept override { return backend_id_; }
+    const std::string& channel() const noexcept override { return channel_; }
+    bool SupportsZeroCopyLoan() const noexcept override { return false; }
+
+    LoanedBuffer Loan(size_t size) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return LoanedBuffer{};
+      }
+      return owner_->ITransportBackend::Loan(channel_, size);
+    }
+
+    bool Publish(const void* data, size_t size,
+                 const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        return false;
+      }
+      return owner_->PublishShimKey(key_, data, size, info);
+    }
+
+    bool PublishLoaned(LoanedBuffer&& buffer,
+                       const MessageInfo& info) override {
+      std::shared_lock<std::shared_mutex> glk(life_guard_->mtx);
+      if (!life_guard_->alive.load(std::memory_order_acquire)) {
+        buffer.reset();
+        return false;
+      }
+      if (!buffer.valid() || buffer.backend_id() != backend_id_ ||
+          NormalizeIox2Key(buffer.channel_key()) != key_) {
+        buffer.reset();
+        return false;
+      }
+      const bool ok =
+          owner_->PublishShimKey(key_, buffer.data(), buffer.size(), info);
+      buffer.reset();
+      return ok;
+    }
+
+   private:
+    Iceoryx2TransportBackend* owner_;
+    std::shared_ptr<HandleLifeGuard> life_guard_;
+    uint64_t backend_id_;
+    std::string channel_;
+    std::string key_;
+  };
+
+  bool PublishShimKey(const std::string& key, const void* data, size_t size,
+                      const MessageInfo& info) {
+    if (!initialized_.load(std::memory_order_acquire)) {
+      return false;
+    }
     if (size > 0 && data == nullptr) {
       return false;
     }
-    const std::string key = NormalizeIox2Key(channel);
-    if (key.empty()) return false;
     std::vector<RawMessageCallback> cbs;
     {
       std::lock_guard<std::mutex> lk(mtx_);
@@ -1196,6 +1621,8 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
     }
     return true;
   }
+
+ public:
 
   bool Subscribe(const std::string& channel,
                  RawMessageCallback callback) override {

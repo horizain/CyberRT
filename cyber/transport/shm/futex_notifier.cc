@@ -78,7 +78,22 @@ uint64_t NowMonotonicNs() {
          static_cast<uint64_t>(ts.tv_nsec);
 }
 
-std::string DefaultShmName() {
+struct OpGuard {
+  std::atomic<uint32_t>* counter;
+  ~OpGuard() { counter->fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+struct WaiterGuard {
+  std::atomic<uint32_t>* counter;
+  explicit WaiterGuard(std::atomic<uint32_t>* c) : counter(c) {
+    counter->fetch_add(1, std::memory_order_seq_cst);
+  }
+  ~WaiterGuard() { counter->fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+}  // namespace
+
+std::string FutexNotifier::DefaultShmName() {
   const char* env_name = std::getenv("CYBER_FUTEX_NOTIFIER_SHM");
   if (env_name != nullptr && env_name[0] != '\0') {
     if (env_name[0] == '/') {
@@ -86,20 +101,30 @@ std::string DefaultShmName() {
     }
     return "/" + std::string(env_name);
   }
-  return "/cyber_futex_notifier_v11_v3";
+  return "/cyber_futex_notifier_v11_v" + std::to_string(kVersion);
 }
 
-struct OpGuard {
-  std::atomic<uint32_t>* counter;
-  ~OpGuard() { counter->fetch_sub(1, std::memory_order_acq_rel); }
-};
+namespace {
+std::atomic<uint64_t> g_futex_notifier_instance_id{1};
 
+// Monotonically advance an atomic cursor to at least `target`.
+inline void AdvanceCursorMax(std::atomic<uint64_t>* cursor,
+                             uint64_t target) noexcept {
+  uint64_t cur = cursor->load(std::memory_order_acquire);
+  while (cur < target &&
+         !cursor->compare_exchange_weak(cur, target, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+  }
+}
 }  // namespace
 
 FutexNotifier::FutexNotifier() : FutexNotifier(DefaultShmName()) {}
 
 FutexNotifier::FutexNotifier(const std::string& shm_name)
-    : shm_name_(shm_name), shm_size_(sizeof(Indicator)) {
+    : shm_name_(shm_name),
+      shm_size_(sizeof(Indicator)),
+      instance_id_(
+          g_futex_notifier_instance_id.fetch_add(1, std::memory_order_relaxed)) {
   if (shm_name_.empty() || shm_name_[0] != '/') {
     shm_name_ = "/" + shm_name_;
   }
@@ -109,10 +134,33 @@ FutexNotifier::FutexNotifier(const std::string& shm_name)
     return;
   }
   Indicator* ind = indicator_.load(std::memory_order_acquire);
-  next_seq_.store(ind->next_seq.load(std::memory_order_acquire),
-                  std::memory_order_release);
+  init_seq_ = ind->next_seq.load(std::memory_order_acquire);
+  next_seq_.store(init_seq_, std::memory_order_release);
   ADEBUG << "futex notifier initialized on " << shm_name_
-         << ", next_seq=" << next_seq_.load(std::memory_order_relaxed);
+         << ", next_seq=" << init_seq_;
+}
+
+std::shared_ptr<std::atomic<uint64_t>> FutexNotifier::GetChannelCursor(
+    uint64_t channel_id) {
+  struct ThreadCache {
+    uint64_t instance_id = 0;
+    uint64_t channel_id = 0;
+    std::shared_ptr<std::atomic<uint64_t>> cursor;
+  };
+  thread_local ThreadCache cache;
+  if (cache.instance_id == instance_id_ && cache.channel_id == channel_id &&
+      cache.cursor != nullptr) {
+    return cache.cursor;
+  }
+  std::lock_guard<std::mutex> lk(channel_cursors_mtx_);
+  auto& entry = channel_cursors_[channel_id];
+  if (entry == nullptr) {
+    entry = std::make_shared<std::atomic<uint64_t>>(init_seq_);
+  }
+  cache.instance_id = instance_id_;
+  cache.channel_id = channel_id;
+  cache.cursor = entry;
+  return entry;
 }
 
 FutexNotifier::~FutexNotifier() { Shutdown(); }
@@ -123,17 +171,24 @@ void FutexNotifier::Shutdown() {
   }
 
   Indicator* ind = indicator_.load(std::memory_order_acquire);
-  if (ind != nullptr) {
-    ind->futex_word.fetch_add(1, std::memory_order_release);
+  auto wake_all_words = [ind]() {
+    if (ind == nullptr) {
+      return;
+    }
+    ind->futex_word.fetch_add(1, std::memory_order_seq_cst);
     FutexWakeAll(&ind->futex_word);
-  }
+    for (uint32_t i = 0; i < kChannelShards; ++i) {
+      ind->shards[i].futex_word.fetch_add(1, std::memory_order_seq_cst);
+      if (ind->shards[i].waiters.load(std::memory_order_seq_cst) > 0) {
+        FutexWakeAll(&ind->shards[i].futex_word);
+      }
+    }
+  };
+  wake_all_words();
 
   // Wait until all active Notify()/Listen() operations drain before unmapping.
   while (active_ops_.load(std::memory_order_acquire) > 0) {
-    if (ind != nullptr) {
-      ind->futex_word.fetch_add(1, std::memory_order_release);
-      FutexWakeAll(&ind->futex_word);
-    }
+    wake_all_words();
     std::this_thread::sleep_for(std::chrono::microseconds(200));
   }
 
@@ -174,8 +229,17 @@ bool FutexNotifier::Notify(const ReadableInfo& info) {
                                     std::memory_order_relaxed);
   slot.seq.store(even_ver, std::memory_order_release);
 
-  ind->futex_word.fetch_add(1, std::memory_order_release);
-  FutexWakeAll(&ind->futex_word);
+  // Dekker seq_cst ordering guarantees no lost wakeup with sleeping waiters
+  // while skipping FUTEX_WAKE syscalls completely when no waiters are parked.
+  ind->futex_word.fetch_add(1, std::memory_order_seq_cst);
+  if (ind->global_waiters.load(std::memory_order_seq_cst) > 0) {
+    FutexWakeAll(&ind->futex_word);
+  }
+  ChannelShard& shard = ind->shards[ShardIndex(info.channel_id())];
+  shard.futex_word.fetch_add(1, std::memory_order_seq_cst);
+  if (shard.waiters.load(std::memory_order_seq_cst) > 0) {
+    FutexWakeAll(&shard.futex_word);
+  }
   return true;
 }
 
@@ -185,6 +249,11 @@ bool FutexNotifier::Listen(int timeout_ms, ReadableInfo* info) {
 
 bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
                                    ReadableInfo* info) {
+  return ListenForChannel(0, timeout_ms, spin_us, info);
+}
+
+bool FutexNotifier::ListenForChannel(uint64_t channel_id, int timeout_ms,
+                                     uint32_t spin_us, ReadableInfo* info) {
   if (info == nullptr) {
     AERROR << "info nullptr.";
     return false;
@@ -202,6 +271,20 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
     return false;
   }
 
+  const bool channel_filtered = (channel_id != 0);
+  std::shared_ptr<std::atomic<uint64_t>> owned_cursor;
+  std::atomic<uint64_t>* cursor = &next_seq_;
+  if (channel_filtered) {
+    owned_cursor = GetChannelCursor(channel_id);
+    cursor = owned_cursor.get();
+  }
+  std::atomic<uint32_t>* wait_word =
+      channel_filtered ? &ind->shards[ShardIndex(channel_id)].futex_word
+                       : &ind->futex_word;
+  std::atomic<uint32_t>* waiter_count =
+      channel_filtered ? &ind->shards[ShardIndex(channel_id)].waiters
+                       : &ind->global_waiters;
+
   const uint64_t start_ns = timeout_ms > 0 ? NowMonotonicNs() : 0;
   const uint64_t deadline_ns =
       timeout_ms > 0 ? start_ns + static_cast<uint64_t>(timeout_ms) * 1000000ULL
@@ -218,18 +301,18 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
     // Capture futex word BEFORE checking is_shutdown_ and ring buffer to avoid
     // lost wakeups from both Notify() and Shutdown().
     const uint32_t observed_futex =
-        ind->futex_word.load(std::memory_order_acquire);
+        wait_word->load(std::memory_order_acquire);
     if (is_shutdown_.load(std::memory_order_acquire)) {
       return false;
     }
 
     const uint64_t seq = ind->next_seq.load(std::memory_order_acquire);
-    uint64_t local_next = next_seq_.load(std::memory_order_acquire);
+    uint64_t local_next = cursor->load(std::memory_order_acquire);
 
     if (seq > local_next) {
       if (seq - local_next >= kBufLength) {
         local_next = seq - 1;
-        next_seq_.store(local_next, std::memory_order_release);
+        AdvanceCursorMax(cursor, local_next);
       }
 
       const uint64_t idx = local_next % kBufLength;
@@ -243,7 +326,7 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
             slot.block_index.load(std::memory_order_relaxed);
         const int32_t arena_block_index =
             slot.arena_block_index.load(std::memory_order_relaxed);
-        const uint64_t channel_id =
+        const uint64_t slot_channel_id =
             slot.channel_id.load(std::memory_order_relaxed);
         const uint64_t block_generation =
             slot.block_generation.load(std::memory_order_relaxed);
@@ -253,17 +336,20 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
         const uint64_t ver_after = slot.seq.load(std::memory_order_relaxed);
 
         if (ver_before == ver_after) {
+          AdvanceCursorMax(cursor, ver_after / 2);
+          if (channel_filtered && slot_channel_id != channel_id) {
+            continue;
+          }
           info->set_host_id(host_id);
           info->set_block_index(block_index);
           info->set_arena_block_index(arena_block_index);
-          info->set_channel_id(channel_id);
+          info->set_channel_id(slot_channel_id);
           info->set_block_generation(block_generation);
           info->set_arena_block_generation(arena_block_generation);
-          next_seq_.store(ver_after / 2, std::memory_order_release);
           return true;
         }
-        // Overwritten mid-read; resync to latest version.
-        next_seq_.store(ver_after / 2, std::memory_order_release);
+        // Overwritten mid-read; monotonically resync past this slot.
+        AdvanceCursorMax(cursor, (ver_after + 1) / 2);
         continue;
       }
 
@@ -280,7 +366,7 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
       }
       if (timeout_ms > 0 && now_ns >= deadline_ns) {
         // Skip wedged slot from a crashed writer if deadline expired.
-        next_seq_.store(local_next + 1, std::memory_order_release);
+        AdvanceCursorMax(cursor, local_next + 1);
         return false;
       }
       if (incomplete_spins <= 64) {
@@ -310,7 +396,16 @@ bool FutexNotifier::ListenWithSpin(int timeout_ms, uint32_t spin_us,
     ts.tv_sec = static_cast<time_t>(remain_ns / 1000000000ULL);
     ts.tv_nsec = static_cast<long>(remain_ns % 1000000000ULL);
 
-    const int rc = FutexWait(&ind->futex_word, observed_futex, &ts);
+    WaiterGuard waiter_guard(waiter_count);
+    // Re-verify futex word and shutdown flag after publishing waiter_count
+    // (Dekker pair with Notify()'s seq_cst increment + waiters load).
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (wait_word->load(std::memory_order_seq_cst) != observed_futex) {
+      continue;
+    }
+    const int rc = FutexWait(wait_word, observed_futex, &ts);
     if (rc == -1 && errno == ETIMEDOUT) {
       return false;
     }
@@ -347,7 +442,9 @@ bool FutexNotifier::OpenOrCreate() {
     return false;
   }
 
-  Indicator* ind = new (managed_shm_) Indicator();
+  // ftruncate() zero-fills a newly created POSIX shm segment; avoid
+  // placement-new over live atomic fields concurrently observed by OpenOnly().
+  Indicator* ind = reinterpret_cast<Indicator*>(managed_shm_);
   ind->version.store(kVersion, std::memory_order_relaxed);
   ind->magic.store(kMagic, std::memory_order_release);
   indicator_.store(ind, std::memory_order_release);

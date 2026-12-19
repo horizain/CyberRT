@@ -180,6 +180,24 @@ class LoanedBuffer {
   std::string channel_key_;
 };
 
+// Bound per-channel publisher handle (ABI v6 optional extension).
+// Pre-normalizes channel keys and binds backend-native publisher objects once
+// at Writer/Bridge init so hot-path Publish/Loan/PublishLoaned avoid global
+// backend mutexes, string normalization, and hash map lookups.
+class IPublisherHandle {
+ public:
+  virtual ~IPublisherHandle() = default;
+  virtual uint64_t backend_id() const noexcept = 0;
+  virtual const std::string& channel() const noexcept = 0;
+  virtual bool SupportsZeroCopyLoan() const noexcept = 0;
+  virtual LoanedBuffer Loan(size_t size) = 0;
+  virtual bool Publish(const void* data, size_t size,
+                       const MessageInfo& info) = 0;
+  virtual bool PublishLoaned(LoanedBuffer&& buffer,
+                             const MessageInfo& info) = 0;
+};
+
+using PublisherHandlePtr = std::shared_ptr<IPublisherHandle>;
 
 // Pluggable V11 transport backend interface (pure C++20, zero DDS dependency).
 class ITransportBackend {
@@ -293,6 +311,14 @@ class ITransportBackend {
     return false;
   }
 
+  // Optional bound publisher handle API (ABI v6). Defined inline so hidden-
+  // visibility plugins (v3-v5) and test fakes that do not override it never
+  // hit missing symbols and seamlessly fall back to channel-keyed Publish().
+  virtual PublisherHandlePtr CreatePublisherHandle(const std::string& channel) {
+    (void)channel;
+    return nullptr;
+  }
+
  protected:
   LoanedBuffer MakeLoanedBuffer(uint8_t* data, size_t size, size_t capacity,
                                 bool is_zero_copy, std::shared_ptr<void> owner,
@@ -315,7 +341,7 @@ using TransportBackendPtr = std::shared_ptr<ITransportBackend>;
 struct TransportRegistryTestAccess;
 
 inline constexpr uint32_t kMinTransportPluginAbiVersion = 3;
-inline constexpr uint32_t kTransportPluginAbiVersion = 5;
+inline constexpr uint32_t kTransportPluginAbiVersion = 6;
 
 using PluginAbiVersionFn = uint32_t (*)();
 using CreateBackendFn = ITransportBackend* (*)();
@@ -349,6 +375,7 @@ class TransportRegistry {
   uint32_t GetBackendAbiVersion(const std::string& name) const;
   bool IsV4Capable(const ITransportBackend* backend) const;
   bool IsV5Capable(const ITransportBackend* backend) const;
+  bool IsV6Capable(const ITransportBackend* backend) const;
   // Registers an explicit ABI version for testing backward compatibility.
   bool RegisterBackendWithAbi(TransportBackendPtr backend,
                               uint32_t abi_version);
@@ -437,6 +464,17 @@ class HybridTransportRouter {
                               const std::string& channel,
                               LoanedBuffer&& buffer,
                               const MessageInfo& info) const;
+  PublisherHandlePtr CreatePublisherHandle(const TransportBackendPtr& backend,
+                                           const std::string& channel) const;
+  bool PublishWithHandle(const TransportBackendPtr& backend,
+                         const PublisherHandlePtr& handle,
+                         const std::string& channel, const void* data,
+                         size_t size, const MessageInfo& info) const;
+  bool PublishLoanedWithHandle(const TransportBackendPtr& backend,
+                               const PublisherHandlePtr& handle,
+                               const std::string& channel,
+                               LoanedBuffer&& buffer,
+                               const MessageInfo& info) const;
   bool Subscribe(const std::string& channel, RawMessageCallback callback) const;
   void Unsubscribe(const std::string& channel) const;
 
@@ -497,6 +535,7 @@ class HybridTransportRouter {
   std::string default_backend_;
   std::unordered_map<std::string, std::string> routes_;
   std::shared_ptr<security::SecurityPolicy> security_policy_;
+  std::atomic<bool> has_security_policy_{false};
   std::string security_role_;
 
   std::atomic<bool> env_loaded_{false};
@@ -513,6 +552,7 @@ class HybridTransportRouter {
   mutable std::mutex latch_mtx_;
   mutable std::unordered_map<std::string, std::shared_ptr<LatchCache>>
       latch_caches_;
+  std::atomic<uint32_t> active_latch_count_{0};
   std::unordered_map<std::string, uint32_t> pub_refs_;
 
   // Lazy-started QoS deadline & liveliness watchdog.

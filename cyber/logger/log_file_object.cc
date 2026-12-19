@@ -48,9 +48,11 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <cassert>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <vector>
 
 #include "glog/log_severity.h"
@@ -64,7 +66,7 @@ namespace logger {
 #define PATH_SEPARATOR '/'
 
 // Globally disable log writing (if disk is full)
-static bool stop_writing = false;
+static std::atomic<bool> stop_writing{false};
 
 const char* const LogSeverityNames[NUM_SEVERITIES] = {"INFO", "WARNING",
                                                       "ERROR", "FATAL"};
@@ -183,8 +185,7 @@ bool LogFileObject::CreateLogfile(const string& time_pid_string) {
     // entire log directory gets relocated the link is still valid.
     const char* linkdest = slash ? (slash + 1) : filename;
     if (symlink(linkdest, linkpath.c_str()) != 0) {
-      // silently ignore failures
-      AINFO << "symlink failed.";
+      // silently ignore failures (avoid re-entering glog while holding lock_)
     }
 
     // Make an additional link to the log file in a place specified by
@@ -274,7 +275,7 @@ void LogFileObject::Write(bool force_flush, time_t timestamp,
   }
 
   // Write to LOG file
-  if (!stop_writing) {
+  if (!stop_writing.load(std::memory_order_relaxed)) {
     // fwrite() doesn't return an error when the disk is full, for
     // messages that are less than 4096 bytes. When the disk is full,
     // it returns the message length for messages that are less than
@@ -284,7 +285,7 @@ void LogFileObject::Write(bool force_flush, time_t timestamp,
     fwrite(message, 1, message_len, file_);
     if (FLAGS_stop_logging_if_full_disk &&
         errno == ENOSPC) {  // disk full, stop writing to disk
-      stop_writing = true;  // until the disk is
+      stop_writing.store(true, std::memory_order_relaxed);  // until disk frees
       return;
     } else {
       file_length_ += message_len;
@@ -292,7 +293,7 @@ void LogFileObject::Write(bool force_flush, time_t timestamp,
     }
   } else {
     if (CycleClock_Now() >= next_flush_time_) {
-      stop_writing = false;  // check to see if disk has free space.
+      stop_writing.store(false, std::memory_order_relaxed);
     }
     return;  // no need to flush
   }
@@ -305,15 +306,16 @@ void LogFileObject::Write(bool force_flush, time_t timestamp,
   }
 }
 
-/* static */
 const string& LogFileObject::hostname() {
-  if (hostname_.empty()) {
-    GetHostName(&hostname_);
-    if (hostname_.empty()) {
-      hostname_ = "(unknown)";
+  static const string cached_hostname = []() {
+    string host;
+    GetHostName(&host);
+    if (host.empty()) {
+      host = "(unknown)";
     }
-  }
-  return hostname_;
+    return host;
+  }();
+  return cached_hostname;
 }
 
 }  // namespace logger

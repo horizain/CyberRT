@@ -149,9 +149,17 @@ class DynamicWriter {
           channel(std::move(c)),
           trusted_backend(dynamic_channel_detail::IsTrustedBackendKind(backend)),
           sender_id(true),
-          spare_id(false) {}
+          spare_id(false) {
+      if (backend != nullptr && trusted_backend &&
+          dynamic_channel_detail::IsCanonicalChannel(channel)) {
+        if (auto* router = transport::HybridTransportRouter::Global()) {
+          pub_handle = router->CreatePublisherHandle(backend, channel);
+        }
+      }
+    }
 
     transport::TransportBackendPtr backend;
+    transport::PublisherHandlePtr pub_handle;
     std::string channel;
     bool trusted_backend = false;
     transport::Identity sender_id;
@@ -273,8 +281,12 @@ class DynamicWriter {
   }
 
   LoanHandle Loan(const Sizes& sizes) {
-    if (!valid() ||
-        !dynamic_channel_detail::SupportsZeroCopy(state_->backend)) {
+    const bool zc_ok =
+        valid() &&
+        (state_->pub_handle != nullptr
+             ? state_->pub_handle->SupportsZeroCopyLoan()
+             : dynamic_channel_detail::SupportsZeroCopy(state_->backend));
+    if (!zc_ok) {
       return LoanHandle{};
     }
     try {
@@ -284,7 +296,8 @@ class DynamicWriter {
       }
 
       transport::LoanedBuffer buffer =
-          state_->backend->Loan(state_->channel, bytes);
+          state_->pub_handle ? state_->pub_handle->Loan(bytes)
+                             : state_->backend->Loan(state_->channel, bytes);
       if (!buffer.valid() || !buffer.is_zero_copy() ||
           buffer.data() == nullptr || buffer.size() != bytes ||
           buffer.capacity() < bytes ||
@@ -319,9 +332,13 @@ class DynamicWriter {
 
   bool WriteLoaned(LoanHandle&& loan, const transport::MessageInfo& info) {
     LoanHandle owned(std::move(loan));
-    if (!valid() || !owned.valid() ||
-        owned.issuer_.get() != state_.get() ||
-        !dynamic_channel_detail::SupportsZeroCopy(state_->backend)) {
+    const bool zc_ok =
+        valid() && owned.valid() &&
+        owned.issuer_.get() == state_.get() &&
+        (state_->pub_handle != nullptr
+             ? state_->pub_handle->SupportsZeroCopyLoan()
+             : dynamic_channel_detail::SupportsZeroCopy(state_->backend));
+    if (!zc_ok) {
       return false;
     }
     auto& buffer = owned.buffer_;
@@ -343,8 +360,9 @@ class DynamicWriter {
       if (router == nullptr) {
         return false;
       }
-      return router->PublishLoanedOnBackend(
-          state_->backend, state_->channel, std::move(borrowed), info);
+      return router->PublishLoanedWithHandle(
+          state_->backend, state_->pub_handle, state_->channel,
+          std::move(borrowed), info);
     } catch (...) {
       return false;
     }

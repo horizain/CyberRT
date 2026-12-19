@@ -14,6 +14,7 @@ apollo_cc_library(
     ],
     hdrs = [
         "clock.h",
+        "clock_sync.h",
         "duration.h",
         "rate.h",
         "time.h",

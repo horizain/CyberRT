@@ -265,7 +265,7 @@ class ShmLoanChannel {
     if (!notifier_shm_name.empty()) {
       notifier_ = std::make_shared<FutexNotifier>(notifier_shm_name);
     } else {
-      notifier_ = std::make_shared<FutexNotifier>("/cyber_futex_notifier_v11_v3");
+      notifier_ = std::make_shared<FutexNotifier>(FutexNotifier::DefaultShmName());
     }
     if (!notifier_ || !notifier_->ok()) {
       notifier_.reset();
@@ -355,7 +355,7 @@ class ShmLoanChannel {
       }
 
       ReadableInfo info;
-      if (!notifier_->ListenWithSpin(rem_ms, spin_us, &info)) {
+      if (!notifier_->ListenForChannel(channel_id_, rem_ms, spin_us, &info)) {
         return LoanedReadGuard<T>{};
       }
       // One poll budget per Take, including filtered/stale notifications.

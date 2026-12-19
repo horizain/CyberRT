@@ -935,6 +935,111 @@ TEST(FutexNotifierTest, GroupAccessCrossUidNotifyListen) {
   notifier.Shutdown();
 }
 
+TEST(FutexNotifierTest, ListenForChannelIsolatesCrossChannelTraffic) {
+  const std::string shm_name =
+      "/cyber_futex_shard_iso_" + std::to_string(getpid());
+  ::shm_unlink(shm_name.c_str());
+
+  FutexNotifier producer(shm_name);
+  FutexNotifier consumer_a(shm_name);
+  FutexNotifier consumer_b(shm_name);
+  ASSERT_TRUE(producer.ok());
+  ASSERT_TRUE(consumer_a.ok());
+  ASSERT_TRUE(consumer_b.ok());
+
+  constexpr uint64_t kChA = 1001ULL;
+  uint64_t ch_b = 2002ULL;
+  while (FutexNotifier::ShardIndex(ch_b) == FutexNotifier::ShardIndex(kChA)) {
+    ++ch_b;
+  }
+
+  std::atomic<bool> a_woke_early{false};
+  std::atomic<bool> a_received{false};
+  std::atomic<int> a_block_index{-1};
+  std::atomic<bool> a_started{false};
+
+  std::thread thread_a([&]() {
+    a_started.store(true, std::memory_order_release);
+    ReadableInfo info;
+    if (consumer_a.ListenForChannel(kChA, 500, 0, &info)) {
+      a_block_index.store(info.block_index(), std::memory_order_release);
+      a_received.store(true, std::memory_order_release);
+    }
+  });
+
+  while (!a_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  // Flood channel B on a different shard; consumer_a must remain parked.
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(producer.Notify(ReadableInfo(1, i, ch_b)));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  if (a_received.load(std::memory_order_acquire)) {
+    a_woke_early.store(true, std::memory_order_release);
+  }
+
+  // Consumer B should immediately drain channel B's latest notification.
+  ReadableInfo info_b;
+  ASSERT_TRUE(consumer_b.ListenForChannel(ch_b, 200, 0, &info_b));
+  EXPECT_EQ(info_b.channel_id(), ch_b);
+
+  // Now notify channel A; consumer_a must wake and receive it promptly.
+  ASSERT_TRUE(producer.Notify(ReadableInfo(1, 314, kChA)));
+  thread_a.join();
+
+  EXPECT_FALSE(a_woke_early.load(std::memory_order_acquire));
+  EXPECT_TRUE(a_received.load(std::memory_order_acquire));
+  EXPECT_EQ(a_block_index.load(std::memory_order_acquire), 314);
+
+  producer.Shutdown();
+  consumer_a.Shutdown();
+  consumer_b.Shutdown();
+  ::shm_unlink(shm_name.c_str());
+}
+
+TEST(FutexNotifierTest, PerChannelCursorsDoNotDiscardOtherChannels) {
+  const std::string shm_name =
+      "/cyber_futex_per_ch_cur_" + std::to_string(getpid());
+  ::shm_unlink(shm_name.c_str());
+
+  FutexNotifier producer(shm_name);
+  FutexNotifier shared_consumer(shm_name);
+  ASSERT_TRUE(producer.ok());
+  ASSERT_TRUE(shared_consumer.ok());
+
+  constexpr uint64_t kChA = 5001ULL;
+  constexpr uint64_t kChB = 5002ULL;
+  ASSERT_TRUE(producer.Notify(ReadableInfo(1, 10, kChB)));
+  ASSERT_TRUE(producer.Notify(ReadableInfo(1, 11, kChA)));
+  ASSERT_TRUE(producer.Notify(ReadableInfo(1, 12, kChB)));
+  ASSERT_TRUE(producer.Notify(ReadableInfo(1, 13, kChA)));
+
+  // Drain channel A first on the shared consumer; channel B notifications
+  // must NOT be discarded by channel A's cursor.
+  ReadableInfo info;
+  ASSERT_TRUE(shared_consumer.ListenForChannel(kChA, 200, 0, &info));
+  EXPECT_EQ(info.channel_id(), kChA);
+  EXPECT_EQ(info.block_index(), 11);
+  ASSERT_TRUE(shared_consumer.ListenForChannel(kChA, 200, 0, &info));
+  EXPECT_EQ(info.channel_id(), kChA);
+  EXPECT_EQ(info.block_index(), 13);
+
+  // Now drain channel B on the SAME FutexNotifier instance.
+  ASSERT_TRUE(shared_consumer.ListenForChannel(kChB, 200, 0, &info));
+  EXPECT_EQ(info.channel_id(), kChB);
+  EXPECT_EQ(info.block_index(), 10);
+  ASSERT_TRUE(shared_consumer.ListenForChannel(kChB, 200, 0, &info));
+  EXPECT_EQ(info.channel_id(), kChB);
+  EXPECT_EQ(info.block_index(), 12);
+
+  producer.Shutdown();
+  shared_consumer.Shutdown();
+  ::shm_unlink(shm_name.c_str());
+}
+
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo

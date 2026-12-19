@@ -162,20 +162,22 @@ bool SchedulerClassic::NotifyProcessor(uint64_t crid) {
     return true;
   }
 
+  std::string group_name;
   {
     ReadLockGuard<AtomicRWLock> lk(id_cr_lock_);
-    if (id_cr_.find(crid) != id_cr_.end()) {
-      auto cr = id_cr_[crid];
-      if (cr->state() == RoutineState::DATA_WAIT ||
-          cr->state() == RoutineState::IO_WAIT) {
-        cr->SetUpdateFlag();
-      }
-
-      ClassicContext::Notify(cr->group_name());
-      return true;
+    auto it = id_cr_.find(crid);
+    if (it == id_cr_.end()) {
+      return false;
     }
+    const auto& cr = it->second;
+    if (cr->state() == RoutineState::DATA_WAIT ||
+        cr->state() == RoutineState::IO_WAIT) {
+      cr->SetUpdateFlag();
+    }
+    group_name = cr->group_name();
   }
-  return false;
+  ClassicContext::Notify(group_name);
+  return true;
 }
 
 bool SchedulerClassic::RemoveTask(const std::string& name) {

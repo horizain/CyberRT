@@ -16,6 +16,7 @@
 
 #include "cyber/transport/backend/subscription_delivery.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -71,24 +73,109 @@ struct DeliveryStateBase {
 
 struct SubscriptionDelivery::State : DeliveryStateBase {
   struct Item {
-    std::vector<uint8_t> payload;
+    std::unique_ptr<uint8_t[]> buf;
+    std::unique_ptr<Item> next_evicted;
+    size_t cap = 0;
+    size_t size = 0;
     MessageInfo info;
     int64_t ingress_steady_ns = 0;
     uint64_t initial_age_ns = 0;
+
+    bool CopyFrom(const void* data, size_t n) noexcept {
+      if (n == 0) {
+        size = 0;
+        return true;
+      }
+      if (cap < n) {
+        std::unique_ptr<uint8_t[]> fresh(new (std::nothrow) uint8_t[n]);
+        if (!fresh) {
+          return false;
+        }
+        buf = std::move(fresh);
+        cap = n;
+      }
+      std::memcpy(buf.get(), data, n);
+      size = n;
+      return true;
+    }
   };
+
+  static constexpr size_t kMaxRecycledItems = 8;
+  static constexpr size_t kMaxRecycledBytesCap = 4u * 1024u * 1024u;
+  static constexpr size_t kShrinkThresholdBytes = 64u * 1024u;
 
   DeliveryOptions opts;
   std::shared_ptr<Callback> callback;
   std::shared_ptr<DeliveryStats> stats;
+  std::atomic<bool> accepting_fast{true};
   std::mutex mtx;
   std::condition_variable cv;
   std::deque<std::unique_ptr<Item>> queue;
+  std::mutex pool_mtx;
+  std::vector<std::unique_ptr<Item>> free_items;
+  size_t recycled_bytes = 0;
+  bool pool_closed = false;
   size_t bytes = 0;
   bool accepting = true;
   bool scheduled = false;
+  bool callback_released = false;
   int slow_score = 0;
   bool slow = false;
   std::vector<std::thread::id> active;
+
+  std::unique_ptr<Item> AcquireItem() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(pool_mtx);
+      if (!free_items.empty()) {
+        auto item = std::move(free_items.back());
+        free_items.pop_back();
+        recycled_bytes -= item->cap;
+        item->next_evicted.reset();
+        return item;
+      }
+    }
+    return std::unique_ptr<Item>(new (std::nothrow) Item());
+  }
+
+  void RecycleItem(std::unique_ptr<Item> item) noexcept {
+    if (!item || !accepting_fast.load(std::memory_order_acquire)) {
+      return;
+    }
+    item->next_evicted.reset();
+    if (item->cap > kShrinkThresholdBytes && item->size * 2 < item->cap) {
+      item->buf.reset();
+      item->cap = 0;
+    }
+    item->size = 0;
+    const size_t max_items =
+        std::min<size_t>(static_cast<size_t>(opts.capacity), kMaxRecycledItems);
+    const size_t max_pool_bytes = std::min<size_t>(
+        opts.max_bytes,
+        std::min<size_t>(std::max<size_t>(opts.max_bytes / 4, 4096u),
+                         kMaxRecycledBytesCap));
+    std::lock_guard<std::mutex> lk(pool_mtx);
+    if (pool_closed || !accepting_fast.load(std::memory_order_acquire) ||
+        free_items.size() >= max_items ||
+        recycled_bytes + item->cap > max_pool_bytes) {
+      return;
+    }
+    try {
+      recycled_bytes += item->cap;
+      free_items.push_back(std::move(item));
+    } catch (...) {
+      recycled_bytes -= item->cap;
+    }
+  }
+
+  void DrainPool() noexcept {
+    std::vector<std::unique_ptr<Item>> dropped;
+    {
+      std::lock_guard<std::mutex> lk(pool_mtx);
+      pool_closed = true;
+      dropped.swap(free_items);
+      recycled_bytes = 0;
+    }
+  }
 
   void IncField(std::atomic<uint64_t> DeliveryStats::* field) noexcept {
     if (stats) {
@@ -185,7 +272,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
   }
 
   void ProcessOne(const std::shared_ptr<DeliveryStateBase>& self) override;
-  void EnqueueReady(const std::shared_ptr<DeliveryStateBase>& self,
+  bool EnqueueReady(const std::shared_ptr<DeliveryStateBase>& self,
                     bool slow_queue);
 };
 
@@ -209,12 +296,12 @@ class DeliveryPool {
     if (started_) {
       return worker_count_ > 0;
     }
-    started_ = true;
     if (std::atexit(&DeliveryPool::AtExit) != 0) {
       worker_count_ = 0;
       g_worker_count.store(0, std::memory_order_release);
       return false;
     }
+    started_ = true;
     size_t target = 2;
     const unsigned hw = std::thread::hardware_concurrency();
     if (hw != 0) {
@@ -248,6 +335,8 @@ class DeliveryPool {
     if (!state || IsInheritedChild()) {
       return false;
     }
+    bool wake_fast = false;
+    bool wake_regular = false;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (!started_ || worker_count_ == 0 || stopping_) {
@@ -257,17 +346,30 @@ class DeliveryPool {
         std::weak_ptr<DeliveryStateBase> token(state);
         if (slow) {
           slow_queue_.push_back(std::move(token));
+          wake_regular = true;
         } else {
           fast_queue_.push_back(std::move(token));
+          if (worker_count_ >= 2) {
+            if (fast_worker_waiting_) {
+              wake_fast = true;
+              wake_regular = fast_queue_.size() > 1;
+            } else {
+              wake_regular = true;
+            }
+          } else {
+            wake_regular = true;
+          }
         }
       } catch (...) {
         return false;
       }
     }
-    if (!slow) {
+    if (wake_fast) {
       fast_cv_.notify_one();
     }
-    regular_cv_.notify_one();
+    if (wake_regular) {
+      regular_cv_.notify_one();
+    }
     return true;
   }
 
@@ -352,9 +454,11 @@ class DeliveryPool {
         std::unique_lock<std::mutex> lk(mtx_);
         const bool fast_worker = IsFastWorkerLocked(index);
         if (fast_worker) {
+          fast_worker_waiting_ = true;
           fast_cv_.wait(lk, [this] {
             return stopping_ || !fast_queue_.empty();
           });
+          fast_worker_waiting_ = false;
         } else {
           regular_cv_.wait(lk, [this] {
             return stopping_ || !fast_queue_.empty() || !slow_queue_.empty();
@@ -394,6 +498,7 @@ class DeliveryPool {
   std::vector<std::thread> workers_;
   size_t worker_count_ = 0;
   uint32_t fair_toggle_ = 0;
+  bool fast_worker_waiting_ = false;
   bool started_ = false;
   bool stopping_ = false;
 #if defined(__linux__)
@@ -416,7 +521,7 @@ void SubscriptionDelivery::State::ProcessOne(
     }
     item = std::move(s.queue.front());
     s.queue.pop_front();
-    s.bytes -= item->payload.size();
+    s.bytes -= item->size;
     s.SyncPending();
     s.active.push_back(std::this_thread::get_id());
     cb = s.callback;
@@ -457,11 +562,11 @@ void SubscriptionDelivery::State::ProcessOne(
   if (deliver) {
     invoked = cb && *cb;
     callback_elapsed = s.Invoke(
-        cb, item->payload.empty() ? nullptr : item->payload.data(),
-        item->payload.size(), item->info, item->ingress_steady_ns);
+        cb, item->size == 0 ? nullptr : item->buf.get(),
+        item->size, item->info, item->ingress_steady_ns);
   }
   cb.reset();
-  item.reset();
+  s.RecycleItem(std::move(item));
 
   bool requeue = false;
   bool slow_queue = false;
@@ -484,22 +589,26 @@ void SubscriptionDelivery::State::ProcessOne(
   }
 }
 
-void SubscriptionDelivery::State::EnqueueReady(
+bool SubscriptionDelivery::State::EnqueueReady(
     const std::shared_ptr<DeliveryStateBase>& self, bool slow_queue) {
   if (DeliveryPool::Instance().Enqueue(self, slow_queue)) {
-    return;
+    return true;
   }
-  std::lock_guard<std::mutex> lk(mtx);
-  scheduled = false;
-  if (!queue.empty()) {
-    if (stats) {
-      stats->cancelled.fetch_add(queue.size(), std::memory_order_relaxed);
+  std::deque<std::unique_ptr<Item>> dropped;
+  {
+    std::lock_guard<std::mutex> lk(mtx);
+    scheduled = false;
+    if (!queue.empty()) {
+      if (stats) {
+        stats->cancelled.fetch_add(queue.size(), std::memory_order_relaxed);
+      }
+      dropped.swap(queue);
+      bytes = 0;
+      SyncPending();
     }
-    queue.clear();
-    bytes = 0;
-    SyncPending();
+    cv.notify_all();
   }
-  cv.notify_all();
+  return false;
 }
 
 std::shared_ptr<SubscriptionDelivery> SubscriptionDelivery::Create(
@@ -567,22 +676,31 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
     s.IncField(&DeliveryStats::cancelled);
     return;
   }
+  if (!s.accepting_fast.load(std::memory_order_acquire)) {
+    s.IncField(&DeliveryStats::cancelled);
+    return;
+  }
   if (o.mode == DeliveryMode::kInline) {
+    if (o.lifespan_ms > 0) {
+      uint64_t age = 0;
+      const TtlStatus status =
+          CheckTtl(o, info.send_time(), WallNowNs(), &age);
+      if (status != TtlStatus::kOk) {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        if (!s.accepting) {
+          s.IncField(&DeliveryStats::cancelled);
+        } else {
+          s.IncTimeFail(status == TtlStatus::kInvalid);
+        }
+        return;
+      }
+    }
     std::shared_ptr<Callback> cb;
     {
       std::lock_guard<std::mutex> lk(s.mtx);
       if (!s.accepting) {
         s.IncField(&DeliveryStats::cancelled);
         return;
-      }
-      if (o.lifespan_ms > 0) {
-        uint64_t age = 0;
-        const TtlStatus status =
-            CheckTtl(o, info.send_time(), WallNowNs(), &age);
-        if (status != TtlStatus::kOk) {
-          s.IncTimeFail(status == TtlStatus::kInvalid);
-          return;
-        }
       }
       try {
         s.active.push_back(std::this_thread::get_id());
@@ -602,7 +720,47 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
     return;
   }
 
+  if (size > o.max_bytes) {
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.accepting) {
+      s.IncField(&DeliveryStats::cancelled);
+    } else {
+      s.IncField(&DeliveryStats::oversize);
+    }
+    return;
+  }
+  uint64_t initial_age = 0;
+  if (o.lifespan_ms > 0) {
+    const TtlStatus status =
+        CheckTtl(o, info.send_time(), WallNowNs(), &initial_age);
+    if (status != TtlStatus::kOk) {
+      std::lock_guard<std::mutex> lk(s.mtx);
+      if (!s.accepting) {
+        s.IncField(&DeliveryStats::cancelled);
+      } else {
+        s.IncTimeFail(status == TtlStatus::kInvalid);
+      }
+      return;
+    }
+  }
+
+  // Allocate/reuse buffer and copy payload completely outside s.mtx.
+  auto item = s.AcquireItem();
+  if (!item || !item->CopyFrom(data, size)) {
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.accepting) {
+      s.IncField(&DeliveryStats::cancelled);
+    } else {
+      s.IncField(&DeliveryStats::oversize);
+    }
+    return;
+  }
+  item->info = info;
+  item->ingress_steady_ns = ingress_ns;
+  item->initial_age_ns = initial_age;
+
   std::shared_ptr<DeliveryStateBase> base;
+  std::unique_ptr<State::Item> evicted_head;
   bool need_schedule = false;
   bool slow_queue = false;
   {
@@ -611,46 +769,25 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
       s.IncField(&DeliveryStats::cancelled);
       return;
     }
-    if (size > o.max_bytes) {
-      s.IncField(&DeliveryStats::oversize);
-      return;
-    }
-    uint64_t initial_age = 0;
-    if (o.lifespan_ms > 0) {
-      const TtlStatus status =
-          CheckTtl(o, info.send_time(), WallNowNs(), &initial_age);
-      if (status != TtlStatus::kOk) {
-        s.IncTimeFail(status == TtlStatus::kInvalid);
-        return;
-      }
-    }
-    std::unique_ptr<State::Item> item;
-    try {
-      item = std::make_unique<State::Item>();
-      item->payload.resize(size);
-      if (size > 0) {
-        std::memcpy(item->payload.data(), data, size);
-      }
-      item->info = info;
-    } catch (...) {
-      s.IncField(&DeliveryStats::oversize);
-      return;
-    }
-    item->ingress_steady_ns = ingress_ns;
-    item->initial_age_ns = initial_age;
     if (o.mode == DeliveryMode::kLatest) {
-      if (!s.queue.empty() && s.stats) {
-        s.stats->overflow.fetch_add(s.queue.size(), std::memory_order_relaxed);
+      while (!s.queue.empty()) {
+        auto old_item = std::move(s.queue.front());
+        s.queue.pop_front();
+        s.IncField(&DeliveryStats::overflow);
+        old_item->next_evicted = std::move(evicted_head);
+        evicted_head = std::move(old_item);
       }
-      s.queue.clear();
       s.bytes = 0;
     } else {
       while (!s.queue.empty() &&
              (static_cast<uint64_t>(s.queue.size()) + 1 > o.capacity ||
               s.bytes + size > o.max_bytes)) {
-        s.bytes -= s.queue.front()->payload.size();
+        auto old_item = std::move(s.queue.front());
         s.queue.pop_front();
+        s.bytes -= old_item->size;
         s.IncField(&DeliveryStats::overflow);
+        old_item->next_evicted = std::move(evicted_head);
+        evicted_head = std::move(old_item);
       }
     }
     try {
@@ -668,8 +805,16 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
       base = st;
     }
   }
+  bool enqueue_ok = true;
   if (need_schedule) {
-    s.EnqueueReady(base, slow_queue);
+    enqueue_ok = s.EnqueueReady(base, slow_queue);
+  }
+  if (enqueue_ok) {
+    while (evicted_head) {
+      auto next = std::move(evicted_head->next_evicted);
+      s.RecycleItem(std::move(evicted_head));
+      evicted_head = std::move(next);
+    }
   }
 }
 
@@ -677,15 +822,18 @@ void SubscriptionDelivery::Stop() {
   auto st = state_;
   State& s = *st;
   std::shared_ptr<Callback> released;
+  std::deque<std::unique_ptr<State::Item>> dropped;
+  bool owns_release = false;
   std::unique_lock<std::mutex> lk(s.mtx);
   if (s.accepting) {
     s.accepting = false;
+    s.accepting_fast.store(false, std::memory_order_release);
     if (!s.queue.empty()) {
       if (s.stats) {
         s.stats->cancelled.fetch_add(s.queue.size(),
                                      std::memory_order_relaxed);
       }
-      s.queue.clear();
+      dropped.swap(s.queue);
       s.bytes = 0;
       s.SyncPending();
     }
@@ -693,16 +841,29 @@ void SubscriptionDelivery::Stop() {
   }
   if (s.callback) {
     std::swap(released, s.callback);
+    owns_release = true;
   }
   s.cv.notify_all();
   const bool self_active = s.IsSelfActiveLocked();
   lk.unlock();
+  dropped.clear();
+  s.DrainPool();
   released.reset();
+  if (owns_release) {
+    lk.lock();
+    s.callback_released = true;
+    s.cv.notify_all();
+    if (self_active) {
+      return;
+    }
+    s.cv.wait(lk, [&s] { return s.active.empty() && s.callback_released; });
+    return;
+  }
   if (self_active) {
     return;
   }
   lk.lock();
-  s.cv.wait(lk, [&s] { return s.active.empty(); });
+  s.cv.wait(lk, [&s] { return s.active.empty() && s.callback_released; });
 }
 
 }  // namespace transport

@@ -24,9 +24,12 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace apollo {
 namespace cyber {
@@ -51,19 +54,43 @@ constexpr size_t kMaxStackKB = 8192;
 constexpr size_t kMinStackSize = kMinStackKB * 1024;
 constexpr size_t kMaxStackSize = kMaxStackKB * 1024;
 
+bool IsTruthyEnvFlag(const char* name) {
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0') {
+    return false;
+  }
+  std::string lower(v);
+  for (char& ch : lower) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return lower == "1" || lower == "true" || lower == "yes" || lower == "on";
+}
+
 }  // namespace
+
+bool ResolveStackPrefaultEnabled() {
+  return IsTruthyEnvFlag("CYBER_CROUTINE_PREFAULT_STACK") ||
+         IsTruthyEnvFlag("CYBER_RT_MLOCKALL");
+}
 
 size_t ResolveDefaultStackSize() {
   const char* env_kb = std::getenv("CYBER_CROUTINE_STACK_SIZE_KB");
-  if (env_kb != nullptr && env_kb[0] != '\0' && env_kb[0] != '-') {
-    char* end = nullptr;
-    errno = 0;
-    unsigned long kb = std::strtoul(env_kb, &end, 10);
-    if (errno == 0 && end != env_kb && *end == '\0' && kb > 0) {
-      size_t clamped_kb =
-          std::clamp<size_t>(static_cast<size_t>(kb), kMinStackKB, kMaxStackKB);
-      return clamped_kb * 1024U;
+  if (env_kb != nullptr && env_kb[0] != '\0') {
+    if (std::isdigit(static_cast<unsigned char>(env_kb[0]))) {
+      char* end = nullptr;
+      errno = 0;
+      unsigned long kb = std::strtoul(env_kb, &end, 10);
+      if (errno == 0 && end != env_kb && *end == '\0' && kb > 0) {
+        size_t clamped_kb = std::clamp<size_t>(static_cast<size_t>(kb),
+                                               kMinStackKB, kMaxStackKB);
+        if (clamped_kb != kb) {
+          AWARN << "CYBER_CROUTINE_STACK_SIZE_KB=" << kb << " clamped to "
+                << clamped_kb << " KB";
+        }
+        return clamped_kb * 1024U;
+      }
     }
+    AWARN << "Ignoring invalid CYBER_CROUTINE_STACK_SIZE_KB='" << env_kb << "'";
   }
   return STACK_SIZE;
 }
@@ -75,18 +102,37 @@ RoutineContext::RoutineContext(size_t requested_stack_size) {
 }
 
 bool RoutineContext::EnsureAllocated(size_t requested_stack_size) {
+  const size_t page_size = GetPageSize();
+  const bool prefault = ResolveStackPrefaultEnabled();
   if (stack != nullptr && mmap_base != nullptr && stack_size > 0) {
+    if (prefault && !is_prefaulted) {
+      volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(stack);
+      for (size_t off = 0; off < stack_size; off += page_size) {
+        p[off] = 0;
+      }
+      is_prefaulted = true;
+    }
     return true;
   }
   const size_t target_size =
       requested_stack_size > 0 ? requested_stack_size : ResolveDefaultStackSize();
-  const size_t page_size = GetPageSize();
   stack_size =
       AlignUp(std::clamp(target_size, kMinStackSize, kMaxStackSize), page_size);
   mmap_size = stack_size + page_size;
 
-  void* mem = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(MAP_POPULATE)
+  if (prefault) {
+    flags |= MAP_POPULATE;
+  }
+#endif
+  void* mem = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE, flags, -1, 0);
+#if defined(MAP_POPULATE)
+  if (mem == MAP_FAILED && (flags & MAP_POPULATE)) {
+    mem = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  }
+#endif
   if (mem == MAP_FAILED) {
     AERROR << "RoutineContext mmap(" << mmap_size
            << ") failed: " << strerror(errno);
@@ -105,6 +151,16 @@ bool RoutineContext::EnsureAllocated(size_t requested_stack_size) {
     has_guard_page = false;
   }
   stack = static_cast<char*>(mmap_base) + page_size;
+  is_prefaulted = false;
+  if (prefault) {
+    // Touch every writable stack page (strictly above the guard page) so
+    // physical frames are faulted in before the coroutine ever resumes.
+    volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(stack);
+    for (size_t off = 0; off < stack_size; off += page_size) {
+      p[off] = 0;
+    }
+    is_prefaulted = true;
+  }
   return true;
 }
 
