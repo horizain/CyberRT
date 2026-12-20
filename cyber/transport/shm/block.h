@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 
 namespace apollo {
 namespace cyber {
@@ -31,7 +32,7 @@ class Block {
   static constexpr uint32_t kMaxTrackedReaders = 64;
 
   Block();
-  virtual ~Block();
+  ~Block();
 
   uint64_t msg_size() const { return msg_size_; }
   void set_msg_size(uint64_t msg_size) { msg_size_ = msg_size; }
@@ -100,6 +101,9 @@ class Block {
   std::atomic<uint64_t> writer_start_time_ticks_ = {0};
   std::atomic<uint64_t> reader_start_time_ticks_[kMaxTrackedReaders];
 };
+
+static_assert(std::is_standard_layout<Block>::value,
+              "Block must be standard-layout (no vptr) for cross-process SHM");
 
 }  // namespace transport
 }  // namespace cyber
