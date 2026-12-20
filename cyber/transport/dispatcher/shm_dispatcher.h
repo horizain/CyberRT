@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 #include "cyber/base/atomic_rw_lock.h"
@@ -87,6 +88,7 @@ class ShmDispatcher : public Dispatcher {
   void OnArenaMessage(uint64_t channel_id,
                       const std::shared_ptr<ReadableBlock>& rb,
                       const MessageInfo& msg_info);
+  void CacheMsgBlockHandler(uint64_t channel_id);
   void ThreadFunc();
   bool Init();
 
@@ -95,6 +97,10 @@ class ShmDispatcher : public Dispatcher {
   std::unordered_map<uint64_t, uint32_t> previous_indexes_;
   std::unordered_map<uint64_t, uint32_t> arena_previous_indexes_;
   AtomicHashMap<uint64_t, ListenerHandlerBasePtr> arena_msg_listeners_;
+  AtomicHashMap<uint64_t, std::shared_ptr<ListenerHandler<ReadableBlock>>>
+      msg_block_handlers_;
+  AtomicHashMap<uint64_t, std::shared_ptr<ListenerHandler<ReadableBlock>>>
+      arena_block_handlers_;
   AtomicRWLock segments_lock_;
   std::shared_ptr<ReadableBlock> reusable_rb_;
   std::thread thread_;
@@ -128,6 +134,9 @@ void ShmDispatcher::AddArenaListener(
            << GlobalData::GetChannelById(channel_id);
     handler.reset(new ListenerHandler<MessageT>());
     arena_msg_listeners_.Set(channel_id, handler);
+    if constexpr (std::is_same_v<MessageT, ReadableBlock>) {
+      arena_block_handlers_.Set(channel_id, handler);
+    }
   }
   handler->Connect(self_attr.id(), listener);
 }
@@ -156,6 +165,9 @@ void ShmDispatcher::AddArenaListener(
            << GlobalData::GetChannelById(channel_id);
     handler.reset(new ListenerHandler<MessageT>());
     arena_msg_listeners_.Set(channel_id, handler);
+    if constexpr (std::is_same_v<MessageT, ReadableBlock>) {
+      arena_block_handlers_.Set(channel_id, handler);
+    }
   }
   handler->Connect(self_attr.id(), listener);
 }
@@ -272,6 +284,7 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
     };
 
     Dispatcher::AddListener<ReadableBlock>(self_attr, listener_adapter);
+    CacheMsgBlockHandler(self_attr.channel_id());
   }
   AddSegment(self_attr);
 }
@@ -389,6 +402,7 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
 
     Dispatcher::AddListener<ReadableBlock>(self_attr, opposite_attr,
                                            listener_adapter);
+    CacheMsgBlockHandler(self_attr.channel_id());
   }
   AddSegment(self_attr);
 }

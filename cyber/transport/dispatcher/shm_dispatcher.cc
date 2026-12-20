@@ -167,10 +167,28 @@ void ShmDispatcher::ReadArenaMessage(const SegmentPtr& segment,
   }
 }
 
+void ShmDispatcher::CacheMsgBlockHandler(uint64_t channel_id) {
+  ListenerHandlerBasePtr* handler_base = nullptr;
+  if (msg_listeners_.Get(channel_id, &handler_base) &&
+      handler_base != nullptr && *handler_base != nullptr) {
+    auto typed =
+        std::dynamic_pointer_cast<ListenerHandler<ReadableBlock>>(*handler_base);
+    if (typed != nullptr) {
+      msg_block_handlers_.Set(channel_id, typed);
+    }
+  }
+}
+
 void ShmDispatcher::OnMessage(uint64_t channel_id,
                               const std::shared_ptr<ReadableBlock>& rb,
                               const MessageInfo& msg_info) {
   if (is_shutdown_.load()) {
+    return;
+  }
+  std::shared_ptr<ListenerHandler<ReadableBlock>>* typed_handler = nullptr;
+  if (msg_block_handlers_.Get(channel_id, &typed_handler) &&
+      typed_handler != nullptr && *typed_handler != nullptr) {
+    (*typed_handler)->Run(rb, msg_info);
     return;
   }
   ListenerHandlerBasePtr* handler_base = nullptr;
@@ -196,6 +214,12 @@ void ShmDispatcher::OnArenaMessage(uint64_t channel_id,
                                    const std::shared_ptr<ReadableBlock>& rb,
                                    const MessageInfo& msg_info) {
   if (is_shutdown_.load()) {
+    return;
+  }
+  std::shared_ptr<ListenerHandler<ReadableBlock>>* typed_handler = nullptr;
+  if (arena_block_handlers_.Get(channel_id, &typed_handler) &&
+      typed_handler != nullptr && *typed_handler != nullptr) {
+    (*typed_handler)->Run(rb, msg_info);
     return;
   }
   ListenerHandlerBasePtr* handler_base = nullptr;
