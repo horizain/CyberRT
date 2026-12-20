@@ -57,7 +57,7 @@ class RosApolloMessageConverter<InputTypes<std::shared_ptr<InType0>>,
 
     apollo_writer_0_ =
         cyber_node_->template CreateWriter<OutType0>(*writer_attrs);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_subscriptions_.push_back(
         std::move(ros_node_->create_subscription<InType0>(
             ros_topic_name_0, 10,
@@ -76,7 +76,7 @@ class RosApolloMessageConverter<InputTypes<std::shared_ptr<InType0>>,
   virtual bool ConvertMsg(InputTypes<std::shared_ptr<InType0>>& input,
                           OutputTypes<std::shared_ptr<OutType0>>& output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0) {
     auto out = std::make_shared<OutType0>();
@@ -128,7 +128,7 @@ class RosApolloMessageConverter<
         cyber_node_->template CreateWriter<OutType0>(*apollo_attrs_[0]);
     apollo_writer_1_ =
         cyber_node_->template CreateWriter<OutType1>(*apollo_attrs_[1]);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_subscriptions_.push_back(
         std::move(ros_node_->create_subscription<InType0>(
             ros_topic_name_0, 10,
@@ -149,7 +149,7 @@ class RosApolloMessageConverter<
                           OutputTypes<std::shared_ptr<OutType0>,
                                       std::shared_ptr<OutType1>>& output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0) {
     auto out_0 = std::make_shared<OutType0>();
@@ -212,7 +212,7 @@ class RosApolloMessageConverter<
         cyber_node_->template CreateWriter<OutType1>(*apollo_attrs_[1]);
     apollo_writer_2_ =
         cyber_node_->template CreateWriter<OutType2>(*apollo_attrs_[2]);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_subscriptions_.push_back(
         std::move(ros_node_->create_subscription<InType0>(
             ros_topic_name_0, 10,
@@ -235,7 +235,7 @@ class RosApolloMessageConverter<
       OutputTypes<std::shared_ptr<OutType0>, std::shared_ptr<OutType1>,
                   std::shared_ptr<OutType2>>& output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0) {
     auto out_0 = std::make_shared<OutType0>();
@@ -309,7 +309,7 @@ class RosApolloMessageConverter<
         cyber_node_->template CreateWriter<OutType2>(*apollo_attrs_[2]);
     apollo_writer_3_ =
         cyber_node_->template CreateWriter<OutType3>(*apollo_attrs_[3]);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_subscriptions_.push_back(
         std::move(ros_node_->create_subscription<InType0>(
             ros_topic_name_0, 10,
@@ -334,7 +334,7 @@ class RosApolloMessageConverter<
                   std::shared_ptr<OutType2>, std::shared_ptr<OutType3>>&
           output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0) {
     auto out_0 = std::make_shared<OutType0>();

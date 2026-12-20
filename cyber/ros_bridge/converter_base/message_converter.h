@@ -58,7 +58,7 @@ class MessageConverter {
     LoadConfig(&converter_conf_);
     cyber_node_ = std::move(
         CreateNode(node_name_ + "_" + converter_conf_.name() + "_apollo"));
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_node_ = std::make_shared<::rclcpp::Node>(
         node_name_ + "_" + converter_conf_.name() + "_ros");
     ros_node_exec_ =
@@ -67,7 +67,7 @@ class MessageConverter {
     return true;
   }
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   void NodeSpin() {
     ros_node_exec_->add_node(std::shared_ptr<rclcpp::Node>(ros_node_));
     ros_node_exec_->spin();
@@ -125,7 +125,7 @@ class MessageConverter {
       apollo_attrs_;
   std::vector<std::shared_ptr<apollo::cyber::ReaderBase>> apollo_readers_;
   std::vector<std::shared_ptr<apollo::cyber::WriterBase>> apollo_writers_;
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   std::vector<std::shared_ptr<::rclcpp::PublisherBase>> ros_publishers_;
   std::vector<std::shared_ptr<::rclcpp::SubscriptionBase>> ros_subscriptions_;
 #if defined(ROS_DISTRO_FOXY) || defined(ROS_DISTRO_GALACTIC)

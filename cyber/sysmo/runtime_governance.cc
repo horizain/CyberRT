@@ -141,6 +141,8 @@ std::vector<service_discovery::TopologyNodeSnapshot> CollectTopologySnapshot() {
     vec->erase(std::unique(vec->begin(), vec->end()), vec->end());
   };
 
+  std::unordered_map<std::string, std::string> backend_cache;
+
   service_discovery::NodeManager::RoleAttrVec nodes;
   topo->node_manager()->GetNodes(&nodes);
   result.reserve(nodes.size());
@@ -186,11 +188,16 @@ std::vector<service_discovery::TopologyNodeSnapshot> CollectTopologySnapshot() {
 
     if (router) {
       auto record_backend = [&](const std::string& name) {
-        if (snap.channel_backends.find(name) == snap.channel_backends.end()) {
-          std::string backend = router->ResolveBackendName(name);
-          if (!backend.empty()) {
-            snap.channel_backends.emplace(name, std::move(backend));
-          }
+        if (snap.channel_backends.find(name) != snap.channel_backends.end()) {
+          return;
+        }
+        auto bit = backend_cache.find(name);
+        if (bit == backend_cache.end()) {
+          bit = backend_cache.emplace(name, router->ResolveBackendName(name))
+                    .first;
+        }
+        if (!bit->second.empty()) {
+          snap.channel_backends.emplace(name, bit->second);
         }
       };
       for (const auto& ch : snap.writers) record_backend(ch);

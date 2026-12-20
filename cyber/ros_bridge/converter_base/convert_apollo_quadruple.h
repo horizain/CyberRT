@@ -78,7 +78,7 @@ class ApolloRosMessageConverter<
     auto apollo_blocker_3 =
         blocker::BlockerManager::Instance()->GetBlocker<InType3>(
             reader_cfg_3.channel_name);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     auto ros_publisher_0 =
         ros_node_->create_publisher<OutType0>(ros_topic_name_0, 10);
     ros_publishers_.push_back(std::move(ros_publisher_0));
@@ -102,7 +102,7 @@ class ApolloRosMessageConverter<
         auto out_container =
             OutputTypes<std::shared_ptr<OutType0>>{std::make_tuple(out)};
         this->ConvertMsg(in_container, out_container);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
         ros_publisher_0->publish(*out);
 #endif
       }
@@ -199,7 +199,7 @@ bool ApolloRosMessageConverter<
       blocker::BlockerManager::Instance()->GetBlocker<InType3>(
           reader_cfg_3.channel_name);
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   auto ros_publisher_0 =
       ros_node_->create_publisher<OutType0>(ros_topic_name_0, 10);
   auto ros_publisher_1 =
@@ -229,7 +229,7 @@ bool ApolloRosMessageConverter<
           OutputTypes<std::shared_ptr<OutType0>, std::shared_ptr<OutType1>>{
               std::make_tuple(out_0, out_1)};
       this->ConvertMsg(in_container, out_container);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
       ros_publisher_0->publish(*out_0);
       ros_publisher_1->publish(*out_1);
 #endif
@@ -315,7 +315,7 @@ bool ApolloRosMessageConverter<
   std::string ros_topic_name_1 = converter_conf_.ros_topic_name_1();
   std::string ros_topic_name_2 = converter_conf_.ros_topic_name_2();
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   auto ros_publisher_0 =
       ros_node_->create_publisher<OutType0>(ros_topic_name_0, 10);
   auto ros_publisher_1 =
@@ -350,7 +350,7 @@ bool ApolloRosMessageConverter<
                       std::shared_ptr<OutType2>>{
               std::make_tuple(out_0, out_1, out_2)};
       this->ConvertMsg(in_container, out_container);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
       ros_publisher_0->publish(*out_0);
       ros_publisher_1->publish(*out_1);
       ros_publisher_2->publish(*out_2);
@@ -440,7 +440,7 @@ bool ApolloRosMessageConverter<
   std::string ros_topic_name_2 = converter_conf_.ros_topic_name_2();
   std::string ros_topic_name_3 = converter_conf_.ros_topic_name_3();
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   auto ros_publisher_0 =
       ros_node_->create_publisher<OutType0>(ros_topic_name_0, 10);
   auto ros_publisher_1 =
@@ -479,7 +479,7 @@ bool ApolloRosMessageConverter<
                       std::shared_ptr<OutType2>, std::shared_ptr<OutType3>>{
               std::make_tuple(out_0, out_1, out_2, out_3)};
       this->ConvertMsg(in_container, out_container);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
       ros_publisher_0->publish(*out_0);
       ros_publisher_1->publish(*out_1);
       ros_publisher_2->publish(*out_2);
