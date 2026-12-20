@@ -51,6 +51,25 @@ def main():
     check("/cyber_futex_notifier_v11_v3", 4, 2)
     check("/cyber_futex_notifier_v11_v4", 3, 2)
 
+    # Incompatible SHM data segment (/dev/shm/cyber_shm_*) must fail closed
+    # without modifying the file.
+    with tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="cyber_shm_preflight_") as df:
+        dpath = Path(df.name)
+        df.write(struct.pack("=Q", 0xDEADBEEFCAFEBABE) + b"\x00" * 512)
+        df.flush()
+        before_data = dpath.read_bytes()
+        env = dict(os.environ, CYBER_FUTEX_NOTIFIER_SHM=name,
+                   CYBER_FUTEX_NOTIFIER_VERSION="4")
+        res = subprocess.run([sys.argv[1], "shm", "check", "--json"],
+                             capture_output=True, text=True, timeout=5, env=env)
+        if res.returncode != 1:
+            raise RuntimeError(f"Expected exit 1 on incompatible data segment: {res}")
+        rep = json.loads(res.stdout)
+        if rep["ok"] or rep["data_segments_checked"] < 1 or not rep["incompatible_data_segments"]:
+            raise RuntimeError(f"Unexpected preflight report: {rep}")
+        if dpath.read_bytes() != before_data:
+            raise RuntimeError("SHM check modified data segment")
+
 
 if __name__ == "__main__":
     main()

@@ -28,6 +28,10 @@ namespace transport {
 
 static_assert(sizeof(State) <= 1024,
               "State exceeds ShmConf::STATE_SIZE (1024 bytes)");
+static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t),
+              "atomic<uint64_t> size must match uint64_t for raw header read");
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+              "atomic<uint32_t> size must match uint32_t for raw header read");
 
 namespace {
 
