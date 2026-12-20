@@ -64,6 +64,7 @@
 #include "cyber/service_discovery/zenoh_topology_beacon.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/shm/futex_notifier.h"
+#include "cyber/transport/shm/state.h"
 
 namespace {
 
@@ -534,15 +535,64 @@ int CheckShm(bool json) {
     if (sibling >= 0 || errno != ENOENT) conflict = other;
     if (sibling >= 0) close(sibling);
   }
+  // Read-only preflight scan of existing POSIX SHM data segments (/dev/shm/cyber_shm_*).
+  using ShmState = apollo::cyber::transport::State;
+  size_t data_segments_checked = 0;
+  std::vector<std::string> incompatible_data_segments;
+  std::error_code ec;
+  const std::filesystem::path shm_dir("/dev/shm");
+  if (std::filesystem::exists(shm_dir, ec) && !ec) {
+    for (const auto& entry : std::filesystem::directory_iterator(shm_dir, ec)) {
+      if (ec) break;
+      const std::string fname = entry.path().filename().string();
+      if (fname.rfind("cyber_shm_", 0) != 0) continue;
+      ++data_segments_checked;
+      const int dfd = open(entry.path().c_str(), O_RDONLY | O_CLOEXEC);
+      if (dfd < 0) {
+        if (errno != ENOENT) {
+          incompatible_data_segments.push_back("/" + fname + " (unreadable)");
+        }
+        continue;
+      }
+      struct stat dst {};
+      alignas(ShmState) char raw_state[sizeof(ShmState)]{};
+      std::string reason;
+      const bool valid =
+          fstat(dfd, &dst) == 0 &&
+          dst.st_size >= static_cast<off_t>(sizeof(ShmState)) &&
+          pread(dfd, raw_state, sizeof(raw_state), 0) ==
+              static_cast<ssize_t>(sizeof(raw_state)) &&
+          ShmState::ValidateRawHeader(raw_state, sizeof(raw_state), &reason);
+      close(dfd);
+      if (!valid) {
+        incompatible_data_segments.push_back(
+            "/" + fname + (reason.empty() ? " (invalid)" : " (" + reason + ")"));
+      }
+    }
+  }
+  std::sort(incompatible_data_segments.begin(), incompatible_data_segments.end());
+
   const bool ok = conflict.empty() &&
+                  incompatible_data_segments.empty() &&
                   (status == "absent" || status == "compatible");
   if (json) {
     std::cout << "{\"name\":" << JsonEscape(name) << ",\"version\":" << version
               << ",\"status\":" << JsonEscape(status)
               << ",\"other_protocol\":" << JsonEscape(conflict)
-              << ",\"ok\":" << (ok ? "true" : "false") << "}\n";
+              << ",\"data_segments_checked\":" << data_segments_checked
+              << ",\"incompatible_data_segments\":[";
+    for (size_t i = 0; i < incompatible_data_segments.size(); ++i) {
+      if (i > 0) std::cout << ",";
+      std::cout << JsonEscape(incompatible_data_segments[i]);
+    }
+    std::cout << "],\"ok\":" << (ok ? "true" : "false") << "}\n";
   } else {
-    std::cout << name << " v" << version << " " << status << "\n";
+    std::cout << name << " v" << version << " " << status
+              << " (data_segments_checked=" << data_segments_checked
+              << ", incompatible=" << incompatible_data_segments.size() << ")\n";
+    for (const auto& bad : incompatible_data_segments) {
+      std::cerr << "Incompatible SHM data segment: " << bad << "\n";
+    }
   }
   if (!conflict.empty()) {
     std::cerr << "Another protocol object may be active or stale: " << conflict

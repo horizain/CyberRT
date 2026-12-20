@@ -297,9 +297,15 @@ bool PosixSegment::OpenOnly() {
 
   State* st = reinterpret_cast<State*>(mapped);
 
-  // Wait briefly for creator to initialize State::ceiling_msg_size_.
-  for (int retry = 0; retry < 100 && st->ceiling_msg_size() == 0; ++retry) {
+  // Wait briefly for creator to publish State::magic_ (release store).
+  for (int retry = 0; retry < 100 && st->magic() == 0; ++retry) {
     std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
+  std::string layout_err;
+  if (!st->ValidateLayout(&layout_err)) {
+    AERROR << "shm layout incompatible for " << shm_name_ << ": " << layout_err
+           << ". Clean stale /dev/shm/cyber_shm_* segments before restarting.";
+    return false;
   }
   const uint64_t ceiling = st->ceiling_msg_size();
   if (ceiling == 0 || ceiling > ShmConf::MaxMessageSize()) {

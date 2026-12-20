@@ -18,9 +18,10 @@
 #define CYBER_TRANSPORT_SHM_STATE_H_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <string>
+#include <type_traits>
 
 namespace apollo {
 namespace cyber {
@@ -28,8 +29,29 @@ namespace transport {
 
 class State {
  public:
+  static constexpr uint64_t kShmStateMagic = 0x4359425253484D32ULL;  // CYBRSHM2
+  static constexpr uint32_t kShmLayoutVersion = 2;
+
   explicit State(const uint64_t& ceiling_msg_size);
-  virtual ~State();
+  ~State();
+
+  uint64_t magic() const { return magic_.load(std::memory_order_acquire); }
+  uint32_t layout_version() const {
+    return layout_version_.load(std::memory_order_acquire);
+  }
+  uint32_t state_size() const {
+    return state_size_.load(std::memory_order_acquire);
+  }
+  uint32_t block_size() const {
+    return block_size_.load(std::memory_order_acquire);
+  }
+  uint32_t arena_block_num() const {
+    return arena_block_num_.load(std::memory_order_acquire);
+  }
+
+  bool ValidateLayout(std::string* reason = nullptr) const;
+  static bool ValidateRawHeader(const void* data, size_t size,
+                                std::string* reason = nullptr);
 
   // Atomically decrements reference_count_ (clamped at 0) and returns the
   // exact post-decrement count to eliminate TOCTOU races on segment removal.
@@ -71,12 +93,24 @@ class State {
   }
 
  private:
+  // ABI / layout header placed at offset 0 for cross-process / rolling-upgrade
+  // validation. magic_ is published last with release semantics so OpenOnly()
+  // readers waiting on magic() observe all layout fields and ceiling_msg_size_.
+  std::atomic<uint64_t> magic_ = {0};
+  std::atomic<uint32_t> layout_version_ = {0};
+  std::atomic<uint32_t> state_size_ = {0};
+  std::atomic<uint32_t> block_size_ = {0};
+  std::atomic<uint32_t> arena_block_num_ = {0};
+
   std::atomic<bool> need_remap_ = {false};
   std::atomic<uint32_t> seq_ = {0};
   std::atomic<uint32_t> arena_seq_ = {0};
   std::atomic<uint32_t> reference_count_ = {0};
-  std::atomic<uint64_t> ceiling_msg_size_;
+  std::atomic<uint64_t> ceiling_msg_size_ = {0};
 };
+
+static_assert(std::is_standard_layout<State>::value,
+              "State must be standard-layout (no vptr) for cross-process SHM");
 
 }  // namespace transport
 }  // namespace cyber

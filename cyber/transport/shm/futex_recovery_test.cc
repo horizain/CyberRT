@@ -382,6 +382,41 @@ TEST(PosixSegmentTest, OpenOrCreateAndOpenOnlyRoundTrip) {
   reader.ReleaseReadBlock(rb);
 }
 
+TEST(PosixSegmentTest, RejectsIncompatibleLayoutHeaderOnOpenOnly) {
+  static_assert(std::is_standard_layout<State>::value,
+                "State must be standard-layout");
+  static_assert(std::is_standard_layout<Block>::value,
+                "Block must be standard-layout");
+
+  const uint64_t ch_id = 910000ULL + static_cast<uint64_t>(getpid());
+  ScopedShmUnlink cleanup(ch_id);
+  PosixSegment writer(ch_id);
+  WritableBlock wb;
+  ASSERT_TRUE(writer.AcquireBlockToWrite(256, &wb));
+  writer.ReleaseWrittenBlock(wb);
+
+  const std::string shm_name = "/cyber_shm_" + std::to_string(ch_id);
+  const int fd = shm_open(shm_name.c_str(), O_RDWR, 0);
+  ASSERT_GE(fd, 0);
+  alignas(State) char raw_state[sizeof(State)]{};
+  ASSERT_EQ(pread(fd, raw_state, sizeof(raw_state), 0),
+            static_cast<ssize_t>(sizeof(raw_state)));
+  std::string reason;
+  EXPECT_TRUE(State::ValidateRawHeader(raw_state, sizeof(raw_state), &reason))
+      << reason;
+
+  // Corrupt the magic header to simulate a stale/incompatible SHM layout.
+  uint64_t bad_magic = 0xDEADBEEFCAFEBABEULL;
+  ASSERT_EQ(pwrite(fd, &bad_magic, sizeof(bad_magic), 0),
+            static_cast<ssize_t>(sizeof(bad_magic)));
+  close(fd);
+
+  PosixSegment reader(ch_id);
+  ReadableBlock rb;
+  rb.index = 0;
+  EXPECT_FALSE(reader.AcquireBlockToRead(&rb));
+}
+
 TEST(BlockRecoveryTest, RecoverReadLockAfterReaderSigkillAndZombie) {
   void* mem = mmap(nullptr, sizeof(Block), PROT_READ | PROT_WRITE,
                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
