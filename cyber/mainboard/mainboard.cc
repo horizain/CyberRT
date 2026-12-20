@@ -26,6 +26,7 @@
 #include "cyber/mainboard/module_argument.h"
 #include "cyber/mainboard/module_controller.h"
 #include "cyber/state.h"
+#include "cyber/sysmo/runtime_governance.h"
 
 #if defined(CYBER_ENABLE_GPERFTOOLS) && __has_include("gperftools/profiler.h")
 #define CYBER_HAS_GPERFTOOLS 1
@@ -99,6 +100,7 @@ int main(int argc, char** argv) {
     AERROR << "module start error.";
     return -1;
   }
+  apollo::cyber::sysmo::RuntimeGovernance::Instance()->NotifyRuntimeReady();
 
 #if CYBER_HAS_GPERFTOOLS
   if (module_args.GetEnableCpuprofile()) {
@@ -119,7 +121,9 @@ int main(int argc, char** argv) {
   }
 #endif
 
+  apollo::cyber::sysmo::RuntimeGovernance::Instance()->NotifyRuntimeStopping();
   controller.Clear();
+  apollo::cyber::sysmo::RuntimeGovernance::Instance()->Stop();
   AINFO << "exit mainboard.";
 
   return 0;

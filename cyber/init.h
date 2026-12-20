@@ -17,6 +17,7 @@
 #ifndef CYBER_INIT_H_
 #define CYBER_INIT_H_
 
+#include <cstdint>
 #include <string>
 
 #include "cyber/common/log.h"
@@ -33,6 +34,10 @@ void OnShutdown(int sig);
 // and optionally pre-faults the calling thread's stack to prevent runtime page
 // faults. Gracefully warns and returns false when lacking CAP_IPC_LOCK.
 bool LockProcessMemory(bool prefault_stack = true);
+
+// Thread-safe monotonic counters from the process AsyncLogger.
+uint64_t GetAsyncLoggerDropCount() noexcept;
+uint64_t GetAsyncLoggerFlushCount() noexcept;
 
 }  // namespace cyber
 }  // namespace apollo

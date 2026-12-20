@@ -103,6 +103,11 @@ int CurrentTid() noexcept {
 
 std::atomic<size_t> g_worker_count{0};
 
+DeliveryStats& GlobalDeliveryStats() noexcept {
+  static DeliveryStats* stats = new DeliveryStats();
+  return *stats;
+}
+
 struct IngressScope {
   int64_t saved;
 
@@ -375,6 +380,11 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
   }
 
   void IncField(std::atomic<uint64_t> DeliveryStats::* field) noexcept {
+    if (field != &DeliveryStats::raw_handoffs &&
+        field != &DeliveryStats::raw_buffer_reuses &&
+        field != &DeliveryStats::raw_payload_allocations) {
+      (GlobalDeliveryStats().*field).fetch_add(1, std::memory_order_relaxed);
+    }
     if (stats) {
       (stats.get()->*field).fetch_add(1, std::memory_order_relaxed);
     }
@@ -904,6 +914,8 @@ bool SubscriptionDelivery::State::EnqueueReady(
     std::lock_guard<std::mutex> lk(mtx);
     scheduled = false;
     if (!queue.empty()) {
+      GlobalDeliveryStats().cancelled.fetch_add(queue.size(),
+                                                std::memory_order_relaxed);
       if (stats) {
         stats->cancelled.fetch_add(queue.size(), std::memory_order_relaxed);
       }
@@ -985,6 +997,21 @@ void SubscriptionDelivery::MarkParsed() noexcept {
 
 size_t SubscriptionDelivery::WorkerCount() noexcept {
   return g_worker_count.load(std::memory_order_acquire);
+}
+
+DeliveryStatsSnapshot SubscriptionDelivery::GlobalStatsSnapshot() noexcept {
+  const DeliveryStats& g = GlobalDeliveryStats();
+  DeliveryStatsSnapshot snap;
+  snap.received = g.received.load(std::memory_order_relaxed);
+  snap.delivered = g.delivered.load(std::memory_order_relaxed);
+  snap.overflow = g.overflow.load(std::memory_order_relaxed);
+  snap.expired = g.expired.load(std::memory_order_relaxed);
+  snap.dag_expired = g.dag_expired.load(std::memory_order_relaxed);
+  snap.invalid_time = g.invalid_time.load(std::memory_order_relaxed);
+  snap.oversize = g.oversize.load(std::memory_order_relaxed);
+  snap.cancelled = g.cancelled.load(std::memory_order_relaxed);
+  snap.exceptions = g.exceptions.load(std::memory_order_relaxed);
+  return snap;
 }
 
 void SubscriptionDelivery::Submit(const void* data, size_t size,
@@ -1186,6 +1213,8 @@ void SubscriptionDelivery::State::Stop() {
     s.accepting = false;
     s.accepting_fast.store(false, std::memory_order_release);
     if (!s.queue.empty()) {
+      GlobalDeliveryStats().cancelled.fetch_add(s.queue.size(),
+                                                std::memory_order_relaxed);
       if (s.stats) {
         s.stats->cancelled.fetch_add(s.queue.size(),
                                      std::memory_order_relaxed);

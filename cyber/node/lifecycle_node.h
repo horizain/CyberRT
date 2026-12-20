@@ -40,6 +40,9 @@
 namespace apollo {
 namespace cyber {
 
+std::unique_ptr<Node> CreateNode(const std::string& node_name,
+                                 const std::string& name_space);
+
 // Deterministic Managed Lifecycle states (ROS 2 / AUTOSAR-inspired, zero DDS).
 enum class LifecycleState : uint8_t {
   kUnconfigured = 1,
@@ -372,7 +375,7 @@ class LifecycleNode {
       transport::TransportBackendPtr control_backend = nullptr,
       bool auto_start_control_plane = true)
       : node_name_(node_name),
-        node_(CreateNode(node_name)),
+        node_(CreateNode(node_name, "")),
         gate_(std::make_shared<LifecycleGate>()),
         rpc_gate_(std::make_shared<RpcControlBlock>()),
         control_backend_(std::move(control_backend)) {

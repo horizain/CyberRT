@@ -50,6 +50,8 @@
 #include "cyber/scheduler/scheduler.h"
 #include "cyber/service_discovery/topology_manager.h"
 #include "cyber/statistics/statistics.h"
+#include "cyber/component/timer_component.h"
+#include "cyber/sysmo/runtime_governance.h"
 #include "cyber/sysmo/sysmo.h"
 #include "cyber/task/task.h"
 #include "cyber/time/clock.h"
@@ -161,6 +163,10 @@ void PrefaultCurrentThreadStack(size_t requested_bytes) {
 
 logger::AsyncLogger* async_logger = nullptr;
 google::base::Logger* prev_glog_logger = nullptr;
+std::mutex g_async_logger_metrics_mtx;
+const logger::AsyncLogger* g_metrics_async_logger = nullptr;
+uint64_t g_retired_logger_drops = 0;
+uint64_t g_retired_logger_flushes = 0;
 
 void InitLogger(const char* binary_name) {
   const char* slash = strrchr(binary_name, '/');
@@ -179,6 +185,10 @@ void InitLogger(const char* binary_name) {
   // Init async logger
   prev_glog_logger = google::base::GetLogger(FLAGS_minloglevel);
   async_logger = new ::apollo::cyber::logger::AsyncLogger(prev_glog_logger);
+  {
+    std::lock_guard<std::mutex> lk(g_async_logger_metrics_mtx);
+    g_metrics_async_logger = async_logger;
+  }
   google::base::SetLogger(FLAGS_minloglevel, async_logger);
   async_logger->Start();
 }
@@ -191,6 +201,12 @@ void StopLogger() {
   if (prev_glog_logger != nullptr) {
     google::base::SetLogger(FLAGS_minloglevel, prev_glog_logger);
     prev_glog_logger = nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_async_logger_metrics_mtx);
+    g_retired_logger_drops += async_logger->drop_count();
+    g_retired_logger_flushes += async_logger->flush_count();
+    g_metrics_async_logger = nullptr;
   }
   delete async_logger;
   async_logger = nullptr;
@@ -320,6 +336,14 @@ bool Init(const char* binary_name, const std::string& dag_info) {
   google::SetCommandLineOption("bvar_dump", "true");
 #endif
 
+  // Start opt-in V11 governance subsystems (MetricsExporter, V11Watchdog,
+  // HeartbeatEmitter, LifecycleNode) when enabled via CYBER_* env vars.
+  const std::string gov_node_hint =
+      !dag_info.empty() ? dag_info
+                        : (binary_name != nullptr ? std::string(binary_name)
+                                                  : std::string());
+  sysmo::RuntimeGovernance::Instance()->StartFromEnv(gov_node_hint);
+
   // Lock memory after core runtime subsystems are initialized so tight
   // RLIMIT_MEMLOCK environments do not fail mid-Init().
   if (IsTruthyEnv("CYBER_RT_MLOCKALL")) {
@@ -338,6 +362,8 @@ static void ClearImpl(bool process_exit) {
   if (GetState() == STATE_SHUTDOWN || GetState() == STATE_UNINITIALIZED) {
     return;
   }
+  sysmo::RuntimeGovernance::Instance()->Stop();
+  TimerComponent::ShutdownRtTimerBackend();
   SysMo::CleanUp();
   TaskManager::CleanUp();
   TimingWheel::CleanUp();
@@ -366,6 +392,19 @@ static void ClearImpl(bool process_exit) {
 #endif
   StopLogger();
   SetState(STATE_SHUTDOWN);
+}
+
+uint64_t GetAsyncLoggerDropCount() noexcept {
+  std::lock_guard<std::mutex> lk(g_async_logger_metrics_mtx);
+  return g_retired_logger_drops +
+         (g_metrics_async_logger ? g_metrics_async_logger->drop_count() : 0ULL);
+}
+
+uint64_t GetAsyncLoggerFlushCount() noexcept {
+  std::lock_guard<std::mutex> lk(g_async_logger_metrics_mtx);
+  return g_retired_logger_flushes +
+         (g_metrics_async_logger ? g_metrics_async_logger->flush_count()
+                                 : 0ULL);
 }
 
 }  // namespace cyber
