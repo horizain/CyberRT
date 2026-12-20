@@ -33,7 +33,7 @@ class RosApolloMessageConverter<
     InputTypes<std::shared_ptr<InType0>, std::shared_ptr<InType1>>,
     OutputTypes<std::shared_ptr<OutType0>>> : public MessageConverter {
  private:
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   typedef message_filters::sync_policies::ApproximateTime<InType0, InType1>
       approximate_sync_policy;
   std::shared_ptr<message_filters::Synchronizer<approximate_sync_policy>>
@@ -63,7 +63,7 @@ class RosApolloMessageConverter<
 
     apollo_writer_0_ =
         cyber_node_->template CreateWriter<OutType0>(*writer_attrs);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_msg_subs_.push_back(
         std::move(std::make_shared<message_filters::Subscriber<InType0>>(
             ros_node_, ros_topic_name_0)));
@@ -94,7 +94,7 @@ class RosApolloMessageConverter<
       InputTypes<std::shared_ptr<InType0>, std::shared_ptr<InType1>>& input,
       OutputTypes<std::shared_ptr<OutType0>>& output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0,
                      std::shared_ptr<InType1> ros_msg1) {
@@ -121,7 +121,7 @@ class RosApolloMessageConverter<
     OutputTypes<std::shared_ptr<OutType0>, std::shared_ptr<OutType1>>>
     : public MessageConverter {
  private:
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   typedef message_filters::sync_policies::ApproximateTime<InType0, InType1>
       approximate_sync_policy;
   std::shared_ptr<message_filters::Synchronizer<approximate_sync_policy>>
@@ -158,7 +158,7 @@ class RosApolloMessageConverter<
         cyber_node_->template CreateWriter<OutType0>(*apollo_attrs_[0]);
     apollo_writer_1_ =
         cyber_node_->template CreateWriter<OutType1>(*apollo_attrs_[1]);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_msg_subs_.push_back(
         std::move(std::make_shared<message_filters::Subscriber<InType0>>(
             ros_node_, ros_topic_name_0)));
@@ -191,7 +191,7 @@ class RosApolloMessageConverter<
       OutputTypes<std::shared_ptr<OutType0>, std::shared_ptr<OutType1>>&
           output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0,
                      std::shared_ptr<InType1> ros_msg1) {
@@ -221,7 +221,7 @@ class RosApolloMessageConverter<
     OutputTypes<std::shared_ptr<OutType0>, std::shared_ptr<OutType1>,
                 std::shared_ptr<OutType2>>> : public MessageConverter {
  private:
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   typedef message_filters::sync_policies::ApproximateTime<InType0, InType1>
       approximate_sync_policy;
   std::shared_ptr<message_filters::Synchronizer<approximate_sync_policy>>
@@ -265,7 +265,7 @@ class RosApolloMessageConverter<
         cyber_node_->template CreateWriter<OutType1>(*apollo_attrs_[1]);
     apollo_writer_2_ =
         cyber_node_->template CreateWriter<OutType2>(*apollo_attrs_[2]);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_msg_subs_.push_back(
         std::move(std::make_shared<message_filters::Subscriber<InType0>>(
             ros_node_, ros_topic_name_0)));
@@ -298,7 +298,7 @@ class RosApolloMessageConverter<
       OutputTypes<std::shared_ptr<OutType0>, std::shared_ptr<OutType1>,
                   std::shared_ptr<OutType2>>& output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0,
                      std::shared_ptr<InType1> ros_msg1) {
@@ -332,7 +332,7 @@ class RosApolloMessageConverter<
                 std::shared_ptr<OutType2>, std::shared_ptr<OutType3>>>
     : public MessageConverter {
  private:
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   typedef message_filters::sync_policies::ApproximateTime<InType0, InType1>
       approximate_sync_policy;
   std::shared_ptr<message_filters::Synchronizer<approximate_sync_policy>>
@@ -383,7 +383,7 @@ class RosApolloMessageConverter<
         cyber_node_->template CreateWriter<OutType2>(*apollo_attrs_[2]);
     apollo_writer_3_ =
         cyber_node_->template CreateWriter<OutType3>(*apollo_attrs_[3]);
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
     ros_msg_subs_.push_back(
         std::move(std::make_shared<message_filters::Subscriber<InType0>>(
             ros_node_, ros_topic_name_0)));
@@ -418,7 +418,7 @@ class RosApolloMessageConverter<
                   std::shared_ptr<OutType2>, std::shared_ptr<OutType3>>&
           output) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(std::shared_ptr<InType0> ros_msg0,
                      std::shared_ptr<InType1> ros_msg1) {

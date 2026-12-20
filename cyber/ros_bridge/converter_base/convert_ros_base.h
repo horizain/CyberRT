@@ -48,7 +48,7 @@ class RosApolloMessageConverter : public MessageConverter {
       std::shared_ptr<M0>& apollo_msg0, std::shared_ptr<M1>& apollo_msg1,
       std::shared_ptr<M2>& apollo_msg2, std::shared_ptr<M3>& apollo_msg3) = 0;
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
  private:
   void TopicCallback(const std::shared_ptr<R0>& ros_msg0,
                      const std::shared_ptr<R1>& ros_msg1,
