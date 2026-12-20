@@ -1,0 +1,8 @@
+# ThreadSanitizer suppressions for CyberRT V11 CI (ubuntu-24.04).
+# Keep entries minimal and scoped strictly to uninstrumented system libraries.
+
+# Uninstrumented system libglog (libglog.so.1 on Ubuntu 24.04) calls glibc
+# timezone/strdup/free inside LogMessageTime::CalcGmtOffset() without TSan
+# annotations, producing identical false-positive races across multi-threaded
+# tests and spawned cyber_v11_ctl subprocesses.
+race:google::LogMessageTime::CalcGmtOffset
