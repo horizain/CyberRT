@@ -348,3 +348,75 @@ jobs:
             tail -n 20 /tmp/asan_ctest.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  build-tsan:
+    name: Build TSan (Edge Zero-DDS) + Concurrency Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update --fix-missing
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache \
+            libprotobuf-dev protobuf-compiler libprotoc-dev \
+            libgoogle-glog-dev libgflags-dev nlohmann-json3-dev \
+            uuid-dev libeigen3-dev libgtest-dev libgmock-dev \
+            libncurses-dev libtinyxml2-dev libzstd-dev liblz4-dev
+
+      - name: Configure & Build (TSan Core Concurrency Suite)
+        run: |
+          cmake -G Ninja -S . -B build/tsan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-O1 -g1 -fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
+            -DCYBER_ENABLE_DDS=OFF \
+            -DCYBER_ENABLE_ZENOH=ON \
+            -DCYBER_ENABLE_ICEORYX2=ON \
+            -DCYBER_BUILD_TESTS=ON \
+            -DCYBER_BUILD_TOOLS=OFF \
+            -DCYBER_BUILD_EXAMPLES=OFF \
+            -DCYBER_BUILD_BENCHMARK=OFF \
+            -DCYBER_BUNDLE_CHRONY=OFF
+          cmake --build build/tsan -j$(nproc) --target \
+            cyber cyber_transport_zenoh cyber_transport_iceoryx2 \
+            cyber_transport_backend_test \
+            cyber_transport_loaned_message_test \
+            cyber_subscription_delivery_test \
+            cyber_dedicated_delivery_test \
+            cyber_reader_delivery_test \
+            cyber_async_logger_test \
+            cyber_timer_rt_test \
+            cyber_coro_executor_test \
+            cyber_data_dispatcher_test \
+            cyber_scheduler_classic_test \
+            cyber_scheduler_choreo_test \
+            cyber_scheduler_rt_test \
+            cyber_v11_lifecycle_watchdog_test \
+            cyber_v11_metrics_exporter_test \
+            cyber_v11_runtime_governance_test \
+            cyber_v11_ctl \
+            cyber_v11_ctl_test \
+            cyber_v11_security_test \
+            cyber_v11_qos_test \
+            cyber_node_hybrid_routing_test
+
+      - name: Run Concurrency Tests under TSan
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:history_size=4:detect_deadlocks=1"
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          ctest --test-dir build/tsan --output-on-failure --timeout 240 \
+            -R "^(cyber_transport_backend_test|cyber_transport_loaned_message_test|cyber_subscription_delivery_test|cyber_dedicated_delivery_test|cyber_reader_delivery_test|cyber_async_logger_test|cyber_timer_rt_test|cyber_coro_executor_test|cyber_data_dispatcher_test|cyber_scheduler_classic_test|cyber_scheduler_choreo_test|cyber_scheduler_rt_test|cyber_v11_lifecycle_watchdog_test|cyber_v11_metrics_exporter_test|cyber_v11_runtime_governance_test|cyber_v11_ctl_test|cyber_v11_security_test|cyber_v11_qos_test|cyber_node_hybrid_routing_test)$" \
+            | tee /tmp/tsan_ctest.log
+          {
+            echo "## TSan 线程安全与数据竞争门禁"
+            echo '```text'
+            tail -n 20 /tmp/tsan_ctest.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
