@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -149,8 +150,9 @@ class RtTimerGroup {
   // Registers a new timer (safe before or after Start()). Returns 0 on failure.
   TimerId AddTimer(uint64_t period_us, std::function<void()> callback,
                    bool oneshot = false);
-  // Safe from external threads and callbacks. A callback already claimed
-  // by the worker may still run. Stop waits for such callbacks externally.
+  // Safe from external threads and callbacks. When called from an external
+  // thread, waits for any already-claimed callback for `id` to finish before
+  // returning (never deadlocks if called from within the callback itself).
   bool RemoveTimer(TimerId id);
 
   // Same restart and callback Stop contract as RtTimer. A throwing callback
@@ -185,6 +187,9 @@ class RtTimerGroup {
   int wake_fd_ = -1;
   std::atomic<uint64_t> next_id_{1};
   mutable std::mutex mtx_;
+  std::condition_variable callback_done_cv_;
+  TimerId in_flight_id_ = kInvalidTimerId;
+  std::thread::id worker_tid_{};
   std::unordered_map<TimerId, std::shared_ptr<TimerEntry>> entries_;
   timer_internal::Worker worker_;
 };

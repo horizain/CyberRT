@@ -390,6 +390,48 @@ TEST(V11MetricsExporterTest, HttpStrictValidationReentrancyAndErrorCodes) {
   EXPECT_EQ(exporter.bound_port(), 0);
 }
 
+TEST(V11MetricsExporterTest, SlowClientDoesNotBlockConcurrentHealthz) {
+  V11MetricsExporter exporter;
+  MetricsExporterConfig cfg;
+  cfg.bind_address = "127.0.0.1";
+  cfg.port = 0;
+  cfg.read_timeout_ms = 2000;
+  std::string err;
+  ASSERT_TRUE(exporter.Start(cfg, &err)) << err;
+  const uint16_t port = exporter.bound_port();
+  ASSERT_GT(port, 0);
+
+  // Open a slow client that sends only a partial HTTP request and stalls.
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } slow{::socket(AF_INET, SOCK_STREAM, 0)};
+  ASSERT_GE(slow.fd, 0);
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  ASSERT_EQ(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1);
+  ASSERT_EQ(::connect(slow.fd, reinterpret_cast<struct sockaddr*>(&addr),
+                      sizeof(addr)),
+            0);
+  const char partial[] = "GET /metrics HTTP/1.1\r\n";
+  ASSERT_GT(::send(slow.fd, partial, sizeof(partial) - 1, MSG_NOSIGNAL), 0);
+
+  // While slow.fd is stalling, /healthz on a second connection must return fast.
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto health =
+      SendRawHttp(port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  EXPECT_EQ(health.status_code, 200);
+  EXPECT_LT(elapsed_ms, static_cast<int64_t>(cfg.read_timeout_ms / 2));
+
+  exporter.Stop();
+}
+
 }  // namespace
 }  // namespace statistics
 }  // namespace cyber

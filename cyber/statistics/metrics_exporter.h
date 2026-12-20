@@ -67,6 +67,15 @@ struct ScopedFd {
   }
   ScopedFd(const ScopedFd&) = delete;
   ScopedFd& operator=(const ScopedFd&) = delete;
+  ScopedFd(ScopedFd&& other) noexcept : fd(other.fd) { other.fd = -1; }
+  ScopedFd& operator=(ScopedFd&& other) noexcept {
+    if (this != &other) {
+      if (fd >= 0) ::close(fd);
+      fd = other.fd;
+      other.fd = -1;
+    }
+    return *this;
+  }
   int release() {
     const int old = fd;
     fd = -1;
@@ -794,51 +803,241 @@ class V11MetricsExporter {
     if (block.back() != '\n') (*oss) << "\n";
   }
 
-  static void DrainAndShutdown(int cfd) {
-    (void)::shutdown(cfd, SHUT_WR);
-    char drain[512];
-    const uint64_t deadline = exporter_detail::NowMonoMs() + 50;
+  struct ClientConn {
+    enum class State { kReading, kWriting, kDraining };
+    exporter_detail::ScopedFd fd_guard;
+    State state = State::kReading;
+    std::string req;
+    std::string resp;
+    std::size_t sent = 0;
     std::size_t drained = 0;
-    while (drained < 16384 && exporter_detail::NowMonoMs() < deadline) {
-      struct pollfd pfd {cfd, POLLIN, 0};
-      const int rc = ::poll(&pfd, 1, 10);
-      if (rc <= 0) break;
-      const ssize_t n = ::recv(cfd, drain, sizeof(drain), 0);
-      if (n <= 0) break;
-      drained += static_cast<std::size_t>(n);
+    bool drain_after_write = false;
+    uint64_t deadline_ms = 0;
+  };
+
+  static constexpr std::size_t kMaxConcurrentClients = 16;
+
+  void TransitionToWrite(ClientConn* c, std::string wire,
+                         bool drain_after_write = false) {
+    c->resp = std::move(wire);
+    c->sent = 0;
+    c->drain_after_write = drain_after_write;
+    c->state = ClientConn::State::kWriting;
+    c->deadline_ms = exporter_detail::NowMonoMs() + cfg_.write_timeout_ms;
+  }
+
+  // Returns true if the client should remain open, false if it should be closed.
+  bool TryFlushWrite(ClientConn* c) {
+    while (c->sent < c->resp.size()) {
+      const ssize_t n = ::send(c->fd_guard.fd, c->resp.data() + c->sent,
+                               c->resp.size() - c->sent, MSG_NOSIGNAL);
+      if (n > 0) {
+        c->sent += static_cast<std::size_t>(n);
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return true;
+      }
+      return false;
     }
+    if (c->drain_after_write) {
+      (void)::shutdown(c->fd_guard.fd, SHUT_WR);
+      c->state = ClientConn::State::kDraining;
+      c->deadline_ms = exporter_detail::NowMonoMs() + 50;
+      return true;
+    }
+    return false;
   }
 
   void ServeLoop() {
-    while (!stop_requested_.load(std::memory_order_acquire)) {
-      struct pollfd pfds[2];
-      pfds[0].fd = listen_fd_;
-      pfds[0].events = POLLIN;
-      pfds[0].revents = 0;
-      pfds[1].fd = wake_rfd_;
-      pfds[1].events = POLLIN;
-      pfds[1].revents = 0;
+    std::vector<ClientConn> clients;
+    clients.reserve(kMaxConcurrentClients);
+    std::vector<pollfd> pfds;
+    pfds.reserve(2 + kMaxConcurrentClients);
 
-      const int rc = ::poll(pfds, 2, 250);
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+      pfds.clear();
+      // Index 0 is always wake_rfd_.
+      pfds.push_back(pollfd{wake_rfd_, POLLIN, 0});
+      const bool watch_listen = (clients.size() < kMaxConcurrentClients);
+      const std::size_t listen_idx = watch_listen ? pfds.size() : SIZE_MAX;
+      if (watch_listen) {
+        pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+      }
+      const std::size_t client_base = pfds.size();
+      const uint64_t now_before = exporter_detail::NowMonoMs();
+      int timeout_ms = 250;
+      for (const auto& c : clients) {
+        short ev = (c.state == ClientConn::State::kWriting) ? POLLOUT : POLLIN;
+        pfds.push_back(pollfd{c.fd_guard.fd, ev, 0});
+        if (now_before >= c.deadline_ms) {
+          timeout_ms = 0;
+        } else {
+          const int rem = static_cast<int>(
+              std::min<uint64_t>(c.deadline_ms - now_before, 250ULL));
+          if (rem < timeout_ms) timeout_ms = rem;
+        }
+      }
+
+      const int rc = ::poll(pfds.data(), pfds.size(), timeout_ms);
       if (rc < 0) {
         if (errno == EINTR) continue;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         continue;
       }
-      if (rc == 0) continue;
 
-      if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
-          (pfds[1].revents & (POLLERR | POLLNVAL))) {
+      if (pfds[0].revents & (POLLERR | POLLNVAL)) {
         break;
       }
-      if (pfds[1].revents & POLLIN) {
+      if (pfds[0].revents & POLLIN) {
         uint8_t drain[32];
         while (::read(wake_rfd_, drain, sizeof(drain)) > 0) {
         }
         if (stop_requested_.load(std::memory_order_acquire)) break;
       }
-      if (pfds[0].revents & POLLIN) {
-        while (!stop_requested_.load(std::memory_order_acquire)) {
+
+      if (watch_listen &&
+          (pfds[listen_idx].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        break;
+      }
+
+      // Advance existing client connections first so completed ones free slots.
+      const uint64_t now_ms = exporter_detail::NowMonoMs();
+      std::size_t idx = 0;
+      while (idx < clients.size()) {
+        auto& c = clients[idx];
+        const short revents = pfds[client_base + idx].revents;
+        bool keep = true;
+
+        if (c.state == ClientConn::State::kReading) {
+          if (revents & (POLLERR | POLLNVAL)) {
+            errors_total_.fetch_add(1, std::memory_order_release);
+            keep = false;
+          } else if (revents & (POLLIN | POLLHUP)) {
+            char buf[1024];
+            bool done_reading = false;
+            bool got_any_bytes = false;
+            while (!done_reading) {
+              const ssize_t n = ::recv(c.fd_guard.fd, buf, sizeof(buf), 0);
+              if (n > 0) {
+                got_any_bytes = true;
+                if (c.req.size() + static_cast<std::size_t>(n) >
+                    cfg_.max_request_bytes) {
+                  TransitionToWrite(
+                      &c,
+                      BuildHttpWireResponse(413,
+                                            "application/json; charset=utf-8",
+                                            "{\"error\":\"request_too_large\"}\n",
+                                            false),
+                      /*drain_after_write=*/true);
+                  keep = TryFlushWrite(&c);
+                  done_reading = true;
+                } else {
+                  c.req.append(buf, static_cast<std::size_t>(n));
+                  if (c.req.find("\r\n\r\n") != std::string::npos) {
+                    TransitionToWrite(&c, BuildResponseForRequest(c.req));
+                    keep = TryFlushWrite(&c);
+                    done_reading = true;
+                  }
+                }
+              } else if (n == 0) {
+                if (!c.req.empty()) {
+                  TransitionToWrite(
+                      &c, BuildHttpWireResponse(
+                              400, "application/json; charset=utf-8",
+                              "{\"error\":\"truncated_request\"}\n", false));
+                  keep = TryFlushWrite(&c);
+                } else {
+                  errors_total_.fetch_add(1, std::memory_order_release);
+                  keep = false;
+                }
+                done_reading = true;
+              } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                  if ((revents & POLLHUP) && !got_any_bytes) {
+                    if (!c.req.empty()) {
+                      TransitionToWrite(
+                          &c, BuildHttpWireResponse(
+                                  400, "application/json; charset=utf-8",
+                                  "{\"error\":\"truncated_request\"}\n",
+                                  false));
+                      keep = TryFlushWrite(&c);
+                    } else {
+                      errors_total_.fetch_add(1, std::memory_order_release);
+                      keep = false;
+                    }
+                  }
+                  done_reading = true;
+                } else {
+                  errors_total_.fetch_add(1, std::memory_order_release);
+                  keep = false;
+                  done_reading = true;
+                }
+              }
+            }
+          }
+          if (keep && c.state == ClientConn::State::kReading &&
+              now_ms >= c.deadline_ms) {
+            TransitionToWrite(
+                &c, BuildHttpWireResponse(408,
+                                          "application/json; charset=utf-8",
+                                          "{\"error\":\"request_timeout\"}\n",
+                                          false));
+            keep = TryFlushWrite(&c);
+          }
+        } else if (c.state == ClientConn::State::kWriting) {
+          if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            keep = false;
+          } else if (revents & POLLOUT) {
+            keep = TryFlushWrite(&c);
+          }
+          if (keep && c.state == ClientConn::State::kWriting &&
+              now_ms >= c.deadline_ms) {
+            keep = false;
+          }
+        } else {
+          // kDraining
+          if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            keep = false;
+          } else if (revents & POLLIN) {
+            char drain_buf[512];
+            while (c.drained < 16384) {
+              const ssize_t n =
+                  ::recv(c.fd_guard.fd, drain_buf, sizeof(drain_buf), 0);
+              if (n > 0) {
+                c.drained += static_cast<std::size_t>(n);
+              } else if (n == 0) {
+                keep = false;
+                break;
+              } else {
+                if (errno == EINTR) continue;
+                if (errno != EAGAIN && errno != EWOULDBLOCK) keep = false;
+                break;
+              }
+            }
+            if (c.drained >= 16384) keep = false;
+          }
+          if (keep && now_ms >= c.deadline_ms) {
+            keep = false;
+          }
+        }
+
+        if (!keep) {
+          if (idx + 1 < clients.size()) {
+            clients[idx] = std::move(clients.back());
+            pfds[client_base + idx] = pfds[client_base + clients.size() - 1];
+          }
+          clients.pop_back();
+        } else {
+          ++idx;
+        }
+      }
+
+      // Accept new connections up to kMaxConcurrentClients.
+      if (watch_listen && (pfds[listen_idx].revents & POLLIN)) {
+        while (!stop_requested_.load(std::memory_order_acquire) &&
+               clients.size() < kMaxConcurrentClients) {
           struct sockaddr_in client_addr {};
           socklen_t client_len = sizeof(client_addr);
           const int cfd = ::accept4(
@@ -849,93 +1048,17 @@ class V11MetricsExporter {
             if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) {
               continue;
             }
-            // Resource exhaustion (EMFILE/ENFILE/ENOMEM/ENOBUFS): back off.
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             break;
           }
-          exporter_detail::ScopedFd client_guard(cfd);
-          HandleClient(client_guard.fd);
+          requests_total_.fetch_add(1, std::memory_order_release);
+          ClientConn conn;
+          conn.fd_guard.fd = cfd;
+          conn.state = ClientConn::State::kReading;
+          conn.deadline_ms = exporter_detail::NowMonoMs() + cfg_.read_timeout_ms;
+          clients.push_back(std::move(conn));
         }
       }
-    }
-  }
-
-  ReadStatus ReadHttpRequest(int cfd, std::string* out_req) {
-    out_req->clear();
-    const uint64_t deadline_ms =
-        exporter_detail::NowMonoMs() + cfg_.read_timeout_ms;
-    char buf[1024];
-    while (!stop_requested_.load(std::memory_order_acquire)) {
-      const uint64_t now_ms = exporter_detail::NowMonoMs();
-      if (now_ms >= deadline_ms) return ReadStatus::kTimedOut;
-      const int wait_ms =
-          static_cast<int>(std::min<uint64_t>(deadline_ms - now_ms, 100ULL));
-
-      struct pollfd pfd {cfd, POLLIN, 0};
-      const int rc = ::poll(&pfd, 1, wait_ms);
-      if (rc < 0) {
-        if (errno == EINTR) continue;
-        return ReadStatus::kTruncatedOrError;
-      }
-      if (rc == 0) continue;
-      if (pfd.revents & (POLLERR | POLLNVAL)) {
-        return ReadStatus::kTruncatedOrError;
-      }
-
-      const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-      if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-          continue;
-        }
-        return ReadStatus::kTruncatedOrError;
-      }
-      if (n == 0) {
-        // Premature EOF before "\r\n\r\n" header terminator.
-        return ReadStatus::kTruncatedOrError;
-      }
-      if (out_req->size() + static_cast<std::size_t>(n) >
-          cfg_.max_request_bytes) {
-        return ReadStatus::kTooLarge;
-      }
-      out_req->append(buf, static_cast<std::size_t>(n));
-      if (out_req->find("\r\n\r\n") != std::string::npos) {
-        return ReadStatus::kOk;
-      }
-    }
-    return ReadStatus::kTruncatedOrError;
-  }
-
-  void SendAll(int cfd, const std::string& data) {
-    std::size_t sent = 0;
-    const uint64_t deadline_ms =
-        exporter_detail::NowMonoMs() + cfg_.write_timeout_ms;
-    while (sent < data.size() &&
-           !stop_requested_.load(std::memory_order_acquire)) {
-      const uint64_t now_ms = exporter_detail::NowMonoMs();
-      if (now_ms >= deadline_ms) break;
-      const int wait_ms =
-          static_cast<int>(std::min<uint64_t>(deadline_ms - now_ms, 100ULL));
-
-      struct pollfd pfd {cfd, POLLOUT, 0};
-      const int rc = ::poll(&pfd, 1, wait_ms);
-      if (rc < 0) {
-        if (errno == EINTR) continue;
-        break;
-      }
-      if (rc == 0) continue;
-      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
-      if (!(pfd.revents & POLLOUT)) continue;
-
-      const ssize_t n =
-          ::send(cfd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
-      if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-          continue;
-        }
-        break;
-      }
-      if (n == 0) break;
-      sent += static_cast<std::size_t>(n);
     }
   }
 
@@ -964,9 +1087,9 @@ class V11MetricsExporter {
     }
   }
 
-  void SendHttpResponse(int cfd, int status, const std::string& content_type,
-                        const std::string& body, bool head_only,
-                        const std::string& extra_headers = "") {
+  std::string BuildHttpWireResponse(int status, const std::string& content_type,
+                                    const std::string& body, bool head_only,
+                                    const std::string& extra_headers = "") {
     if (status >= 400) {
       errors_total_.fetch_add(1, std::memory_order_release);
     }
@@ -985,7 +1108,7 @@ class V11MetricsExporter {
     if (!head_only) {
       wire += body;
     }
-    SendAll(cfd, wire);
+    return wire;
   }
 
   static bool ParseStrictRequestLine(const std::string& line,
@@ -1008,42 +1131,16 @@ class V11MetricsExporter {
     return true;
   }
 
-  void HandleClient(int cfd) {
-    requests_total_.fetch_add(1, std::memory_order_release);
-    std::string raw_req;
-    const ReadStatus rstat = ReadHttpRequest(cfd, &raw_req);
-    if (rstat == ReadStatus::kTooLarge) {
-      SendHttpResponse(cfd, 413, "application/json; charset=utf-8",
-                       "{\"error\":\"request_too_large\"}\n", false);
-      DrainAndShutdown(cfd);
-      return;
-    }
-    if (rstat == ReadStatus::kTimedOut) {
-      SendHttpResponse(cfd, 408, "application/json; charset=utf-8",
-                       "{\"error\":\"request_timeout\"}\n", false);
-      return;
-    }
-    if (rstat != ReadStatus::kOk) {
-      if (!raw_req.empty()) {
-        SendHttpResponse(cfd, 400, "application/json; charset=utf-8",
-                         "{\"error\":\"truncated_request\"}\n", false);
-      } else {
-        errors_total_.fetch_add(1, std::memory_order_release);
-      }
-      return;
-    }
-
+  std::string BuildResponseForRequest(const std::string& raw_req) {
     const std::size_t hdr_end = raw_req.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
-      SendHttpResponse(cfd, 400, "application/json; charset=utf-8",
-                       "{\"error\":\"bad_request\"}\n", false);
-      return;
+      return BuildHttpWireResponse(400, "application/json; charset=utf-8",
+                                   "{\"error\":\"bad_request\"}\n", false);
     }
     const std::string header_block = raw_req.substr(0, hdr_end);
     if (header_block.find('\0') != std::string::npos) {
-      SendHttpResponse(cfd, 400, "application/json; charset=utf-8",
-                       "{\"error\":\"bad_request\"}\n", false);
-      return;
+      return BuildHttpWireResponse(400, "application/json; charset=utf-8",
+                                   "{\"error\":\"bad_request\"}\n", false);
     }
 
     const std::size_t first_crlf = header_block.find("\r\n");
@@ -1056,9 +1153,8 @@ class V11MetricsExporter {
     std::string target;
     std::string version;
     if (!ParseStrictRequestLine(req_line, &method, &target, &version)) {
-      SendHttpResponse(cfd, 400, "application/json; charset=utf-8",
-                       "{\"error\":\"bad_request\"}\n", false);
-      return;
+      return BuildHttpWireResponse(400, "application/json; charset=utf-8",
+                                   "{\"error\":\"bad_request\"}\n", false);
     }
 
     // Validate HTTP version strictly (HTTP/1.1 or HTTP/1.0).
@@ -1066,13 +1162,12 @@ class V11MetricsExporter {
       if (version.size() == 8 && version.rfind("HTTP/", 0) == 0 &&
           version[5] >= '0' && version[5] <= '9' && version[6] == '.' &&
           version[7] >= '0' && version[7] <= '9') {
-        SendHttpResponse(cfd, 505, "application/json; charset=utf-8",
-                         "{\"error\":\"http_version_not_supported\"}\n", false);
-      } else {
-        SendHttpResponse(cfd, 400, "application/json; charset=utf-8",
-                         "{\"error\":\"bad_request\"}\n", false);
+        return BuildHttpWireResponse(
+            505, "application/json; charset=utf-8",
+            "{\"error\":\"http_version_not_supported\"}\n", false);
       }
-      return;
+      return BuildHttpWireResponse(400, "application/json; charset=utf-8",
+                                   "{\"error\":\"bad_request\"}\n", false);
     }
 
     // Parse headers line-by-line: check Host for HTTP/1.1, reject smuggling
@@ -1117,17 +1212,15 @@ class V11MetricsExporter {
     }
     if (malformed_hdr || has_smuggle_hdr ||
         (version == "HTTP/1.1" && !has_host)) {
-      SendHttpResponse(cfd, 400, "application/json; charset=utf-8",
-                       "{\"error\":\"bad_request\"}\n", false);
-      return;
+      return BuildHttpWireResponse(400, "application/json; charset=utf-8",
+                                   "{\"error\":\"bad_request\"}\n", false);
     }
 
     const bool is_head = (method == "HEAD");
     if (method != "GET" && !is_head) {
-      SendHttpResponse(cfd, 405, "application/json; charset=utf-8",
-                       "{\"error\":\"method_not_allowed\"}\n", false,
-                       "Allow: GET, HEAD\r\n");
-      return;
+      return BuildHttpWireResponse(405, "application/json; charset=utf-8",
+                                   "{\"error\":\"method_not_allowed\"}\n",
+                                   false, "Allow: GET, HEAD\r\n");
     }
 
     const std::size_t qpos = target.find('?');
@@ -1137,28 +1230,25 @@ class V11MetricsExporter {
     try {
       if (path == "/metrics") {
         const std::string body = RenderMetrics();
-        SendHttpResponse(cfd, 200, "text/plain; version=0.0.4; charset=utf-8",
-                         body, is_head);
-        return;
+        return BuildHttpWireResponse(
+            200, "text/plain; version=0.0.4; charset=utf-8", body, is_head);
       }
       if (path == "/healthz") {
         int status = 200;
         const std::string body = RenderHealthz(&status);
-        SendHttpResponse(cfd, status, "application/json; charset=utf-8", body,
-                         is_head);
-        return;
+        return BuildHttpWireResponse(status, "application/json; charset=utf-8",
+                                     body, is_head);
       }
       if (path == "/topology") {
         const std::string body = RenderTopology();
-        SendHttpResponse(cfd, 200, "application/json; charset=utf-8", body,
-                         is_head);
-        return;
+        return BuildHttpWireResponse(200, "application/json; charset=utf-8",
+                                     body, is_head);
       }
-      SendHttpResponse(cfd, 404, "application/json; charset=utf-8",
-                       "{\"error\":\"not_found\"}\n", is_head);
+      return BuildHttpWireResponse(404, "application/json; charset=utf-8",
+                                   "{\"error\":\"not_found\"}\n", is_head);
     } catch (...) {
-      SendHttpResponse(cfd, 500, "application/json; charset=utf-8",
-                       "{\"error\":\"internal_error\"}\n", is_head);
+      return BuildHttpWireResponse(500, "application/json; charset=utf-8",
+                                   "{\"error\":\"internal_error\"}\n", is_head);
     }
   }
 

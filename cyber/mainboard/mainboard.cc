@@ -69,23 +69,9 @@ int main(int argc, char** argv) {
 
   apollo::cyber::Init(argv[0], dag_info);
 
-  static bool enable_cpu_profile = module_args.GetEnableCpuprofile();
-  static bool enable_mem_profile = module_args.GetEnableHeapprofile();
-  std::signal(SIGTERM, [](int sig) {
-    apollo::cyber::OnShutdown(sig);
-#if CYBER_HAS_GPERFTOOLS
-    if (enable_cpu_profile) {
-      ProfilerStop();
-    }
-    if (enable_mem_profile) {
-      HeapProfilerDump("Before shutdown");
-      HeapProfilerStop();
-    }
-#else
-    (void)enable_cpu_profile;
-    (void)enable_mem_profile;
-#endif
-  });
+  // Signal handler must stay strictly async-signal-safe; gperftools cleanup
+  // runs after WaitForShutdown() returns below.
+  std::signal(SIGTERM, [](int sig) { apollo::cyber::OnShutdown(sig); });
 
 #if CYBER_HAS_GPERFTOOLS
   if (module_args.GetEnableHeapprofile()) {
@@ -97,6 +83,7 @@ int main(int argc, char** argv) {
   ModuleController controller(module_args);
   if (!controller.Init()) {
     controller.Clear();
+    apollo::cyber::sysmo::RuntimeGovernance::Instance()->Stop();
     AERROR << "module start error.";
     return -1;
   }

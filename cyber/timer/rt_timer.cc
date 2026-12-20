@@ -496,7 +496,7 @@ bool RtTimerGroup::RemoveTimer(TimerId id) {
   }
   std::shared_ptr<TimerEntry> removed;
   {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(mtx_);
     auto it = entries_.find(id);
     if (it == entries_.end()) {
       return false;
@@ -504,6 +504,9 @@ bool RtTimerGroup::RemoveTimer(TimerId id) {
     removed = std::move(it->second);
     entries_.erase(it);
     CloseTimerLocked(*removed);
+    if (in_flight_id_ == id && std::this_thread::get_id() != worker_tid_) {
+      callback_done_cv_.wait(lk, [this, id]() { return in_flight_id_ != id; });
+    }
   }
   return true;
 }
@@ -575,6 +578,19 @@ void RtTimerGroup::RunLoop(int epfd, const RtThreadConfig& thread_cfg) {
   if (epfd < 0) {
     return;
   }
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    worker_tid_ = std::this_thread::get_id();
+  }
+  struct WorkerExitGuard {
+    RtTimerGroup* self;
+    ~WorkerExitGuard() {
+      std::lock_guard<std::mutex> lk(self->mtx_);
+      self->worker_tid_ = std::thread::id{};
+      self->in_flight_id_ = kInvalidTimerId;
+      self->callback_done_cv_.notify_all();
+    }
+  } worker_exit_guard{this};
 
   constexpr int kMaxEvents = 32;
   struct epoll_event events[kMaxEvents];
@@ -641,16 +657,27 @@ void RtTimerGroup::RunLoop(int epfd, const RtThreadConfig& thread_cfg) {
         if (r != sizeof(expirations) || expirations == 0) continue;
 
         entry = it->second;
+        in_flight_id_ = entry->id;
         entry->ticks.fetch_add(1, std::memory_order_release);
         if (expirations > 1) {
           entry->overruns.fetch_add(expirations - 1, std::memory_order_relaxed);
         }
         if (entry->oneshot) CloseTimerLocked(*entry);
       }
-      if (!InvokeTimerTask(entry->callback, entry->id) && !entry->oneshot) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        // RemoveTimer may already have closed this fd and set it to -1.
-        DisarmTimerFd(entry->fd);
+      {
+        struct InFlightGuard {
+          RtTimerGroup* self;
+          ~InFlightGuard() {
+            std::lock_guard<std::mutex> lk(self->mtx_);
+            self->in_flight_id_ = kInvalidTimerId;
+            self->callback_done_cv_.notify_all();
+          }
+        } in_flight_guard{this};
+        if (!InvokeTimerTask(entry->callback, entry->id) && !entry->oneshot) {
+          std::lock_guard<std::mutex> lk(mtx_);
+          // RemoveTimer may already have closed this fd and set it to -1.
+          DisarmTimerFd(entry->fd);
+        }
       }
       entry.reset();
     }

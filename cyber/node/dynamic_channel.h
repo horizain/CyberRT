@@ -290,6 +290,13 @@ class DynamicWriter {
       return LoanHandle{};
     }
     try {
+      auto* router = transport::HybridTransportRouter::Global();
+      if (router == nullptr ||
+          !router->Authorize(transport::security::ResourceType::kTopic,
+                             transport::security::AccessAction::kPublish,
+                             state_->channel)) {
+        return LoanHandle{};
+      }
       const size_t bytes = D::ByteSize(sizes);
       if (bytes == 0 || bytes > message::dynamic_pod::kMaxFrameBytes) {
         return LoanHandle{};
