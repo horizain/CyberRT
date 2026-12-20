@@ -503,6 +503,10 @@ if(CYBER_BUILD_TESTS)
   cyber_add_gtest(cyber_async_logger_test cyber/logger/async_logger_test.cc)
   cyber_add_gtest(cyber_coro_executor_test cyber/scheduler/coro_executor_test.cc)
   cyber_add_gtest(cyber_timer_rt_test cyber/timer/rt_timer_test.cc)
+  cyber_add_gtest(cyber_v11_runtime_governance_test cyber/sysmo/runtime_governance_test.cc)
+  set_tests_properties(cyber_v11_runtime_governance_test PROPERTIES
+    TIMEOUT 60
+  )
   cyber_add_gtest(cyber_transport_backend_test cyber/transport/backend/transport_backend_test.cc)
   cyber_add_gtest(cyber_subscription_delivery_test cyber/transport/backend/subscription_delivery_test.cc)
   cyber_add_gtest(cyber_dedicated_delivery_test cyber/transport/backend/dedicated_delivery_test.cc)

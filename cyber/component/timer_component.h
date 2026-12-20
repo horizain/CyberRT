@@ -17,6 +17,9 @@
 #ifndef CYBER_COMPONENT_TIMER_COMPONENT_H_
 #define CYBER_COMPONENT_TIMER_COMPONENT_H_
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "cyber/component/component_base.h"
@@ -25,6 +28,12 @@ namespace apollo {
 namespace cyber {
 
 class Timer;
+
+struct TimerComponentRtStats {
+  size_t active_tasks = 0;
+  uint64_t ticks_total = 0;
+  uint64_t overruns_total = 0;
+};
 
 /**
  * @brief .
@@ -49,6 +58,12 @@ class TimerComponent : public ComponentBase {
   bool Process();
   uint32_t GetInterval() const;
 
+  // Opt-in CLOCK_MONOTONIC timerfd/epoll backend controlled via
+  // CYBER_TIMER_BACKEND=rt (default remains TimingWheel-backed Timer).
+  static bool IsRtTimerBackendEnabled();
+  static TimerComponentRtStats GetRtTimerStats();
+  static void ShutdownRtTimerBackend();
+
  private:
   /**
    * @brief The Proc logic of the component, which called by the CyberRT frame.
@@ -59,6 +74,7 @@ class TimerComponent : public ComponentBase {
 
   uint32_t interval_ = 0;
   std::unique_ptr<Timer> timer_;
+  std::atomic<uint64_t> rt_timer_id_{0};
 };
 
 }  // namespace cyber

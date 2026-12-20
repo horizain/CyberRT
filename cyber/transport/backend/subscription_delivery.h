@@ -77,6 +77,18 @@ struct DeliveryStats {
   std::atomic<uint64_t> raw_payload_allocations{0};
 };
 
+struct DeliveryStatsSnapshot {
+  uint64_t received = 0;
+  uint64_t delivered = 0;
+  uint64_t overflow = 0;
+  uint64_t expired = 0;
+  uint64_t dag_expired = 0;
+  uint64_t invalid_time = 0;
+  uint64_t oversize = 0;
+  uint64_t cancelled = 0;
+  uint64_t exceptions = 0;
+};
+
 struct DeliveryOptions {
   DeliveryMode mode = DeliveryMode::kInline;
   uint32_t capacity = 8;
@@ -163,6 +175,7 @@ class SubscriptionDelivery {
   static DeliveryTiming CurrentTiming() noexcept;
   static void MarkParsed() noexcept;
   static size_t WorkerCount() noexcept;
+  static DeliveryStatsSnapshot GlobalStatsSnapshot() noexcept;
 
  private:
   struct State;
