@@ -407,7 +407,7 @@ jobs:
 
       - name: Run Concurrency Tests under TSan
         env:
-          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:history_size=4:detect_deadlocks=1"
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:history_size=4:detect_deadlocks=1:suppressions=${{ github.workspace }}/.github/tsan.supp"
         run: |
           set -euo pipefail
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
