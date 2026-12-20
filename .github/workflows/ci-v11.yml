@@ -317,6 +317,8 @@ jobs:
             cyber_v11_lifecycle_watchdog_test \
             cyber_v11_metrics_exporter_test \
             cyber_v11_runtime_governance_test \
+            cyber_v11_ctl \
+            cyber_v11_ctl_test \
             cyber_v11_security_test \
             cyber_v11_qos_test \
             cyber_node_hybrid_routing_test
@@ -328,7 +330,7 @@ jobs:
         run: |
           set -euo pipefail
           ctest --test-dir build/asan --output-on-failure --timeout 120 \
-            -R "^(cyber_transport_futex_recovery_test|cyber_transport_arena_safety_test|cyber_transport_backend_test|cyber_transport_loaned_message_test|cyber_subscription_delivery_test|cyber_dedicated_delivery_test|cyber_reader_delivery_test|cyber_async_logger_test|cyber_timer_rt_test|cyber_croutine_test|cyber_scheduler_classic_test|cyber_scheduler_choreo_test|cyber_v11_lifecycle_watchdog_test|cyber_v11_metrics_exporter_test|cyber_v11_runtime_governance_test|cyber_v11_security_test|cyber_v11_qos_test|cyber_node_hybrid_routing_test)$" \
+            -R "^(cyber_transport_futex_recovery_test|cyber_transport_arena_safety_test|cyber_transport_backend_test|cyber_transport_loaned_message_test|cyber_subscription_delivery_test|cyber_dedicated_delivery_test|cyber_reader_delivery_test|cyber_async_logger_test|cyber_timer_rt_test|cyber_croutine_test|cyber_scheduler_classic_test|cyber_scheduler_choreo_test|cyber_v11_lifecycle_watchdog_test|cyber_v11_metrics_exporter_test|cyber_v11_runtime_governance_test|cyber_v11_ctl_test|cyber_v11_security_test|cyber_v11_qos_test|cyber_node_hybrid_routing_test)$" \
             | tee /tmp/asan_ctest.log
           {
             echo "## ASan + UBSan 内存安全与未定义行为门禁"

@@ -14,10 +14,15 @@
  * limitations under the License.
  *****************************************************************************/
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -127,6 +132,10 @@ struct CliOptions {
   bool count_explicit = false;
   uint64_t stale_ms = 0;
   bool stale_explicit = false;
+  std::string gov_endpoint;
+  bool endpoint_explicit = false;
+  std::string metrics_filter;
+  bool filter_explicit = false;
   std::vector<std::string> positional;
 };
 
@@ -146,7 +155,11 @@ void PrintUsage(std::ostream& os) {
         "<configure|activate|deactivate|cleanup|shutdown>\n"
      << "  cyber_v11_ctl [options] health watch [node_name] [--count N] [--stale-ms MS]\n"
      << "  cyber_v11_ctl [options] security check <role> <resource> <action> "
-        "<target>\n\n"
+        "<target>\n"
+     << "  cyber_v11_ctl [options] gov healthz [--endpoint <host:port>]\n"
+     << "  cyber_v11_ctl [options] gov metrics [--endpoint <host:port>] "
+        "[--filter <prefix>]\n"
+     << "  cyber_v11_ctl [options] gov topology [--endpoint <host:port>]\n\n"
      << "Options:\n"
      << "  --plugin <path>         Path to libcyber_transport_zenoh.so "
         "(env: CYBER_ZENOH_PLUGIN_PATH)\n"
@@ -165,6 +178,9 @@ void PrintUsage(std::ostream& os) {
         "(0 = unlimited)\n"
      << "  --stale-ms <ms>         For 'health watch': mark silent seen nodes STALE after "
         "<ms> and DEAD after 2*<ms> (0 = disabled)\n"
+     << "  --endpoint <host:port>  Governance HTTP endpoint for 'gov' commands "
+        "(default: $CYBER_METRICS_BIND:$CYBER_METRICS_PORT or 127.0.0.1:9090)\n"
+     << "  --filter <prefix>       Metric name prefix filter for 'gov metrics'\n"
      << "  --json                  Emit machine-readable JSON (NDJSON for "
         "param/health watch)\n"
      << "  -h, --help              Show this help message\n";
@@ -325,6 +341,16 @@ bool ParseArgs(int argc, char** argv, CliOptions* opts, std::string* err) {
       }
       opts->stale_ms = val;
       opts->stale_explicit = true;
+      continue;
+    }
+    if (!end_of_flags && arg == "--endpoint") {
+      if (!require_value(arg, &opts->gov_endpoint)) return false;
+      opts->endpoint_explicit = true;
+      continue;
+    }
+    if (!end_of_flags && arg == "--filter") {
+      if (!require_value(arg, &opts->metrics_filter)) return false;
+      opts->filter_explicit = true;
       continue;
     }
     if (!end_of_flags && arg == "--type") {
@@ -1753,6 +1779,641 @@ int CmdHealthWatch(const RuntimeSession& session, const CliOptions& opts,
   return kExitOk;
 }
 
+
+struct GovEndpoint {
+  std::string host;
+  uint16_t port = 9090;
+  std::string display;
+};
+
+void HandleGovStopSignal(int /*sig*/) { g_stop_requested = 1; }
+
+void InstallGovSignalHandlers() {
+  struct sigaction sa {};
+  sa.sa_handler = HandleGovStopSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+}
+
+std::string SanitizeMultilineText(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (c == '\r') {
+      continue;
+    } else if (c == '\n' || c == '\t') {
+      out.push_back(static_cast<char>(c));
+    } else if (c < 0x20 || c == 0x7f) {
+      out.push_back('?');
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out;
+}
+
+bool ValidateJsonPayloadBytes(const std::string& body, std::string* err) {
+  for (unsigned char c : body) {
+    if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') {
+      *err = "HTTP JSON response contains unexpected control characters";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ResolveGovEndpoint(const CliOptions& opts, GovEndpoint* out,
+                        std::string* err) {
+  std::string raw = opts.gov_endpoint;
+  const char* source_label = "--endpoint";
+  if (!opts.endpoint_explicit) {
+    source_label = "CYBER_METRICS_BIND/CYBER_METRICS_PORT";
+    const char* env_bind = std::getenv("CYBER_METRICS_BIND");
+    const char* env_port = std::getenv("CYBER_METRICS_PORT");
+    std::string host =
+        (env_bind && env_bind[0] != '\0') ? std::string(env_bind) : "127.0.0.1";
+    std::string port_str =
+        (env_port && env_port[0] != '\0') ? std::string(env_port) : "9090";
+    if (host.find(':') != std::string::npos && host.front() != '[') {
+      raw = "[" + host + "]:" + port_str;
+    } else {
+      raw = host + ":" + port_str;
+    }
+  }
+
+  const std::string lower_prefix = ToLowerAscii(raw.substr(0, 8));
+  if (lower_prefix == "https://") {
+    *err = std::string("Unsupported scheme in ") + source_label +
+           " (only plain HTTP is supported): " + raw;
+    return false;
+  }
+  if (ToLowerAscii(raw.substr(0, 7)) == "http://") {
+    raw = raw.substr(7);
+  }
+  while (!raw.empty() && raw.back() == '/') {
+    raw.pop_back();
+  }
+  if (raw.find('/') != std::string::npos) {
+    *err = std::string("Unexpected path in ") + source_label +
+           " (expected host:port): " + raw;
+    return false;
+  }
+
+  std::string host;
+  std::string port_str;
+  if (!raw.empty() && raw.front() == '[') {
+    const size_t close = raw.find(']');
+    if (close == std::string::npos || close + 2 > raw.size() ||
+        raw[close + 1] != ':') {
+      *err = std::string("Invalid IPv6 ") + source_label +
+             " (expected [host]:port): " + raw;
+      return false;
+    }
+    host = raw.substr(1, close - 1);
+    port_str = raw.substr(close + 2);
+  } else {
+    const size_t colon = raw.rfind(':');
+    if (colon == std::string::npos) {
+      *err = std::string("Missing port in ") + source_label +
+             " (expected host:port): " + raw;
+      return false;
+    }
+    host = raw.substr(0, colon);
+    port_str = raw.substr(colon + 1);
+    if (host.find(':') != std::string::npos) {
+      *err = std::string("IPv6 host must be bracketed in ") + source_label +
+             " (expected [host]:port): " + raw;
+      return false;
+    }
+  }
+
+  if (host.empty()) {
+    *err = std::string("Empty host in ") + source_label;
+    return false;
+  }
+  for (unsigned char c : host) {
+    if (c <= 0x20 || c >= 0x7f || c == '@' || c == '?' || c == '#' ||
+        c == '\\') {
+      *err = std::string("Invalid character in ") + source_label + " host";
+      return false;
+    }
+  }
+  uint64_t port_u64 = 0;
+  if (!ParseUint64Strict(port_str, &port_u64) || port_u64 < 1 ||
+      port_u64 > 65535) {
+    *err = std::string("Invalid port in ") + source_label +
+           " (expected 1..65535): " + port_str;
+    return false;
+  }
+
+  out->host = host;
+  out->port = static_cast<uint16_t>(port_u64);
+  if (host.find(':') != std::string::npos) {
+    out->display = "[" + host + "]:" + std::to_string(out->port);
+  } else {
+    out->display = host + ":" + std::to_string(out->port);
+  }
+  return true;
+}
+
+bool HttpGetGovernance(const GovEndpoint& ep, const std::string& path,
+                       uint64_t timeout_ms, int* out_status,
+                       std::string* out_body, std::string* err) {
+  constexpr size_t kMaxHttpResponseBytes = 4u * 1024u * 1024u;
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+
+  auto remaining_ms = [&]() -> int {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    return ms > 0 ? static_cast<int>(std::min<int64_t>(ms, 600000)) : 1;
+  };
+
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  const std::string port_str = std::to_string(ep.port);
+  const int gai_rc =
+      ::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res);
+  if (gai_rc != 0 || res == nullptr) {
+    *err = "Failed to resolve " + ep.display + ": " + ::gai_strerror(gai_rc);
+    return false;
+  }
+
+  int fd = -1;
+  int last_errno = 0;
+  for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    if (g_stop_requested != 0) {
+      ::freeaddrinfo(res);
+      *err = "Interrupted";
+      return false;
+    }
+    const int rem = remaining_ms();
+    if (rem <= 0) {
+      last_errno = ETIMEDOUT;
+      break;
+    }
+    int s = ::socket(rp->ai_family,
+                     rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                     rp->ai_protocol);
+    if (s < 0) {
+      last_errno = errno;
+      continue;
+    }
+    int rc = ::connect(s, rp->ai_addr, rp->ai_addrlen);
+    if (rc == 0) {
+      fd = s;
+      break;
+    }
+    if (errno == EINPROGRESS) {
+      pollfd pfd{};
+      pfd.fd = s;
+      pfd.events = POLLOUT;
+      int prc = 0;
+      do {
+        const int r = remaining_ms();
+        if (r <= 0) {
+          prc = 0;
+          break;
+        }
+        prc = ::poll(&pfd, 1, r);
+      } while (prc < 0 && errno == EINTR && (g_stop_requested == 0));
+
+      if (g_stop_requested != 0) {
+        ::close(s);
+        ::freeaddrinfo(res);
+        *err = "Interrupted";
+        return false;
+      }
+      if (prc > 0 && !(pfd.revents & POLLNVAL)) {
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 &&
+            so_err == 0) {
+          fd = s;
+          break;
+        }
+        last_errno = so_err != 0 ? so_err : errno;
+      } else if (prc == 0) {
+        last_errno = ETIMEDOUT;
+      } else {
+        last_errno = (pfd.revents & POLLNVAL) ? EBADF : errno;
+      }
+    } else {
+      last_errno = errno;
+    }
+    ::close(s);
+  }
+  ::freeaddrinfo(res);
+
+  if (fd < 0) {
+    *err = "Failed to connect to " + ep.display + ": " +
+           std::strerror(last_errno != 0 ? last_errno : ECONNREFUSED);
+    return false;
+  }
+
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } guard{fd};
+
+  const std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + ep.display +
+                          "\r\nUser-Agent: cyber_v11_ctl/11\r\n"
+                          "Connection: close\r\n\r\n";
+  size_t sent = 0;
+  while (sent < req.size()) {
+    if (g_stop_requested != 0) {
+      *err = "Interrupted";
+      return false;
+    }
+    const int rem = remaining_ms();
+    if (rem <= 0) {
+      *err = "Timed out sending request to " + ep.display;
+      return false;
+    }
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    const int prc = ::poll(&pfd, 1, rem);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      *err = "Poll error sending request: " + std::string(std::strerror(errno));
+      return false;
+    }
+    if (prc == 0) {
+      *err = "Timed out sending request to " + ep.display;
+      return false;
+    }
+    if (pfd.revents & POLLNVAL) {
+      *err = "Invalid socket while sending request to " + ep.display;
+      return false;
+    }
+    const ssize_t n =
+        ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      *err = "Send failed: " + std::string(std::strerror(errno));
+      return false;
+    }
+    if (n == 0) {
+      *err = "Connection closed while sending request to " + ep.display;
+      return false;
+    }
+    sent += static_cast<size_t>(n);
+  }
+
+  std::string raw_resp;
+  char buf[4096];
+  for (;;) {
+    if (g_stop_requested != 0) {
+      *err = "Interrupted";
+      return false;
+    }
+    const int rem = remaining_ms();
+    if (rem <= 0) {
+      *err = "Timed out reading response from " + ep.display;
+      return false;
+    }
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int prc = ::poll(&pfd, 1, rem);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      *err = "Poll error reading response: " + std::string(std::strerror(errno));
+      return false;
+    }
+    if (prc == 0) {
+      *err = "Timed out reading response from " + ep.display;
+      return false;
+    }
+    if (pfd.revents & POLLNVAL) {
+      *err = "Invalid socket while reading response from " + ep.display;
+      return false;
+    }
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      *err = "Receive failed: " + std::string(std::strerror(errno));
+      return false;
+    }
+    if (n == 0) break;
+    if (raw_resp.size() + static_cast<size_t>(n) > kMaxHttpResponseBytes) {
+      *err = "HTTP response exceeded 4 MiB limit from " + ep.display;
+      return false;
+    }
+    raw_resp.append(buf, static_cast<size_t>(n));
+  }
+
+  const size_t header_end = raw_resp.find("\r\n\r\n");
+  if (header_end == std::string::npos) {
+    *err = "Malformed HTTP response from " + ep.display;
+    return false;
+  }
+  const size_t line_end = raw_resp.find("\r\n");
+  const std::string status_line = raw_resp.substr(0, line_end);
+  const bool valid_proto = (status_line.rfind("HTTP/1.1 ", 0) == 0 ||
+                            status_line.rfind("HTTP/1.0 ", 0) == 0);
+  if (!valid_proto) {
+    *err = "Malformed HTTP status line from " + ep.display;
+    return false;
+  }
+  size_t code_start = 9;
+  while (code_start < status_line.size() && status_line[code_start] == ' ') {
+    ++code_start;
+  }
+  size_t code_end = code_start;
+  while (code_end < status_line.size() &&
+         std::isdigit(static_cast<unsigned char>(status_line[code_end]))) {
+    ++code_end;
+  }
+  uint64_t status_u64 = 0;
+  if (code_end - code_start != 3 ||
+      (code_end < status_line.size() && status_line[code_end] != ' ') ||
+      !ParseUint64Strict(status_line.substr(code_start, 3), &status_u64) ||
+      status_u64 < 100 || status_u64 > 599) {
+    *err = "Invalid HTTP status code from " + ep.display;
+    return false;
+  }
+
+  // Validate Content-Length and reject unsupported Transfer-Encoding: chunked.
+  bool has_content_length = false;
+  uint64_t expected_length = 0;
+  size_t hpos = line_end + 2;
+  while (hpos < header_end) {
+    size_t next_eol = raw_resp.find("\r\n", hpos);
+    if (next_eol == std::string::npos || next_eol > header_end) {
+      next_eol = header_end;
+    }
+    const std::string hline = raw_resp.substr(hpos, next_eol - hpos);
+    hpos = next_eol + 2;
+    const size_t colon = hline.find(':');
+    if (colon == std::string::npos) continue;
+    const std::string hname = ToLowerAscii(hline.substr(0, colon));
+    size_t vstart = colon + 1;
+    while (vstart < hline.size() &&
+           (hline[vstart] == ' ' || hline[vstart] == '\t')) {
+      ++vstart;
+    }
+    size_t vend = hline.size();
+    while (vend > vstart &&
+           (hline[vend - 1] == ' ' || hline[vend - 1] == '\t')) {
+      --vend;
+    }
+    const std::string hval = hline.substr(vstart, vend - vstart);
+    if (hname == "transfer-encoding" &&
+        ToLowerAscii(hval).find("chunked") != std::string::npos) {
+      *err = "Unsupported Transfer-Encoding: chunked from " + ep.display;
+      return false;
+    }
+    if (hname == "content-length") {
+      uint64_t parsed_len = 0;
+      if (!ParseUint64Strict(hval, &parsed_len)) {
+        *err = "Malformed Content-Length header from " + ep.display;
+        return false;
+      }
+      has_content_length = true;
+      expected_length = parsed_len;
+    }
+  }
+
+  std::string body = raw_resp.substr(header_end + 4);
+  if (has_content_length && body.size() < expected_length) {
+    *err = "Truncated HTTP response from " + ep.display + " (got " +
+           std::to_string(body.size()) + " of " +
+           std::to_string(expected_length) + " bytes)";
+    return false;
+  }
+
+  *out_status = static_cast<int>(status_u64);
+  *out_body = std::move(body);
+  return true;
+}
+
+struct ParsedMetricSample {
+  std::string name;
+  std::string labels;
+  std::string value;
+};
+
+bool ParsePrometheusSampleLine(const std::string& line,
+                               ParsedMetricSample* out) {
+  if (line.empty() || line[0] == '#') return false;
+  size_t name_end = 0;
+  while (name_end < line.size() && line[name_end] != '{' &&
+         !std::isspace(static_cast<unsigned char>(line[name_end]))) {
+    ++name_end;
+  }
+  if (name_end == 0) return false;
+  std::string name = line.substr(0, name_end);
+  std::string labels;
+  size_t pos = name_end;
+  if (pos < line.size() && line[pos] == '{') {
+    bool in_quotes = false;
+    bool escaped = false;
+    size_t close = std::string::npos;
+    for (size_t i = pos + 1; i < line.size(); ++i) {
+      const char c = line[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (in_quotes) {
+        if (c == '\\') {
+          escaped = true;
+        } else if (c == '"') {
+          in_quotes = false;
+        }
+      } else {
+        if (c == '"') {
+          in_quotes = true;
+        } else if (c == '}') {
+          close = i;
+          break;
+        }
+      }
+    }
+    if (close == std::string::npos) return false;
+    labels = line.substr(pos + 1, close - pos - 1);
+    pos = close + 1;
+  }
+  while (pos < line.size() &&
+         std::isspace(static_cast<unsigned char>(line[pos]))) {
+    ++pos;
+  }
+  if (pos >= line.size()) return false;
+  size_t val_end = pos;
+  while (val_end < line.size() &&
+         !std::isspace(static_cast<unsigned char>(line[val_end]))) {
+    ++val_end;
+  }
+  out->name = std::move(name);
+  out->labels = std::move(labels);
+  out->value = line.substr(pos, val_end - pos);
+  return true;
+}
+
+std::string FilterPrometheusText(const std::string& body,
+                                 const std::string& prefix) {
+  if (prefix.empty()) return body;
+  std::istringstream iss(body);
+  std::ostringstream oss;
+  std::string line;
+  while (std::getline(iss, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    if (line.rfind("# HELP", 0) == 0 || line.rfind("# TYPE", 0) == 0) {
+      size_t pos = 6;
+      while (pos < line.size() &&
+             std::isspace(static_cast<unsigned char>(line[pos]))) {
+        ++pos;
+      }
+      size_t end = pos;
+      while (end < line.size() &&
+             !std::isspace(static_cast<unsigned char>(line[end]))) {
+        ++end;
+      }
+      const std::string metric_name = line.substr(pos, end - pos);
+      if (!metric_name.empty() && metric_name.rfind(prefix, 0) == 0) {
+        oss << line << "\n";
+      }
+      continue;
+    }
+    if (line[0] == '#') continue;
+    ParsedMetricSample sample;
+    if (ParsePrometheusSampleLine(line, &sample) &&
+        sample.name.rfind(prefix, 0) == 0) {
+      oss << line << "\n";
+    }
+  }
+  return oss.str();
+}
+
+int CmdGovHealthz(const CliOptions& opts) {
+  GovEndpoint ep;
+  std::string err;
+  if (!ResolveGovEndpoint(opts, &ep, &err)) {
+    std::cerr << "Error: " << err << "\n";
+    return kExitUsageError;
+  }
+  int status = 0;
+  std::string body;
+  if (!HttpGetGovernance(ep, "/healthz", opts.timeout_ms, &status, &body,
+                         &err)) {
+    std::cerr << "Error: " << err << "\n";
+    return kExitRuntimeError;
+  }
+  if (opts.json_output) {
+    if (!ValidateJsonPayloadBytes(body, &err)) {
+      std::cerr << "Error: " << err << "\n";
+      return kExitRuntimeError;
+    }
+    std::cout << body;
+    if (body.empty() || body.back() != '\n') std::cout << "\n";
+  } else {
+    const std::string safe_body = SanitizeMultilineText(body);
+    std::cout << "endpoint=" << ep.display << " http_status=" << status
+              << " probe=" << (status == 200 ? "HEALTHY" : "UNHEALTHY") << "\n"
+              << safe_body;
+    if (safe_body.empty() || safe_body.back() != '\n') std::cout << "\n";
+  }
+  return (status == 200) ? kExitOk : kExitRuntimeError;
+}
+
+int CmdGovMetrics(const CliOptions& opts) {
+  GovEndpoint ep;
+  std::string err;
+  if (!ResolveGovEndpoint(opts, &ep, &err)) {
+    std::cerr << "Error: " << err << "\n";
+    return kExitUsageError;
+  }
+  int status = 0;
+  std::string body;
+  if (!HttpGetGovernance(ep, "/metrics", opts.timeout_ms, &status, &body,
+                         &err)) {
+    std::cerr << "Error: " << err << "\n";
+    return kExitRuntimeError;
+  }
+  if (status != 200) {
+    std::cerr << "Error: GET " << ep.display << "/metrics returned HTTP "
+              << status << "\n";
+    return kExitRuntimeError;
+  }
+  if (opts.json_output) {
+    std::istringstream iss(body);
+    std::string line;
+    std::cout << "{\"endpoint\":" << JsonEscape(ep.display)
+              << ",\"http_status\":" << status
+              << ",\"filter\":" << JsonEscape(opts.metrics_filter)
+              << ",\"metrics\":[";
+    bool first = true;
+    while (std::getline(iss, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      ParsedMetricSample sample;
+      if (!ParsePrometheusSampleLine(line, &sample)) continue;
+      if (!opts.metrics_filter.empty() &&
+          sample.name.rfind(opts.metrics_filter, 0) != 0) {
+        continue;
+      }
+      if (!first) std::cout << ",";
+      first = false;
+      std::cout << "{\"name\":" << JsonEscape(sample.name)
+                << ",\"labels\":" << JsonEscape(sample.labels)
+                << ",\"value\":" << JsonEscape(sample.value) << "}";
+    }
+    std::cout << "]}\n";
+  } else {
+    const std::string filtered =
+        SanitizeMultilineText(FilterPrometheusText(body, opts.metrics_filter));
+    std::cout << filtered;
+    if (!filtered.empty() && filtered.back() != '\n') std::cout << "\n";
+  }
+  return kExitOk;
+}
+
+int CmdGovTopology(const CliOptions& opts) {
+  GovEndpoint ep;
+  std::string err;
+  if (!ResolveGovEndpoint(opts, &ep, &err)) {
+    std::cerr << "Error: " << err << "\n";
+    return kExitUsageError;
+  }
+  int status = 0;
+  std::string body;
+  if (!HttpGetGovernance(ep, "/topology", opts.timeout_ms, &status, &body,
+                         &err)) {
+    std::cerr << "Error: " << err << "\n";
+    return kExitRuntimeError;
+  }
+  if (status != 200) {
+    std::cerr << "Error: GET " << ep.display << "/topology returned HTTP "
+              << status << "\n";
+    return kExitRuntimeError;
+  }
+  if (opts.json_output) {
+    if (!ValidateJsonPayloadBytes(body, &err)) {
+      std::cerr << "Error: " << err << "\n";
+      return kExitRuntimeError;
+    }
+    std::cout << body;
+    if (body.empty() || body.back() != '\n') std::cout << "\n";
+  } else {
+    const std::string safe_body = SanitizeMultilineText(body);
+    std::cout << "endpoint=" << ep.display << " http_status=" << status << "\n"
+              << safe_body;
+    if (safe_body.empty() || safe_body.back() != '\n') std::cout << "\n";
+  }
+  return kExitOk;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1787,6 +2448,10 @@ int main(int argc, char** argv) {
   const bool is_lifecycle_set = (cmd == "lifecycle" && sub == "set");
   const bool is_health_watch = (cmd == "health" && sub == "watch");
   const bool is_security_check = (cmd == "security" && sub == "check");
+  const bool is_gov_healthz = (cmd == "gov" && sub == "healthz");
+  const bool is_gov_metrics = (cmd == "gov" && sub == "metrics");
+  const bool is_gov_topology = (cmd == "gov" && sub == "topology");
+  const bool is_gov_cmd = is_gov_healthz || is_gov_metrics || is_gov_topology;
   const bool is_watch_cmd = is_param_watch || is_health_watch;
 
   if (opts.type_explicit && !is_param_set) {
@@ -1802,6 +2467,14 @@ int main(int argc, char** argv) {
     std::cerr << "Error: --stale-ms is only valid for 'health watch'\n";
     return kExitUsageError;
   }
+  if (opts.endpoint_explicit && !is_gov_cmd) {
+    std::cerr << "Error: --endpoint is only valid for 'gov' commands\n";
+    return kExitUsageError;
+  }
+  if (opts.filter_explicit && !is_gov_metrics) {
+    std::cerr << "Error: --filter is only valid for 'gov metrics'\n";
+    return kExitUsageError;
+  }
   if (opts.timeout_explicit && opts.timeout_ms == 0 && !is_watch_cmd) {
     std::cerr << "Error: --timeout-ms must be >= 1 for '" << cmd << " " << sub
               << "'\n";
@@ -1811,6 +2484,17 @@ int main(int argc, char** argv) {
   if (cmd == "shm" && sub == "check") {
     if (opts.positional.size() != 2) return kExitUsageError;
     return CheckShm(opts.json_output);
+  }
+  if (is_gov_cmd) {
+    if (opts.positional.size() != 2) {
+      std::cerr << "Error: 'gov " << sub
+                << "' does not accept positional arguments\n";
+      return kExitUsageError;
+    }
+    InstallGovSignalHandlers();
+    if (is_gov_healthz) return CmdGovHealthz(opts);
+    if (is_gov_metrics) return CmdGovMetrics(opts);
+    return CmdGovTopology(opts);
   }
 
   // Validate command structure & typed arguments BEFORE spinning up runtime.

@@ -36,6 +36,7 @@
 #include "cyber/cyber.h"
 #include "cyber/node/lifecycle_node.h"
 #include "cyber/node/node.h"
+#include "cyber/sysmo/runtime_governance.h"
 #include "cyber/sysmo/watchdog.h"
 #include "cyber/parameter/parameter.h"
 #include "cyber/parameter/parameter_server.h"
@@ -954,6 +955,133 @@ TEST(CyberV11CtlTest, SecurityCheckOfflineAndNewCommandUsageErrors) {
             2);
   EXPECT_EQ(
       RunCtl({"security", "check", "r", "topic", "badact", "/t"}).exit_code, 2);
+}
+
+
+TEST(CyberV11CtlTest, GovHttpEndpointsEndToEnd) {
+  auto* gov = sysmo::RuntimeGovernance::Instance();
+  gov->Stop();
+  struct GovGuard {
+    sysmo::RuntimeGovernance* g;
+    ~GovGuard() { g->Stop(); }
+  } gov_guard{gov};
+
+  auto local = transport::TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local, nullptr);
+
+  sysmo::RuntimeGovernanceConfig cfg;
+  cfg.enable_metrics = true;
+  cfg.metrics_bind = "127.0.0.1";
+  cfg.metrics_port = 0;
+  cfg.enable_watchdog = true;
+  cfg.watchdog_tick_ms = 15;
+  cfg.enable_heartbeat = true;
+  cfg.heartbeat_interval_ms = 20;
+  cfg.enable_lifecycle = true;
+  cfg.lifecycle_auto_activate = true;
+  cfg.node_name = "v11_ctl_gov_node";
+  cfg.transport_backend = local;
+
+  std::string err;
+  ASSERT_TRUE(gov->Start(cfg, &err)) << err;
+  ASSERT_TRUE(gov->NotifyRuntimeReady());
+  const uint16_t port = gov->MetricsPort();
+  ASSERT_GT(port, 0);
+  const std::string ep = "127.0.0.1:" + std::to_string(port);
+
+  // Wait until watchdog has observed the live heartbeat from v11_ctl_gov_node.
+  CommandResult health_res;
+  for (int i = 0; i < 100; ++i) {
+    health_res = RunCtl({"gov", "healthz", "--endpoint", ep, "--json"});
+    if (health_res.exit_code == 0 &&
+        health_res.out.find("v11_ctl_gov_node") != std::string::npos) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_EQ(health_res.exit_code, 0) << health_res.err;
+  EXPECT_NE(health_res.out.find("v11_ctl_gov_node"), std::string::npos)
+      << health_res.out;
+  EXPECT_NE(health_res.out.find("HEALTHY"), std::string::npos)
+      << health_res.out;
+
+  // Filtered Prometheus text output.
+  {
+    const auto res = RunCtl({"gov", "metrics", "--endpoint", ep, "--filter",
+                             "cyber_v11_lifecycle_"});
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.out.find(
+                  "cyber_v11_lifecycle_state{node=\"v11_ctl_gov_node\","
+                  "state=\"ACTIVE\"} 3"),
+              std::string::npos)
+        << res.out;
+    EXPECT_EQ(res.out.find("cyber_delivery_received_total"), std::string::npos)
+        << res.out;
+  }
+
+  // Filtered JSON metrics output.
+  {
+    const auto res = RunCtl({"gov", "metrics", "--endpoint", ep, "--filter",
+                             "cyber_delivery_", "--json"});
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.out.find("\"http_status\":200"), std::string::npos)
+        << res.out;
+    EXPECT_NE(res.out.find("\"name\":\"cyber_delivery_received_total\""),
+              std::string::npos)
+        << res.out;
+    EXPECT_EQ(res.out.find("cyber_v11_lifecycle_state"), std::string::npos)
+        << res.out;
+  }
+
+  // Topology endpoint.
+  {
+    const auto res = RunCtl({"gov", "topology", "--endpoint", ep, "--json"});
+    EXPECT_EQ(res.exit_code, 0) << res.err;
+    EXPECT_NE(res.out.find("\"nodes\""), std::string::npos) << res.out;
+  }
+
+  // Register a silent watched node so watchdog escalates to DEAD -> HTTP 503 -> exit 1.
+  sysmo::WatchdogPolicy dead_pol;
+  dead_pol.degrade_ms = 20;
+  dead_pol.dead_ms = 40;
+  gov->watchdog()->RegisterNode("silent_dead_node", dead_pol);
+
+  CommandResult degraded_res;
+  for (int i = 0; i < 100; ++i) {
+    degraded_res = RunCtl({"gov", "healthz", "--endpoint", ep});
+    if (degraded_res.exit_code == 1 &&
+        degraded_res.out.find("http_status=503") != std::string::npos) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_EQ(degraded_res.exit_code, 1) << degraded_res.out << degraded_res.err;
+  EXPECT_NE(degraded_res.out.find("probe=UNHEALTHY"), std::string::npos)
+      << degraded_res.out;
+  EXPECT_NE(degraded_res.out.find("silent_dead_node"), std::string::npos)
+      << degraded_res.out;
+
+  gov->Stop();
+
+  // Unreachable endpoint -> runtime error (exit 1).
+  {
+    const auto res = RunCtl(
+        {"gov", "healthz", "--endpoint", ep, "--timeout-ms", "500"});
+    EXPECT_EQ(res.exit_code, 1) << res.out << res.err;
+  }
+
+  // Strict usage validation -> exit 2.
+  EXPECT_EQ(RunCtl({"node", "list", "--endpoint", ep}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"gov", "healthz", "--filter", "cyber_"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"gov", "healthz", "extra"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"gov", "healthz", "--endpoint", "https://127.0.0.1:9090"})
+                .exit_code,
+            2);
+  EXPECT_EQ(RunCtl({"gov", "healthz", "--endpoint", "127.0.0.1:0"}).exit_code,
+            2);
+  EXPECT_EQ(
+      RunCtl({"gov", "healthz", "--endpoint", "127.0.0.1:99999"}).exit_code, 2);
+  EXPECT_EQ(RunCtl({"gov", "healthz", "--endpoint", "no_port"}).exit_code, 2);
 }
 
 }  // namespace

@@ -86,7 +86,7 @@ function _cyber_v11_ctl_complete() {
   local cmd=${COMP_WORDS[COMP_CWORD-1]}
   case $cmd in
   'cyber_v11_ctl')
-    COMPREPLY=( $(compgen -W "shm node param lifecycle health security" -- ${word}) )
+    COMPREPLY=( $(compgen -W "shm node param lifecycle health security gov" -- ${word}) )
     ;;
   'shm')
     COMPREPLY=( $(compgen -W "check" -- ${word}) )
@@ -105,6 +105,9 @@ function _cyber_v11_ctl_complete() {
     ;;
   'security')
     COMPREPLY=( $(compgen -W "check" -- ${word}) )
+    ;;
+  'gov')
+    COMPREPLY=( $(compgen -W "healthz metrics topology" -- ${word}) )
     ;;
   *)
     ;;
