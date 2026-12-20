@@ -207,10 +207,11 @@ int main() {
     return 11;
   }
   RtTimerGroup timer_group;
-  if (timer_group.IsRunning()) {
-    std::cerr << "Fresh RtTimerGroup should not be running\n";
+  if (!timer_group.Start()) {
+    std::cerr << "RtTimerGroup::Start failed\n";
     return 12;
   }
+  timer_group.Stop();
   record::McapWriter writer;
   (void)writer;
   record::McapReader reader;
