@@ -525,6 +525,83 @@ TEST(CyberV11SecurityTest, HybridRouterTopicRpcAndParamAclEnforcement) {
 #endif
 }
 
+TEST(SecurityPolicyTest, ConfusedDeputyPublisherHandleChannelMismatchDenied) {
+  auto policy = std::make_shared<transport::security::SecurityPolicy>();
+  std::string err;
+  ASSERT_TRUE(policy->LoadFromString(R"(
+    enforce = true
+    default_role = sensor
+    allow sensor topic pub /telemetry
+    allow sensor topic sub /telemetry
+    allow sensor topic sub /ctrl/cmd
+  )", &err)) << err;
+
+  auto* router = transport::HybridTransportRouter::Global();
+  auto prev_policy = router->GetSecurityPolicy();
+  struct PolicyGuard {
+    transport::HybridTransportRouter* r;
+    std::shared_ptr<transport::security::SecurityPolicy> prev;
+    ~PolicyGuard() {
+      r->SetSecurityRole("");
+      r->SetSecurityPolicy(std::move(prev));
+    }
+  } guard{router, prev_policy};
+
+  router->SetSecurityPolicy(policy);
+  router->SetSecurityRole("sensor");
+  auto local = TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local, nullptr);
+
+  class FakePublisherHandle final : public transport::IPublisherHandle {
+   public:
+    FakePublisherHandle(uint64_t bid, std::string ch)
+        : backend_id_(bid), channel_(std::move(ch)) {}
+    uint64_t backend_id() const noexcept override { return backend_id_; }
+    const std::string& channel() const noexcept override { return channel_; }
+    bool SupportsZeroCopyLoan() const noexcept override { return false; }
+    bool Publish(const void*, size_t, const transport::MessageInfo&) override {
+      ++publish_calls;
+      return true;
+    }
+    transport::LoanedBuffer Loan(size_t) override { return {}; }
+    bool PublishLoaned(transport::LoanedBuffer&&,
+                       const transport::MessageInfo&) override {
+      ++publish_loaned_calls;
+      return true;
+    }
+    int publish_calls = 0;
+    int publish_loaned_calls = 0;
+
+   private:
+    uint64_t backend_id_;
+    std::string channel_;
+  };
+
+  // CreatePublisherHandle must fail closed for unauthorized channel.
+  EXPECT_EQ(router->CreatePublisherHandle(local, "/ctrl/cmd"), nullptr);
+
+  // Confused-deputy attack: handle bound to /ctrl/cmd passed with "/telemetry".
+  auto restricted_handle =
+      std::make_shared<FakePublisherHandle>(local->backend_id(), "/ctrl/cmd");
+  transport::MessageInfo info;
+  const std::string payload = "spoofed";
+  EXPECT_FALSE(router->PublishWithHandle(local, restricted_handle, "/telemetry",
+                                         payload.data(), payload.size(), info));
+  EXPECT_EQ(restricted_handle->publish_calls, 0);
+
+  auto buf = local->Loan("/ctrl/cmd", payload.size());
+  EXPECT_FALSE(router->PublishLoanedWithHandle(
+      local, restricted_handle, "/telemetry", std::move(buf), info));
+  EXPECT_EQ(restricted_handle->publish_loaned_calls, 0);
+
+  // Authorized handle on matching channel succeeds.
+  auto ok_handle =
+      std::make_shared<FakePublisherHandle>(local->backend_id(), "/telemetry");
+  EXPECT_TRUE(router->PublishWithHandle(local, ok_handle, "/telemetry",
+                                        payload.data(), payload.size(), info));
+  EXPECT_EQ(ok_handle->publish_calls, 1);
+}
+
 }  // namespace
 }  // namespace cyber
 }  // namespace apollo

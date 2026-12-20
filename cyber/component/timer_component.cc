@@ -269,12 +269,14 @@ bool TimerComponent::Initialize(const TimerComponentConfig& config) {
   std::shared_ptr<TimerComponent> self =
       std::dynamic_pointer_cast<TimerComponent>(shared_from_this());
   auto func = [self, role_attr]() {
-    auto start_time = Time::Now().ToNanosecond();
+    auto start_time = Time::MonoTime().ToNanosecond();
     self->Process();
-    auto end_time = Time::Now().ToNanosecond();
+    auto end_time = Time::MonoTime().ToNanosecond();
     // sampling proc latency in microsecond
+    const uint64_t elapsed_ns =
+        (end_time >= start_time) ? (end_time - start_time) : 0;
     statistics::Statistics::Instance()->SamplingProcLatency<uint64_t>(
-        *role_attr, (end_time - start_time) / 1000);
+        *role_attr, elapsed_ns / 1000);
   };
 
   if (IsRtTimerBackendEnabled()) {

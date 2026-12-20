@@ -564,6 +564,29 @@ TEST(RtTimerGroupTest, ReleasesCallbackCapturesOutsideGroupLock) {
   EXPECT_TRUE(released);
 }
 
+TEST(RtTimerGroupTest, RemoveTimerWaitsForInFlightCallbackExternally) {
+  std::promise<void> entered;
+  std::atomic<bool> callback_finished{false};
+  std::atomic<bool> once{false};
+  RtTimerGroup group;
+
+  const auto id = group.AddTimer(2000, [&]() {
+    if (!once.exchange(true)) {
+      entered.set_value();
+      std::this_thread::sleep_for(60ms);
+      callback_finished.store(true, std::memory_order_release);
+    }
+  });
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+
+  // External RemoveTimer must not return until the in-flight callback finishes.
+  EXPECT_TRUE(group.RemoveTimer(id));
+  EXPECT_TRUE(callback_finished.load(std::memory_order_acquire));
+  group.Stop();
+}
+
 TEST(RtThreadConfigAndMlockTest, InvalidConfigsAndMlockSmoke) {
   RtThreadConfig bad_cpu;
   bad_cpu.cpu_affinity = {-1, 999999};

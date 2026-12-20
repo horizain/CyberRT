@@ -287,14 +287,21 @@ TransportRegistry::~TransportRegistry() { UnloadPluginsAtExit(); }
 
 void TransportRegistry::AbandonBackendsAtExit() noexcept {
   using BackendMap = std::unordered_map<std::string, Entry>;
-  // Never destroy this storage: on catastrophic exit failure plugin
+  // Intentionally leak moved backends: on catastrophic exit failure plugin
   // destructors (e.g. Zenoh/Tokio) must not run on dead main-thread TLS.
-  // Moving the whole map is noexcept and requires no allocation.
+  static std::atomic<bool> static_slot_used{false};
   alignas(BackendMap) static unsigned char
       abandoned_storage[sizeof(BackendMap)];
   try {
     std::lock_guard<std::mutex> lk(mtx_);
-    new (abandoned_storage) BackendMap(std::move(backends_));
+    if (!backends_.empty()) {
+      auto* leaked = new (std::nothrow) BackendMap(std::move(backends_));
+      if (leaked == nullptr &&
+          !static_slot_used.exchange(true, std::memory_order_acq_rel)) {
+        new (abandoned_storage) BackendMap(std::move(backends_));
+      }
+      backends_.clear();
+    }
     backend_abi_by_id_.clear();
     retired_abi_.clear();
   } catch (...) {
@@ -1085,6 +1092,10 @@ PublisherHandlePtr HybridTransportRouter::CreatePublisherHandle(
   if (!backend || channel.empty()) {
     return nullptr;
   }
+  if (!Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, channel)) {
+    return nullptr;
+  }
   if (registry_ && !registry_->IsV6Capable(backend.get())) {
     return nullptr;
   }
@@ -1130,8 +1141,9 @@ bool HybridTransportRouter::PublishLoanedWithHandle(
   if (!handle || !b || handle->backend_id() != b->backend_id()) {
     return PublishLoanedOnBackend(b, channel, std::move(buffer), info);
   }
-  if (!Authorize(security::ResourceType::kTopic,
-                 security::AccessAction::kPublish, channel)) {
+  if (handle->channel() != channel ||
+      !Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, handle->channel())) {
     buffer.reset();
     return false;
   }
@@ -1190,8 +1202,9 @@ bool HybridTransportRouter::PublishWithHandle(
   if (!handle || !b || handle->backend_id() != b->backend_id()) {
     return PublishOnBackend(b, channel, data, size, info);
   }
-  if (!Authorize(security::ResourceType::kTopic,
-                 security::AccessAction::kPublish, channel)) {
+  if (handle->channel() != channel ||
+      !Authorize(security::ResourceType::kTopic,
+                 security::AccessAction::kPublish, handle->channel())) {
     return false;
   }
   const bool ok = handle->Publish(data, size, info);

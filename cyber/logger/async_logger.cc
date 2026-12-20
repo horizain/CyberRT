@@ -138,8 +138,16 @@ void AsyncLogger::EnqueueMessage(time_t timestamp, const char* message,
     std::memcpy(slot->inline_data, message, len);
     slot->uses_overflow = false;
   } else {
-    slot->overflow_data.assign(message, len);
-    slot->uses_overflow = true;
+    try {
+      slot->overflow_data.assign(message, len);
+      slot->uses_overflow = true;
+    } catch (...) {
+      // Never leave slot->seq unadvanced on allocation failure; degrade to
+      // truncated inline copy so the consumer and Flush() cannot deadlock.
+      std::memcpy(slot->inline_data, message, kInlineMsgBytes);
+      slot->len = kInlineMsgBytes;
+      slot->uses_overflow = false;
+    }
   }
   slot->seq.store(pos + 1, std::memory_order_release);
 

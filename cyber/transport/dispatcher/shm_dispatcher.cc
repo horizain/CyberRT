@@ -15,6 +15,7 @@
  *****************************************************************************/
 
 #include "cyber/transport/dispatcher/shm_dispatcher.h"
+#include "cyber/transport/shm/futex_notifier.h"
 
 #include <limits>
 
@@ -36,6 +37,12 @@ ShmDispatcher::~ShmDispatcher() { Shutdown(); }
 void ShmDispatcher::Shutdown() {
   if (is_shutdown_.exchange(true)) {
     return;
+  }
+
+  // Only FutexNotifier synchronizes Shutdown() against concurrent Listen()
+  // via active_ops_; waking it avoids waiting out the 100ms Listen timeout.
+  if (dynamic_cast<FutexNotifier*>(notifier_) != nullptr) {
+    notifier_->Shutdown();
   }
 
   if (thread_.joinable()) {
