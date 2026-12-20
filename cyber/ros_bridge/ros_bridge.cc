@@ -32,7 +32,7 @@
 #include "gperftools/profiler.h"
 #endif
 
-#if __has_include("rclcpp/rclcpp.hpp")
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
 #include "rclcpp/rclcpp.hpp"
 #endif
 
@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
 
   apollo::cyber::Init(argv[0]);
 
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   rclcpp::init(argc, argv);
 #endif
 
@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
 #endif
 
   apollo::cyber::WaitForShutdown();
-#ifdef RCLCPP__RCLCPP_HPP_
+#if defined(CYBER_HAS_ROS2_JAZZY) && __has_include("rclcpp/rclcpp.hpp")
   rclcpp::shutdown();
 #endif
 

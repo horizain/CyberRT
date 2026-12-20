@@ -36,8 +36,12 @@
 #include "gtest/gtest.h"
 
 #include "cyber/component/timer_component.h"
+#include "cyber/cyber.h"
 #include "cyber/init.h"
+#include "cyber/message/raw_message.h"
 #include "cyber/transport/backend/subscription_delivery.h"
+#include "cyber/transport/backend/transport_backend.h"
+#include "cyber/transport/security/security_policy.h"
 
 namespace apollo {
 namespace cyber {
@@ -334,6 +338,86 @@ TEST(RuntimeGovernanceTest, TimerComponentRtTimerGroupBackend) {
   EXPECT_GE(stats_cleared.ticks_total, stats_fired.ticks_total);
 
   TimerComponent::ShutdownRtTimerBackend();
+}
+
+TEST(RuntimeGovernanceTest, TopologyFieldsAndSecurityPolicyAttached) {
+  auto* gov = RuntimeGovernance::Instance();
+  gov->Stop();
+
+  auto* router = transport::HybridTransportRouter::Global();
+  const auto prev_policy = router->GetSecurityPolicy();
+  const std::string prev_role = router->GetSecurityRole();
+  struct PolicyGuard {
+    transport::HybridTransportRouter* r;
+    std::shared_ptr<transport::security::SecurityPolicy> p;
+    std::string role;
+    ~PolicyGuard() {
+      r->SetSecurityPolicy(p);
+      r->SetSecurityRole(role);
+    }
+  } guard{router, prev_policy, prev_role};
+
+  auto policy = std::make_shared<transport::security::SecurityPolicy>();
+  std::string perr;
+  ASSERT_TRUE(policy->LoadFromString(
+      "enforce = true\n"
+      "default_role = gov_tester\n"
+      "allow gov_tester topic * /gov/**\n"
+      "deny gov_tester topic pub /gov/forbidden\n",
+      &perr))
+      << perr;
+  // Start with no security policy, then install one dynamically after Start().
+  router->SetSecurityPolicy(nullptr);
+
+  auto node = CreateNode("gov_topo_probe_node");
+  ASSERT_NE(node, nullptr);
+  auto writer = node->CreateWriter<message::RawMessage>("/gov/test/out");
+  ASSERT_NE(writer, nullptr);
+  auto reader = node->CreateReader<message::RawMessage>(
+      "/gov/test/in", [](const std::shared_ptr<message::RawMessage>&) {});
+  ASSERT_NE(reader, nullptr);
+
+  RuntimeGovernanceConfig cfg;
+  cfg.enable_metrics = true;
+  cfg.metrics_bind = "127.0.0.1";
+  cfg.metrics_port = 0;
+  cfg.node_name = "gov_topo_probe_node";
+
+  std::string err;
+  ASSERT_TRUE(gov->Start(cfg, &err)) << err;
+  const uint16_t port = gov->MetricsPort();
+  ASSERT_GT(port, 0);
+
+  router->SetSecurityPolicy(policy);
+  router->SetSecurityRole("gov_tester");
+
+  // Trigger a denial so ACL metrics are non-zero.
+  EXPECT_FALSE(router->Authorize(transport::security::ResourceType::kTopic,
+                                 transport::security::AccessAction::kPublish,
+                                 "/gov/forbidden"));
+
+  int topo_status = 0;
+  const std::string topo_body = HttpGet(port, "/topology", &topo_status);
+  EXPECT_EQ(topo_status, 200);
+  EXPECT_NE(topo_body.find("gov_topo_probe_node"), std::string::npos)
+      << topo_body;
+  EXPECT_NE(topo_body.find("\"timestamp_ns\":"), std::string::npos)
+      << topo_body;
+  EXPECT_EQ(topo_body.find("\"timestamp_ns\":0"), std::string::npos)
+      << topo_body;
+  EXPECT_NE(topo_body.find("/gov/test/out"), std::string::npos) << topo_body;
+  EXPECT_NE(topo_body.find("/gov/test/in"), std::string::npos) << topo_body;
+  EXPECT_NE(topo_body.find("\"channel_backends\":{"), std::string::npos)
+      << topo_body;
+
+  int metrics_status = 0;
+  const std::string metrics_body = HttpGet(port, "/metrics", &metrics_status);
+  EXPECT_EQ(metrics_status, 200);
+  EXPECT_NE(metrics_body.find("cyber_security_acl_denied_total 1"),
+            std::string::npos)
+      << metrics_body;
+
+  gov->Stop();
 }
 
 }  // namespace

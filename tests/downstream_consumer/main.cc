@@ -39,8 +39,10 @@
 #include "cyber/record/mcap_writer.h"
 #include "cyber/scheduler/coro_executor.h"
 #include "cyber/statistics/metrics_exporter.h"
+#include "cyber/sysmo/runtime_governance.h"
 #include "cyber/sysmo/watchdog.h"
 #include "cyber/time/clock_sync.h"
+#include "cyber/timer/rt_timer.h"
 #include "cyber/transport/backend/rx_thread.h"
 #include "cyber/transport/backend/transport_backend.h"
 #include "cyber/transport/backend/transport_qos.h"
@@ -195,9 +197,21 @@ int main() {
   }
   clk_sub.Stop();
 
-  // 4. Verify V11MetricsExporter & McapWriter/McapReader linkage.
+  // 4. Verify V11MetricsExporter, RuntimeGovernance, RtTimerGroup & MCAP.
   statistics::V11MetricsExporter exporter;
   exporter.AttachClockSubscriber(&clk_sub);
+  const auto gov_cfg =
+      sysmo::RuntimeGovernance::LoadConfigFromEnv("downstream_consumer");
+  if (gov_cfg.node_name.empty()) {
+    std::cerr << "RuntimeGovernance::LoadConfigFromEnv returned empty name\n";
+    return 11;
+  }
+  RtTimerGroup timer_group;
+  if (!timer_group.Start()) {
+    std::cerr << "RtTimerGroup::Start failed\n";
+    return 12;
+  }
+  timer_group.Stop();
   record::McapWriter writer;
   (void)writer;
   record::McapReader reader;

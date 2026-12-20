@@ -23,6 +23,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,7 +33,9 @@
 #include "cyber/init.h"
 #include "cyber/service_discovery/topology_manager.h"
 #include "cyber/state.h"
+#include "cyber/time/time.h"
 #include "cyber/transport/backend/subscription_delivery.h"
+#include "cyber/transport/backend/transport_backend.h"
 
 namespace apollo {
 namespace cyber {
@@ -106,6 +110,37 @@ std::vector<service_discovery::TopologyNodeSnapshot> CollectTopologySnapshot() {
   if (!topo || !topo->node_manager()) {
     return result;
   }
+  const uint64_t now_ns = Time::Now().ToNanosecond();
+  auto* chan_mgr = topo->channel_manager().get();
+  auto* svc_mgr = topo->service_manager().get();
+  auto* router = transport::HybridTransportRouter::Global();
+
+  std::unordered_map<std::string, std::vector<std::string>> servers_by_node;
+  std::unordered_map<std::string, std::vector<std::string>> clients_by_node;
+  if (svc_mgr) {
+    service_discovery::ServiceManager::RoleAttrVec servers;
+    svc_mgr->GetServers(&servers);
+    std::unordered_set<std::string> unique_services;
+    for (const auto& s : servers) {
+      if (!s.service_name().empty()) {
+        servers_by_node[s.node_name()].push_back(s.service_name());
+        unique_services.insert(s.service_name());
+      }
+    }
+    for (const auto& svc_name : unique_services) {
+      service_discovery::ServiceManager::RoleAttrVec clients;
+      svc_mgr->GetClients(svc_name, &clients);
+      for (const auto& c : clients) {
+        clients_by_node[c.node_name()].push_back(svc_name);
+      }
+    }
+  }
+
+  auto dedup_sort = [](std::vector<std::string>* vec) {
+    std::sort(vec->begin(), vec->end());
+    vec->erase(std::unique(vec->begin(), vec->end()), vec->end());
+  };
+
   service_discovery::NodeManager::RoleAttrVec nodes;
   topo->node_manager()->GetNodes(&nodes);
   result.reserve(nodes.size());
@@ -114,6 +149,54 @@ std::vector<service_discovery::TopologyNodeSnapshot> CollectTopologySnapshot() {
     snap.node_name = attr.node_name();
     snap.host_name = attr.host_name();
     snap.pid = attr.process_id();
+    snap.timestamp_ns = now_ns;
+
+    if (chan_mgr) {
+      service_discovery::ChannelManager::RoleAttrVec writers;
+      chan_mgr->GetWritersOfNode(attr.node_name(), &writers);
+      snap.writers.reserve(writers.size());
+      for (const auto& w : writers) {
+        if (!w.channel_name().empty()) {
+          snap.writers.push_back(w.channel_name());
+        }
+      }
+      dedup_sort(&snap.writers);
+
+      service_discovery::ChannelManager::RoleAttrVec readers;
+      chan_mgr->GetReadersOfNode(attr.node_name(), &readers);
+      snap.readers.reserve(readers.size());
+      for (const auto& r : readers) {
+        if (!r.channel_name().empty()) {
+          snap.readers.push_back(r.channel_name());
+        }
+      }
+      dedup_sort(&snap.readers);
+    }
+
+    auto sit = servers_by_node.find(attr.node_name());
+    if (sit != servers_by_node.end()) {
+      snap.services = sit->second;
+      dedup_sort(&snap.services);
+    }
+    auto cit = clients_by_node.find(attr.node_name());
+    if (cit != clients_by_node.end()) {
+      snap.clients = cit->second;
+      dedup_sort(&snap.clients);
+    }
+
+    if (router) {
+      auto record_backend = [&](const std::string& name) {
+        if (snap.channel_backends.find(name) == snap.channel_backends.end()) {
+          std::string backend = router->ResolveBackendName(name);
+          if (!backend.empty()) {
+            snap.channel_backends.emplace(name, std::move(backend));
+          }
+        }
+      };
+      for (const auto& ch : snap.writers) record_backend(ch);
+      for (const auto& ch : snap.readers) record_backend(ch);
+    }
+
     result.push_back(std::move(snap));
   }
   return result;
@@ -204,6 +287,7 @@ bool RuntimeGovernance::Start(const RuntimeGovernanceConfig& config,
   auto cleanup_on_fail = [&]() {
     if (exp) {
       exp->DetachWatchdog();
+      exp->SetSecurityPolicyProvider(nullptr);
       exp->UnregisterPrometheusProvider("cyber_v11_runtime_core");
       exp->SetTopologyProvider(nullptr);
       exp->Stop();
@@ -264,6 +348,9 @@ bool RuntimeGovernance::Start(const RuntimeGovernanceConfig& config,
     if (wd) {
       exp->AttachWatchdog(wd.get());
     }
+    exp->SetSecurityPolicyProvider([]() {
+      return transport::HybridTransportRouter::Global()->GetSecurityPolicy();
+    });
     exp->SetTopologyProvider(CollectTopologySnapshot);
     std::weak_ptr<LifecycleNode> weak_lc = lc;
     exp->RegisterPrometheusProvider(
@@ -358,6 +445,7 @@ void RuntimeGovernance::Stop() {
   // Tear down strictly in reverse dependency order without holding mtx_.
   if (exp) {
     exp->DetachWatchdog();
+    exp->SetSecurityPolicyProvider(nullptr);
     exp->UnregisterPrometheusProvider("cyber_v11_runtime_core");
     exp->SetTopologyProvider(nullptr);
     exp->Stop();

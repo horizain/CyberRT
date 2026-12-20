@@ -358,6 +358,14 @@ class V11MetricsExporter {
     security_policy_.reset();
   }
 
+  using SecurityPolicyProvider =
+      std::function<std::shared_ptr<transport::security::SecurityPolicy>()>;
+
+  void SetSecurityPolicyProvider(SecurityPolicyProvider provider) {
+    std::lock_guard<std::mutex> lk(reg_mtx_);
+    security_policy_provider_ = std::move(provider);
+  }
+
   void AttachClockSubscriber(const ClockSubscriber* clock_sub) {
     std::lock_guard<std::mutex> lk(subsys_mtx_);
     clock_sub_ = clock_sub;
@@ -581,6 +589,7 @@ class V11MetricsExporter {
     std::vector<MetricEntry> metric_snap;
     std::vector<PrometheusProvider> provider_snap;
     std::shared_ptr<transport::security::SecurityPolicy> sec_snap;
+    SecurityPolicyProvider sec_provider_snap;
     {
       std::lock_guard<std::mutex> lk(reg_mtx_);
       metric_snap.reserve(metrics_.size());
@@ -588,6 +597,10 @@ class V11MetricsExporter {
       provider_snap.reserve(prom_providers_.size());
       for (const auto& kv : prom_providers_) provider_snap.push_back(kv.second);
       sec_snap = security_policy_;
+      sec_provider_snap = security_policy_provider_;
+    }
+    if (!sec_snap && sec_provider_snap) {
+      sec_snap = sec_provider_snap();
     }
 
     for (const auto& m : metric_snap) {
@@ -1269,6 +1282,7 @@ class V11MetricsExporter {
   std::map<std::string, MetricEntry> metrics_;
   std::map<std::string, PrometheusProvider> prom_providers_;
   std::shared_ptr<transport::security::SecurityPolicy> security_policy_;
+  SecurityPolicyProvider security_policy_provider_;
   TopologyProvider topology_provider_;
 
   mutable std::mutex subsys_mtx_;

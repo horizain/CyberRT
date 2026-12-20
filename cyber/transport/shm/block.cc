@@ -16,10 +16,12 @@
 
 #include "cyber/transport/shm/block.h"
 
+#include <pthread.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +37,28 @@ static_assert(sizeof(Block) <= 1024,
               "Block must fit within ShmConf::BLOCK_SIZE (1024 bytes)");
 
 namespace {
+
+static_assert(std::atomic<int32_t>::is_always_lock_free,
+              "Cached PID atomic must be lock-free for async-signal-safe fork");
+
+std::atomic<int32_t> g_cached_self_pid{0};
+
+struct SelfPidAtForkRegistrar {
+  SelfPidAtForkRegistrar() noexcept {
+    ::pthread_atfork(nullptr, nullptr, []() {
+      g_cached_self_pid.store(0, std::memory_order_relaxed);
+    });
+  }
+} g_self_pid_atfork_registrar;
+
+inline int32_t SelfPid() noexcept {
+  int32_t pid = g_cached_self_pid.load(std::memory_order_relaxed);
+  if (pid <= 0) {
+    pid = static_cast<int32_t>(::getpid());
+    g_cached_self_pid.store(pid, std::memory_order_relaxed);
+  }
+  return pid;
+}
 
 inline uint64_t PackLockState(int32_t lock_num, int32_t writer_pid) {
   return (static_cast<uint64_t>(static_cast<uint32_t>(writer_pid)) << 32) |
@@ -205,7 +229,7 @@ bool Block::TryRecoverDeadWriter() {
   }
 
   const int32_t owner_pid = UnpackWriterPid(cur);
-  const int32_t self_pid = static_cast<int32_t>(getpid());
+  const int32_t self_pid = SelfPid();
   if (owner_pid <= 0 || owner_pid == self_pid) {
     return false;
   }
@@ -238,7 +262,7 @@ bool Block::TryRecoverDeadWriter() {
 }
 
 uint32_t Block::TryRecoverDeadReaders() {
-  const int32_t self_pid = static_cast<int32_t>(getpid());
+  const int32_t self_pid = SelfPid();
   int32_t live_pids[kMaxTrackedReaders];
   uint32_t live_count = 0;
   uint32_t recovered = 0;
@@ -287,7 +311,7 @@ uint32_t Block::TryRecoverDeadReaders() {
 bool Block::TryLockForWriteFast() { return TryLockForWrite(false); }
 
 bool Block::TryLockForWrite(bool allow_recovery) {
-  return TryLockForWriteImpl(allow_recovery, static_cast<int32_t>(getpid()));
+  return TryLockForWriteImpl(allow_recovery, SelfPid());
 }
 
 bool Block::TryLockForWriteImpl(bool allow_recovery, int32_t self_pid) {
@@ -367,7 +391,7 @@ bool Block::TryLockForRead() {
     return false;
   }
 
-  const int32_t self_pid = static_cast<int32_t>(getpid());
+  const int32_t self_pid = SelfPid();
 
   // A negative PID reserves a slot while checking the writer. A concurrent
   // release from the same process may only take a committed (positive) slot.
@@ -410,7 +434,7 @@ bool Block::TryLockForRead() {
 }
 
 void Block::ReleaseWriteLock() {
-  const int32_t self_pid = static_cast<int32_t>(getpid());
+  const int32_t self_pid = SelfPid();
   uint64_t expected = PackLockState(kWriteExclusive, self_pid);
   if (lock_state_.load(std::memory_order_relaxed) == expected) {
     writer_start_time_ticks_.store(0, std::memory_order_release);
@@ -428,7 +452,7 @@ void Block::ReleaseWriteLock() {
 }
 
 void Block::ReleaseReadLock() {
-  const int32_t self_pid = static_cast<int32_t>(getpid());
+  const int32_t self_pid = SelfPid();
   for (uint32_t i = 0; i < kMaxTrackedReaders; ++i) {
     int32_t expected = self_pid;
     if (reader_pids_[i].compare_exchange_strong(expected, 0,
