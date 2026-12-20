@@ -40,7 +40,7 @@ export PATH=/opt/cyberrt-v11/bin:$PATH
 export LD_LIBRARY_PATH=/opt/cyberrt-v11/lib:$LD_LIBRARY_PATH
 export CYBER_ZENOH_PLUGIN_PATH=/opt/cyberrt-v11/lib/cyber/plugins/libcyber_transport_zenoh.so
 ```
-> 也可直接执行 `source /opt/cyberrt-v11/setup.bash` 自动初始化上述环境与 `CYBER_ZENOH_PLUGIN_PATH`（已兼容 `CYBER_BUILD_TOOLS=OFF` 极简安装）。
+> 也可直接执行 `source /opt/cyberrt-v11/setup.bash` 或 `source /opt/cyberrt-v11/setup.zsh` 自动初始化上述环境与 `CYBER_ZENOH_PLUGIN_PATH`（已兼容 `CYBER_BUILD_TOOLS=OFF` 极简安装与多架构 `CMAKE_INSTALL_LIBDIR`）。
 
 ### 1.3 下游 CMake 工程接入
 
@@ -173,6 +173,36 @@ cyber_v11_ctl health watch e2e_fusion_node --count 10 --stale-ms 1500  # 仅对�
 | `GET /metrics` | `200 OK` | Prometheus 文本格式：看门狗健康度（`cyber_watchdog_node_health`、`cyber_watchdog_heartbeats_total`）、ACL 计数（`cyber_security_acl_denied_total`、`cyber_security_acl_denied_by_resource_total`）、仿真时钟（`cyber_v11_clock_sync_received_frames`）及自定义指标（如 `sync.GetStats().ExportPrometheus(...)`） |
 | `GET /healthz` | `200 OK` / `503 Service Unavailable` | JSON 聚合健康检查；任一注册节点进入 `kDegraded` 或 `kDead` 时立即返回 `503`（可直接对接 Kubernetes / systemd 探针） |
 | `GET /topology` | `200 OK` | JSON 节点拓扑快照（`host_name`、`pid`、`timestamp_ns`、节点名、`writers`、`readers`、`services`、`clients`、`channel_backends`） |
+
+### 5.1 运行时治理环境变量与 `RtTimerGroup` 后端
+
+`mainboard`（及调用 `RuntimeGovernance::Instance()->StartFromEnv(...)` 的节点进程）支持零代码侵入按环境变量一键启用可观测性、看门狗、心跳、生命周期状态机与实时定时器后端（默认全部关闭，保持零开销）：
+
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `CYBER_METRICS_PORT` | 未启用 | 启用 `V11MetricsExporter` HTTP 服务监听端口（`0` 表示内核分配临时端口，支持多客户端非阻塞 `poll()` 复用） |
+| `CYBER_METRICS_BIND` | `127.0.0.1` | `V11MetricsExporter` 绑定地址 |
+| `CYBER_WATCHDOG_ENABLE` | `false` | 启用进程内 `V11Watchdog` 并将健康状态聚合到 `/healthz` 与 `/metrics` |
+| `CYBER_WATCHDOG_TICK_MS` | `25` | `V11Watchdog` 检测周期（ms，范围 `5..5000`） |
+| `CYBER_HEARTBEAT_ENABLE` | 随 `CYBER_HEARTBEAT_NODE` | 启用 `HeartbeatEmitter` 周期上报 `ZHB1` 心跳 |
+| `CYBER_HEARTBEAT_NODE` | 进程名 | 心跳上报节点名（显式设置时默认自动开启心跳） |
+| `CYBER_HEARTBEAT_INTERVAL_MS` | `100` | 心跳上报周期（ms，范围 `10..60000`） |
+| `CYBER_LIFECYCLE_ENABLE` | `false` | 启用 `LifecycleNode` 控制面并在 `/metrics` 暴露 `cyber_v11_lifecycle_state` |
+| `CYBER_LIFECYCLE_AUTO_ACTIVATE` | `true` | `mainboard` 模块加载就绪后自动迁移至 `ACTIVE` |
+| `CYBER_TIMER_BACKEND` | `default` | 设为 `rt` 时 `TimerComponent` 切换至 `RtTimerGroup`（`timerfd + CLOCK_MONOTONIC`）并在 `/metrics` 暴露 `cyber_rt_timer_*` |
+
+启动 `V11MetricsExporter` 时会自动挂载当前生效的 `SecurityPolicy`（暴露 `cyber_security_acl_*` 指标）以及完整拓扑快照（含 `timestamp_ns`、`writers`、`readers`、`services`、`clients`、`channel_backends`）。可通过 `cyber_v11_ctl gov` 直接离线/在线探测 HTTP 治理端点（无需加载传输插件）：
+
+```shell
+# 查询聚合健康状态（支持 --json 与 --timeout-ms）
+cyber_v11_ctl gov healthz --endpoint 127.0.0.1:9090 --json
+
+# 拉取 Prometheus 原始指标并按前缀过滤
+cyber_v11_ctl gov metrics --endpoint 127.0.0.1:9090 --filter cyber_delivery_
+
+# 查询节点拓扑与通道传输后端映射
+cyber_v11_ctl gov topology --endpoint 127.0.0.1:9090 --json
+```
 
 ---
 

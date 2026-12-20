@@ -340,6 +340,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
       {
         std::lock_guard<std::mutex> llk(latch_mtx_);
         latch_caches_.clear();
+        active_latch_count_.store(0, std::memory_order_release);
       }
       subs.swap(subscribers_);
     }
@@ -1501,6 +1502,8 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
         } else {
           c->max_depth = std::max(c->max_depth, qos.EffectiveDepth());
         }
+        active_latch_count_.store(static_cast<uint32_t>(latch_caches_.size()),
+                                  std::memory_order_release);
       }
     }
     dropped_pub.reset();
@@ -1529,6 +1532,8 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
           }
           std::lock_guard<std::mutex> llk(latch_mtx_);
           latch_caches_.erase(key);
+          active_latch_count_.store(static_cast<uint32_t>(latch_caches_.size()),
+                                    std::memory_order_release);
         }
       }
     }
@@ -1597,13 +1602,19 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
 
  private:
   bool HasNativeLatch(const std::string& key) const {
+    if (active_latch_count_.load(std::memory_order_acquire) == 0) {
+      return false;
+    }
     std::lock_guard<std::mutex> llk(latch_mtx_);
     return latch_caches_.count(key) > 0;
   }
 
   void RecordNativeLatch(const std::string& key, const void* data, size_t size,
                          const MessageInfo& info) {
-    if (size > TransportQos::kMaxLatchBytesPerChannel) return;
+    if (size > TransportQos::kMaxLatchBytesPerChannel ||
+        active_latch_count_.load(std::memory_order_acquire) == 0) {
+      return;
+    }
     std::lock_guard<std::mutex> llk(latch_mtx_);
     auto it = latch_caches_.find(key);
     if (it == latch_caches_.end() || !it->second) return;
@@ -1626,6 +1637,7 @@ class Iceoryx2TransportBackend final : public ITransportBackend {
   std::unordered_map<std::string, TransportQos> channel_qos_;
   std::unordered_map<std::string, uint32_t> pub_qos_refs_;
   mutable std::mutex latch_mtx_;
+  std::atomic<uint32_t> active_latch_count_{0};
   std::unordered_map<std::string, std::shared_ptr<Iox2LatchCache>>
       latch_caches_;
   std::unordered_map<std::string, std::shared_ptr<SubEntry>> subscribers_;

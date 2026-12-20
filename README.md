@@ -394,6 +394,9 @@ cyber_v11_ctl node list
 cyber_v11_ctl lifecycle get <node_name>
 cyber_v11_ctl health watch --json
 cyber_v11_ctl --security-policy ./acl.conf security check <role> topic pub <topic>
+cyber_v11_ctl gov healthz --endpoint 127.0.0.1:9090 --json
+cyber_v11_ctl gov metrics --endpoint 127.0.0.1:9090 --filter cyber_delivery_
+cyber_v11_ctl gov topology --endpoint 127.0.0.1:9090 --json
 cyber_monitor
 
 # 录制、仿真时钟回放与 v11 原生 MCAP 转换

@@ -2,7 +2,14 @@
 
 All notable changes to CyberRT V11 (`v11-dev`) are documented in this file.
 
-## [Unreleased] — v11.0.0-rc2 candidates
+## [Unreleased] — v11.0.0-rc3 candidates
+
+### RC3 hardening, runtime governance & hot-path convergence (#60–#64)
+
+- **CI memory & UB gate (#60)**: Added `build-asan-ubsan` GitHub Actions job running AddressSanitizer + UndefinedBehaviorSanitizer across core transport, scheduler, timer, logger, governance, security, POD, MCAP, and synchronizer suites; fixed SHM/plugin teardown and edge-case bugs.
+- **Runtime governance & `RtTimerGroup` integration (#61–#62)**: Wired `RuntimeGovernance` (`V11MetricsExporter`, `V11Watchdog`, `HeartbeatEmitter`, `LifecycleNode`) and `CYBER_TIMER_BACKEND=rt` (`RtTimerGroup`) into `mainboard` via environment variables; added `cyber_v11_ctl gov healthz|metrics|topology` HTTP probe subcommands.
+- **P0 security, signal-safety & concurrency hardening (#63)**: Enforced ACL checks on `CreatePublisherHandle` and `DynamicWriter::Loan` and closed confused-deputy channel mismatch on handle publish; eliminated `RtTimerGroup::RemoveTimer` callback use-after-free via drain wait without self-deadlock; switched `TimerComponent` latency sampling to `Time::MonoTime()`; removed non-async-signal-safe profiler calls from `mainboard` `SIGTERM`; added `AsyncLogger` OOM fallback, `ShmDispatcher::Shutdown()` futex wake, per-call-safe `AbandonBackendsAtExit()`, and non-blocking `poll()` multiplexing in `V11MetricsExporter`.
+- **Governance completion, hot-path fast paths & packaging convergence (#64)**: Populated full `/topology` fields (`timestamp_ns`, `writers`, `readers`, `services`, `clients`, `channel_backends`) and auto-attached `SecurityPolicy` in `RuntimeGovernance`; added atomic `active_latch_count_` fast paths in Zenoh/iceoryx2 plugins, cache-line (`alignas(64)`) separation in `DeliveryStats`, and fork-safe cached `SelfPid()` in `Block`; fixed `ros_bridge` `CYBER_HAS_ROS2_JAZZY` guards, synced `setup.zsh.in` with `setup.bash.in`, expanded `tests/downstream_consumer` and ASan/UBSan CI coverage.
 
 ### Changes since RC1
 

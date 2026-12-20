@@ -54,17 +54,26 @@ struct DeliveryTiming {
 };
 
 struct DeliveryStats {
-  std::atomic<uint64_t> received{0};
-  std::atomic<uint64_t> delivered{0};
+  // Producer-side hot counters (updated on Submit); isolated to their own
+  // cache line to avoid false sharing with shared depth and consumer counters.
+  alignas(64) std::atomic<uint64_t> received{0};
   std::atomic<uint64_t> overflow{0};
-  std::atomic<uint64_t> expired{0};
-  std::atomic<uint64_t> dag_expired{0};
   std::atomic<uint64_t> invalid_time{0};
   std::atomic<uint64_t> oversize{0};
+  // Successful parses that changed string storage, including frames later
+  // evicted from the queue. Excludes message and shared_ptr control blocks.
+  std::atomic<uint64_t> raw_payload_allocations{0};
+
+  // Shared queue-depth counters (updated by both producer and consumer).
+  alignas(64) std::atomic<uint64_t> pending{0};
+  std::atomic<uint64_t> peak_pending{0};
+
+  // Consumer-side hot counters (updated on worker / callback dispatch).
+  alignas(64) std::atomic<uint64_t> delivered{0};
+  std::atomic<uint64_t> expired{0};
+  std::atomic<uint64_t> dag_expired{0};
   std::atomic<uint64_t> cancelled{0};
   std::atomic<uint64_t> exceptions{0};
-  std::atomic<uint64_t> pending{0};
-  std::atomic<uint64_t> peak_pending{0};
   std::atomic<uint64_t> max_queue_ns{0};
   std::atomic<uint64_t> max_callback_ns{0};
   // Owned RawMessage buffers handed to a Reader without a second parse/copy.
@@ -72,9 +81,6 @@ struct DeliveryStats {
   std::atomic<uint64_t> raw_handoff_bytes{0};
   // Only delivered handoffs that actually reused a cached allocation.
   std::atomic<uint64_t> raw_buffer_reuses{0};
-  // Successful parses that changed string storage, including frames later
-  // evicted from the queue. Excludes message and shared_ptr control blocks.
-  std::atomic<uint64_t> raw_payload_allocations{0};
 };
 
 struct DeliveryStatsSnapshot {

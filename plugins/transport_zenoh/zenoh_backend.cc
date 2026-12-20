@@ -983,6 +983,7 @@ class ZenohTransportBackend final : public ITransportBackend
       {
         std::lock_guard<std::mutex> llk(latch_mtx_);
         latch_caches_.clear();
+        active_latch_count_.store(0, std::memory_order_release);
       }
       subs.swap(subscribers_);
       retired.swap(retired_subscribers_);
@@ -2373,6 +2374,8 @@ class ZenohTransportBackend final : public ITransportBackend
           c->queryable_registered = true;
           need_register_queryable = true;
         }
+        active_latch_count_.store(static_cast<uint32_t>(latch_caches_.size()),
+                                  std::memory_order_release);
       }
       // Unlock lifecycle_mtx_ before RegisterService/UnregisterService since
       // they acquire lifecycle_mtx_ internally (avoids recursive shared_lock
@@ -2455,6 +2458,8 @@ class ZenohTransportBackend final : public ITransportBackend
         if (it != latch_caches_.end() && it->second) {
           unregister_queryable = it->second->queryable_registered;
           latch_caches_.erase(it);
+          active_latch_count_.store(static_cast<uint32_t>(latch_caches_.size()),
+                                    std::memory_order_release);
         }
       }
       life_lk.unlock();
@@ -2529,13 +2534,19 @@ class ZenohTransportBackend final : public ITransportBackend
 
  private:
   bool HasNativeLatch(const std::string& key) const {
+    if (active_latch_count_.load(std::memory_order_acquire) == 0) {
+      return false;
+    }
     std::lock_guard<std::mutex> llk(latch_mtx_);
     return latch_caches_.count(key) > 0;
   }
 
   void RecordNativeLatch(const std::string& key, const void* data, size_t size,
                          const MessageInfo& info) {
-    if (size > TransportQos::kMaxLatchBytesPerChannel) return;
+    if (size > TransportQos::kMaxLatchBytesPerChannel ||
+        active_latch_count_.load(std::memory_order_acquire) == 0) {
+      return;
+    }
     std::lock_guard<std::mutex> llk(latch_mtx_);
     auto it = latch_caches_.find(key);
     if (it == latch_caches_.end() || !it->second) return;
@@ -2781,6 +2792,7 @@ class ZenohTransportBackend final : public ITransportBackend
   std::unordered_map<std::string, TransportQos> channel_qos_;
   std::unordered_map<std::string, uint32_t> pub_qos_refs_;
   mutable std::mutex latch_mtx_;
+  std::atomic<uint32_t> active_latch_count_{0};
   std::unordered_map<std::string, std::shared_ptr<ChannelLatchCache>>
       latch_caches_;
   std::unordered_map<std::string, std::shared_ptr<QueryableHolder>> queryables_;
