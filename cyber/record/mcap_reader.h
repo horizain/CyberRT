@@ -38,6 +38,7 @@ bool IsMcapFile(const std::string& file_path);
 struct McapReadOptions {
   bool verify_summary_crc = true;
   bool verify_chunk_crc = true;
+  bool allow_truncated_recovery = false;  // Recover intact chunks when Footer/magic missing
   uint64_t begin_time_ns = 0;
   uint64_t end_time_ns = std::numeric_limits<uint64_t>::max();
   std::set<std::string> include_topics;  // empty = include all topics
@@ -85,10 +86,12 @@ class McapStreamReader {
   const std::map<uint16_t, McapChannel>& channels() const { return channels_; }
   const McapStatistics& statistics() const { return stats_; }
   bool footer_crc_valid() const { return footer_crc_valid_; }
+  bool is_truncated_recovered() const { return is_truncated_recovered_; }
 
  private:
   bool ParseSummary(uint64_t summary_start, uint64_t footer_offset,
                     uint32_t expected_summary_crc, std::string* error);
+  bool RecoverTruncatedDataSection(std::string* error);
   bool ReadRecordHeaderAtCursor(uint8_t* opcode, uint64_t* rlen,
                                 std::string* error);
   bool ReadExact(void* dst, std::size_t len, std::string* error);
@@ -112,6 +115,7 @@ class McapStreamReader {
   McapStatistics stats_;
   bool footer_crc_valid_ = false;
   bool has_summary_channels_ = false;
+  bool is_truncated_recovered_ = false;
 
   // At most one decompressed chunk resident in memory at a time.
   std::vector<uint8_t> chunk_buf_;

@@ -22,6 +22,12 @@
 #include <lz4frame.h>
 #include <zstd.h>
 
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -374,6 +380,36 @@ bool DecompressBuffer(const std::string& comp_name, const uint8_t* in,
 
 }  // namespace
 
+bool SyncFileDescriptor(int fd, bool data_only) {
+#ifndef _WIN32
+  if (fd < 0) return false;
+  int rc = 0;
+  do {
+    rc = data_only ? ::fdatasync(fd) : ::fsync(fd);
+  } while (rc != 0 && errno == EINTR);
+  return rc == 0 || errno == EINVAL || errno == EROFS;
+#else
+  (void)fd;
+  (void)data_only;
+  return true;
+#endif
+}
+
+void SyncParentDirectory(const std::string& file_path) {
+#ifndef _WIN32
+  const std::size_t slash = file_path.find_last_of('/');
+  const std::string dir =
+      (slash == std::string::npos) ? "." : (slash == 0 ? "/" : file_path.substr(0, slash));
+  const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd >= 0) {
+    (void)SyncFileDescriptor(dfd, false);
+    ::close(dfd);
+  }
+#else
+  (void)file_path;
+#endif
+}
+
 uint32_t McapCrc32Update(uint32_t crc, const uint8_t* data, std::size_t len) {
   const auto& table = GetCrc32Table();
   for (std::size_t i = 0; i < len; ++i) {
@@ -395,10 +431,24 @@ bool McapWriter::Open(const std::string& file_path,
   if (is_open_) {
     Close();
   }
-  out_.open(file_path, std::ios::binary | std::ios::trunc);
-  if (!out_.is_open()) {
+#ifndef _WIN32
+  const int fd = ::open(file_path.c_str(),
+                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) {
     return false;
   }
+  fp_ = ::fdopen(fd, "wb");
+  if (fp_ == nullptr) {
+    ::close(fd);
+    return false;
+  }
+#else
+  fp_ = std::fopen(file_path.c_str(), "wb");
+  if (fp_ == nullptr) {
+    return false;
+  }
+#endif
+  file_path_ = file_path;
   options_ = options;
   is_open_ = true;
   bytes_written_ = 0;
@@ -417,7 +467,8 @@ bool McapWriter::Open(const std::string& file_path,
   stats_ = McapStatistics{};
 
   if (!WriteRaw(kMcapMagic, sizeof(kMcapMagic), true)) {
-    out_.close();
+    std::fclose(fp_);
+    fp_ = nullptr;
     is_open_ = false;
     return false;
   }
@@ -426,7 +477,8 @@ bool McapWriter::Open(const std::string& file_path,
   AppendString(&hdr, options_.profile);
   AppendString(&hdr, options_.library);
   if (!WriteRecord(kOpHeader, hdr, true)) {
-    out_.close();
+    std::fclose(fp_);
+    fp_ = nullptr;
     is_open_ = false;
     return false;
   }
@@ -435,15 +487,13 @@ bool McapWriter::Open(const std::string& file_path,
 
 bool McapWriter::WriteRaw(const void* data, std::size_t len,
                           bool update_data_crc, bool update_summary_crc) {
-  if (!is_open_ || !out_.good()) {
+  if (!is_open_ || fp_ == nullptr || std::ferror(fp_) != 0) {
     return false;
   }
   if (len == 0) {
     return true;
   }
-  out_.write(reinterpret_cast<const char*>(data),
-             static_cast<std::streamsize>(len));
-  if (!out_.good()) {
+  if (std::fwrite(data, 1, len, fp_) != len) {
     return false;
   }
   bytes_written_ += len;
@@ -687,6 +737,12 @@ bool McapWriter::FlushChunk() {
   if (!WriteRecord(kOpChunk, chunk_body, true)) {
     return false;
   }
+  if (options_.fsync_on_chunk && fp_ != nullptr) {
+    if (std::fflush(fp_) != 0 ||
+        !SyncFileDescriptor(::fileno(fp_), /*data_only=*/true)) {
+      return false;
+    }
+  }
   stats_.chunk_count++;
   chunk_buf_.clear();
   chunk_min_time_ = 0;
@@ -755,13 +811,22 @@ bool McapWriter::Close() {
     ok = WriteRaw(kMcapMagic, sizeof(kMcapMagic), false, false);
   }
 
-  out_.flush();
-  if (!out_.good()) {
-    ok = false;
-  }
-  out_.close();
-  if (out_.fail()) {
-    ok = false;
+  if (fp_ != nullptr) {
+    if (std::fflush(fp_) != 0 || std::ferror(fp_) != 0) {
+      ok = false;
+    }
+    if (ok && options_.fsync_on_close) {
+      if (!SyncFileDescriptor(::fileno(fp_), /*data_only=*/false)) {
+        ok = false;
+      }
+    }
+    if (std::fclose(fp_) != 0) {
+      ok = false;
+    }
+    fp_ = nullptr;
+    if (ok && options_.fsync_on_close) {
+      SyncParentDirectory(file_path_);
+    }
   }
   is_open_ = false;
   return ok;

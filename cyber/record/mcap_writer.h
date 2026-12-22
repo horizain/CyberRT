@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <map>
 #include <string>
@@ -44,6 +45,8 @@ struct McapWriterOptions {
   std::size_t chunk_size_bytes = 4 * 1024 * 1024;  // 4 MiB default chunk
   std::string profile = "cyber";
   std::string library = "CyberRT-V11";
+  bool fsync_on_close = true;   // Durable fsync(fd) + parent dir sync on Close()
+  bool fsync_on_chunk = false;  // Optional fdatasync(fd) after each flushed chunk
 };
 
 struct McapSchema {
@@ -141,7 +144,8 @@ class McapWriter {
                    bool update_data_crc, bool update_summary_crc = false);
   bool FlushChunk();
 
-  std::ofstream out_;
+  FILE* fp_ = nullptr;
+  std::string file_path_;
   McapWriterOptions options_;
   bool is_open_ = false;
   uint64_t bytes_written_ = 0;

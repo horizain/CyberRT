@@ -292,6 +292,7 @@ bool McapStreamReader::Open(const std::string& file_path,
   stats_ = McapStatistics{};
   footer_crc_valid_ = false;
   has_summary_channels_ = false;
+  is_truncated_recovered_ = false;
 
   in_.open(file_path, std::ios::binary | std::ios::ate);
   if (!in_.is_open()) {
@@ -299,16 +300,16 @@ bool McapStreamReader::Open(const std::string& file_path,
     return false;
   }
   const std::streampos end_pos = in_.tellg();
-  if (end_pos < 45) {
-    if (error) *error = "MCAP file too small (< 45 bytes)";
+  const std::streampos min_size = options_.allow_truncated_recovery ? 17 : 45;
+  if (end_pos < min_size) {
+    if (error) *error = "MCAP file too small";
     Close();
     return false;
   }
   file_size_ = static_cast<uint64_t>(end_pos);
 
-  // 1. Validate leading & trailing magic.
+  // 1. Validate leading magic.
   uint8_t lead_magic[8] = {};
-  uint8_t trail_magic[8] = {};
   in_.seekg(0, std::ios::beg);
   cursor_ = 0;
   if (!ReadExact(lead_magic, 8, error) ||
@@ -317,23 +318,13 @@ bool McapStreamReader::Open(const std::string& file_path,
     Close();
     return false;
   }
-  in_.seekg(static_cast<std::streamoff>(file_size_ - 8), std::ios::beg);
-  cursor_ = file_size_ - 8;
-  if (!ReadExact(trail_magic, 8, error) ||
-      std::memcmp(trail_magic, kMcapMagic, 8) != 0) {
-    if (error && error->empty()) *error = "Invalid trailing MCAP magic";
-    Close();
-    return false;
-  }
 
   // 2. Parse Header record at offset 8.
-  in_.seekg(8, std::ios::beg);
-  cursor_ = 8;
   uint8_t hdr_op = 0;
   uint64_t hdr_len = 0;
   if (!ReadRecordHeaderAtCursor(&hdr_op, &hdr_len, error) ||
       hdr_op != kOpHeader || hdr_len > kMaxSingleRecordSize ||
-      cursor_ + hdr_len > file_size_ - 8 - 29) {
+      cursor_ + hdr_len > file_size_) {
     if (error && error->empty()) *error = "Invalid or truncated MCAP Header";
     Close();
     return false;
@@ -352,64 +343,86 @@ bool McapStreamReader::Open(const std::string& file_path,
   }
   data_start_offset_ = cursor_;
 
-  // 3. Parse Footer record at file_size - 8 - 29.
-  const uint64_t footer_offset = file_size_ - 8 - 29;
-  if (footer_offset < data_start_offset_) {
-    if (error) *error = "Corrupt MCAP layout: Footer overlaps Header";
-    Close();
-    return false;
-  }
-  in_.seekg(static_cast<std::streamoff>(footer_offset), std::ios::beg);
-  cursor_ = footer_offset;
-  uint8_t ftr_op = 0;
-  uint64_t ftr_len = 0;
-  if (!ReadRecordHeaderAtCursor(&ftr_op, &ftr_len, error) ||
-      ftr_op != kOpFooter || ftr_len != 20) {
-    if (error && error->empty()) *error = "Invalid MCAP Footer record";
-    Close();
-    return false;
-  }
-  uint8_t ftr_body[20] = {};
-  if (!ReadExact(ftr_body, sizeof(ftr_body), error)) {
-    Close();
-    return false;
-  }
-  std::size_t foff = 0;
-  uint64_t summary_start = 0;
-  uint64_t summary_offset_start = 0;
-  uint32_t summary_crc = 0;
-  if (!ReadU64(ftr_body, sizeof(ftr_body), &foff, &summary_start) ||
-      !ReadU64(ftr_body, sizeof(ftr_body), &foff, &summary_offset_start) ||
-      !ReadU32(ftr_body, sizeof(ftr_body), &foff, &summary_crc)) {
-    if (error) *error = "Malformed MCAP Footer body";
-    Close();
-    return false;
-  }
-  (void)summary_offset_start;
+  // 3. Validate trailing magic, Footer, and Summary; fall back to sequential
+  // recovery when allow_truncated_recovery is enabled.
+  auto try_parse_footer_and_summary = [&](std::string* ferr) -> bool {
+    if (file_size_ < 45) {
+      if (ferr) *ferr = "MCAP file too small (< 45 bytes)";
+      return false;
+    }
+    uint8_t trail_magic[8] = {};
+    in_.clear();
+    in_.seekg(static_cast<std::streamoff>(file_size_ - 8), std::ios::beg);
+    cursor_ = file_size_ - 8;
+    if (!ReadExact(trail_magic, 8, ferr) ||
+        std::memcmp(trail_magic, kMcapMagic, 8) != 0) {
+      if (ferr && ferr->empty()) *ferr = "Invalid trailing MCAP magic";
+      return false;
+    }
+    const uint64_t footer_offset = file_size_ - 8 - 29;
+    if (footer_offset < data_start_offset_) {
+      if (ferr) *ferr = "Corrupt MCAP layout: Footer overlaps Header";
+      return false;
+    }
+    in_.seekg(static_cast<std::streamoff>(footer_offset), std::ios::beg);
+    cursor_ = footer_offset;
+    uint8_t ftr_op = 0;
+    uint64_t ftr_len = 0;
+    if (!ReadRecordHeaderAtCursor(&ftr_op, &ftr_len, ferr) ||
+        ftr_op != kOpFooter || ftr_len != 20) {
+      if (ferr && ferr->empty()) *ferr = "Invalid MCAP Footer record";
+      return false;
+    }
+    uint8_t ftr_body[20] = {};
+    if (!ReadExact(ftr_body, sizeof(ftr_body), ferr)) return false;
+    std::size_t foff = 0;
+    uint64_t summary_start = 0;
+    uint64_t summary_offset_start = 0;
+    uint32_t summary_crc = 0;
+    if (!ReadU64(ftr_body, sizeof(ftr_body), &foff, &summary_start) ||
+        !ReadU64(ftr_body, sizeof(ftr_body), &foff, &summary_offset_start) ||
+        !ReadU32(ftr_body, sizeof(ftr_body), &foff, &summary_crc)) {
+      if (ferr) *ferr = "Malformed MCAP Footer body";
+      return false;
+    }
+    (void)summary_offset_start;
+    if (summary_start != 0 &&
+        (summary_start < data_start_offset_ || summary_start > footer_offset)) {
+      if (ferr) *ferr = "Invalid MCAP Footer summary_start offset";
+      return false;
+    }
+    data_end_limit_ = (summary_start != 0) ? summary_start : footer_offset;
+    if (summary_start != 0) {
+      if (!ParseSummary(summary_start, footer_offset, summary_crc, ferr)) {
+        return false;
+      }
+    } else {
+      footer_crc_valid_ = (summary_crc == 0);
+      if (options_.verify_summary_crc && summary_crc != 0) {
+        if (ferr) *ferr = "MCAP Footer has non-zero summary_crc with summary_start == 0";
+        return false;
+      }
+    }
+    has_summary_channels_ = !channels_.empty();
+    return true;
+  };
 
-  if (summary_start != 0 &&
-      (summary_start < data_start_offset_ || summary_start > footer_offset)) {
-    if (error) *error = "Invalid MCAP Footer summary_start offset";
-    Close();
-    return false;
-  }
-  data_end_limit_ = (summary_start != 0) ? summary_start : footer_offset;
-
-  // 4. Parse Summary section (O(1) relative to data size).
-  if (summary_start != 0) {
-    if (!ParseSummary(summary_start, footer_offset, summary_crc, error)) {
+  std::string footer_err;
+  if (!try_parse_footer_and_summary(&footer_err)) {
+    if (!options_.allow_truncated_recovery) {
+      if (error) *error = footer_err;
       Close();
       return false;
     }
-  } else {
-    footer_crc_valid_ = (summary_crc == 0);
-    if (options_.verify_summary_crc && summary_crc != 0) {
-      if (error) *error = "MCAP Footer has non-zero summary_crc with summary_start == 0";
+    schemas_.clear();
+    channels_.clear();
+    stats_ = McapStatistics{};
+    footer_crc_valid_ = false;
+    if (!RecoverTruncatedDataSection(error)) {
       Close();
       return false;
     }
   }
-  has_summary_channels_ = !channels_.empty();
 
   // 5. Rewind cursor to data_start_offset_ for streaming reads.
   is_open_ = true;
@@ -491,6 +504,169 @@ bool McapStreamReader::ParseSummary(uint64_t summary_start,
     // Other summary opcodes (ChunkIndex 0x08, SummaryOffset 0x0E, etc.) are
     // skipped cleanly.
   }
+  return true;
+}
+
+bool McapStreamReader::RecoverTruncatedDataSection(std::string* error) {
+  in_.clear();
+  in_.seekg(static_cast<std::streamoff>(data_start_offset_), std::ios::beg);
+  if (!in_.good()) {
+    if (error) *error = "Failed to seek for truncated MCAP recovery";
+    return false;
+  }
+  cursor_ = data_start_offset_;
+  uint64_t valid_end = data_start_offset_;
+  is_truncated_recovered_ = true;
+
+  auto record_msg_stat = [&](uint16_t ch_id, uint64_t log_time) {
+    if (stats_.message_count == 0) {
+      stats_.message_start_time = log_time;
+      stats_.message_end_time = log_time;
+    } else {
+      stats_.message_start_time = std::min(stats_.message_start_time, log_time);
+      stats_.message_end_time = std::max(stats_.message_end_time, log_time);
+    }
+    stats_.message_count++;
+    stats_.channel_message_counts[ch_id]++;
+  };
+
+  while (cursor_ + 9 <= file_size_) {
+    const uint64_t rec_start = cursor_;
+    uint8_t op = 0;
+    uint64_t rlen = 0;
+    std::string rec_err;
+    if (!ReadRecordHeaderAtCursor(&op, &rlen, &rec_err) ||
+        rlen > file_size_ - cursor_) {
+      break;  // Truncated record at tail: stop cleanly at valid_end.
+    }
+    const uint64_t rec_end = cursor_ + rlen;
+
+    if (op == kOpDataEnd) {
+      valid_end = rec_start;
+      break;
+    }
+    if (op == kOpChunk) {
+      if (rlen > kMaxSingleRecordSize || rlen < 40) {
+        break;
+      }
+      uint8_t fixed[32] = {};
+      if (!ReadExact(fixed, 32, &rec_err)) break;
+      std::size_t coff = 0;
+      uint64_t t_start = 0, t_end = 0, uncomp_size = 0;
+      uint32_t uncomp_crc = 0, comp_len = 0;
+      ReadU64(fixed, 32, &coff, &t_start);
+      ReadU64(fixed, 32, &coff, &t_end);
+      ReadU64(fixed, 32, &coff, &uncomp_size);
+      ReadU32(fixed, 32, &coff, &uncomp_crc);
+      ReadU32(fixed, 32, &coff, &comp_len);
+      (void)t_start;
+      (void)t_end;
+      if (comp_len > 64 || cursor_ + comp_len + 8 > rec_end) break;
+      std::string compression(comp_len, '\0');
+      if (comp_len > 0 && !ReadExact(&compression[0], comp_len, &rec_err)) break;
+      uint8_t rlen_buf[8] = {};
+      if (!ReadExact(rlen_buf, 8, &rec_err)) break;
+      std::size_t roff = 0;
+      uint64_t records_len = 0;
+      ReadU64(rlen_buf, 8, &roff, &records_len);
+      if (cursor_ + records_len != rec_end) break;
+      std::vector<uint8_t> comp_data(static_cast<std::size_t>(records_len));
+      if (!ReadExact(comp_data.data(), comp_data.size(), &rec_err)) break;
+      std::vector<uint8_t> decompressed;
+      if (!DecompressChunkData(compression, comp_data.data(), comp_data.size(),
+                               uncomp_size, &decompressed, &rec_err)) {
+        break;
+      }
+      if (options_.verify_chunk_crc && uncomp_crc != 0) {
+        uint32_t crc = 0xFFFFFFFFu;
+        crc = McapCrc32Update(crc, decompressed.data(), decompressed.size());
+        crc = McapCrc32Final(crc);
+        if (crc != uncomp_crc) break;
+      }
+      // Validate and index inner records in a scratch pass before committing.
+      std::size_t pos = 0;
+      bool chunk_ok = true;
+      std::vector<McapSchema> chunk_schemas;
+      std::vector<McapChannel> chunk_channels;
+      std::vector<std::pair<uint16_t, uint64_t>> chunk_msgs;
+      while (pos < decompressed.size()) {
+        if (decompressed.size() - pos < 9) { chunk_ok = false; break; }
+        const uint8_t iop = decompressed[pos++];
+        uint64_t ilen = 0;
+        if (!ReadU64(decompressed.data(), decompressed.size(), &pos, &ilen) ||
+            ilen > decompressed.size() - pos) {
+          chunk_ok = false;
+          break;
+        }
+        const uint8_t* ibody = decompressed.data() + pos;
+        const std::size_t iblen = static_cast<std::size_t>(ilen);
+        pos += iblen;
+        if (iop == kOpSchema) {
+          McapSchema s;
+          if (!ParseSchemaBody(ibody, iblen, &s)) { chunk_ok = false; break; }
+          chunk_schemas.push_back(std::move(s));
+        } else if (iop == kOpChannel) {
+          McapChannel c;
+          if (!ParseChannelBody(ibody, iblen, &c)) { chunk_ok = false; break; }
+          chunk_channels.push_back(std::move(c));
+        } else if (iop == kOpMessage) {
+          if (iblen < 22) { chunk_ok = false; break; }
+          std::size_t moff = 0;
+          uint16_t ch_id = 0;
+          uint32_t seq = 0;
+          uint64_t lt = 0, pt = 0;
+          ReadU16(ibody, iblen, &moff, &ch_id);
+          ReadU32(ibody, iblen, &moff, &seq);
+          ReadU64(ibody, iblen, &moff, &lt);
+          ReadU64(ibody, iblen, &moff, &pt);
+          chunk_msgs.emplace_back(ch_id, lt);
+        }
+      }
+      if (!chunk_ok) break;
+      for (auto& s : chunk_schemas) schemas_[s.id] = std::move(s);
+      for (auto& c : chunk_channels) channels_[c.id] = std::move(c);
+      for (const auto& m : chunk_msgs) record_msg_stat(m.first, m.second);
+      stats_.chunk_count++;
+      valid_end = rec_end;
+      continue;
+    }
+    if (op == kOpSchema || op == kOpChannel || op == kOpMessage) {
+      if (rlen > kMaxSingleRecordSize) break;
+      std::vector<uint8_t> body(static_cast<std::size_t>(rlen));
+      if (!ReadExact(body.data(), body.size(), &rec_err)) break;
+      if (op == kOpSchema) {
+        McapSchema s;
+        if (!ParseSchemaBody(body.data(), body.size(), &s)) break;
+        schemas_[s.id] = std::move(s);
+      } else if (op == kOpChannel) {
+        McapChannel c;
+        if (!ParseChannelBody(body.data(), body.size(), &c)) break;
+        channels_[c.id] = std::move(c);
+      } else if (op == kOpMessage) {
+        if (body.size() < 22) break;
+        std::size_t moff = 0;
+        uint16_t ch_id = 0;
+        uint32_t seq = 0;
+        uint64_t lt = 0, pt = 0;
+        ReadU16(body.data(), body.size(), &moff, &ch_id);
+        ReadU32(body.data(), body.size(), &moff, &seq);
+        ReadU64(body.data(), body.size(), &moff, &lt);
+        ReadU64(body.data(), body.size(), &moff, &pt);
+        record_msg_stat(ch_id, lt);
+      }
+      valid_end = rec_end;
+      continue;
+    }
+    in_.seekg(static_cast<std::streamoff>(rlen), std::ios::cur);
+    if (!in_.good()) break;
+    cursor_ = rec_end;
+    valid_end = rec_end;
+  }
+
+  stats_.schema_count = static_cast<uint16_t>(schemas_.size());
+  stats_.channel_count = static_cast<uint32_t>(channels_.size());
+  data_end_limit_ = valid_end;
+  has_summary_channels_ = !channels_.empty();
   return true;
 }
 

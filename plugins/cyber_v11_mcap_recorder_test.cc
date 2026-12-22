@@ -625,6 +625,72 @@ TEST(V11McapRecorderPlayerTest, ChannelMessageTypesEmbedsProtobufSchemaAndFallba
   std::remove(path.c_str());
 }
 
+TEST(V11McapRecorderPlayerTest, TruncatedCrashRecoveryAndFsync) {
+  const std::string path =
+      "/tmp/cyber_v11_mcap_trunc_" + std::to_string(::getpid()) + ".mcap";
+  std::remove(path.c_str());
+
+  McapWriterOptions wopts;
+  wopts.compression = McapCompression::kZstd;
+  wopts.chunk_size_bytes = 96;  // Force multiple chunks
+  wopts.fsync_on_close = true;
+  wopts.fsync_on_chunk = true;
+
+  McapWriter writer;
+  ASSERT_TRUE(writer.Open(path, wopts));
+  const uint16_t sid = writer.AddSchema("demo.Msg", "raw", "");
+  const uint16_t cid = writer.AddChannel("/demo/ctrl", "raw", sid);
+  ASSERT_NE(cid, 0u);
+  for (uint32_t i = 0; i < 12; ++i) {
+    const std::string payload =
+        "ctrl_frame_payload_" + std::to_string(i) + "_padded_data";
+    ASSERT_TRUE(writer.WriteMessage(cid, i, 1000000ULL + i * 1000ULL,
+                                    1000000ULL + i * 1000ULL,
+                                    payload.data(), payload.size()));
+  }
+  ASSERT_TRUE(writer.Close());
+  ASSERT_GE(writer.statistics().chunk_count, 3u);
+
+  // Simulate abrupt power loss by truncating the tail (removes Footer,
+  // Summary, DataEnd, and part of the final chunk).
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  ASSERT_TRUE(in.is_open());
+  const auto full_size = static_cast<std::size_t>(in.tellg());
+  in.close();
+  ASSERT_GT(full_size, 200u);
+  const auto trunc_size = full_size / 2u;
+  ASSERT_EQ(::truncate(path.c_str(), static_cast<off_t>(trunc_size)), 0);
+
+  // Default strict mode must reject truncated MCAP.
+  McapStreamReader strict_reader;
+  std::string err;
+  EXPECT_FALSE(strict_reader.Open(path, McapReadOptions{}, &err));
+
+  // Recovery mode must recover intact leading chunks cleanly.
+  McapReadOptions ropts;
+  ropts.allow_truncated_recovery = true;
+  McapStreamReader rec_reader;
+  ASSERT_TRUE(rec_reader.Open(path, ropts, &err)) << err;
+  EXPECT_TRUE(rec_reader.is_truncated_recovered());
+  EXPECT_FALSE(rec_reader.footer_crc_valid());
+  ASSERT_EQ(rec_reader.channels().size(), 1u);
+  EXPECT_EQ(rec_reader.channels().at(cid).topic, "/demo/ctrl");
+  EXPECT_GT(rec_reader.statistics().message_count, 0u);
+  EXPECT_LT(rec_reader.statistics().message_count, 12u);
+
+  std::vector<McapMessage> recovered;
+  McapMessage msg;
+  std::string topic;
+  while (rec_reader.ReadNextMessage(&msg, &topic, &err)) {
+    EXPECT_EQ(topic, "/demo/ctrl");
+    recovered.push_back(std::move(msg));
+  }
+  EXPECT_TRUE(err.empty()) << err;
+  EXPECT_EQ(recovered.size(), rec_reader.statistics().message_count);
+  EXPECT_EQ(recovered.front().sequence, 0u);
+  std::remove(path.c_str());
+}
+
 }  // namespace record
 }  // namespace cyber
 }  // namespace apollo
