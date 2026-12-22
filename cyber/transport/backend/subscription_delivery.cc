@@ -38,6 +38,7 @@
 #include <unistd.h>
 #endif
 
+#include "cyber/base/rt_mutex.h"
 #include "cyber/message/raw_message.h"
 #include "cyber/transport/backend/callback_thread.h"
 #include "cyber/transport/backend/delivery_time.h"
@@ -204,11 +205,55 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
   DeliveryOptions opts;
   std::shared_ptr<Callback> callback;
   std::shared_ptr<DeliveryStats> stats;
+  // Fixed-capacity pre-allocated ring queue: zero heap allocations on 1 kHz
+  // push_back / pop_front hot paths (unlike std::deque chunk alloc/free).
+  struct RingQueue {
+    std::vector<std::unique_ptr<Item>> slots;
+    size_t head = 0;
+    size_t count = 0;
+
+    void init(size_t cap) {
+      slots.clear();
+      slots.resize(cap > 0 ? cap : 1);
+      head = 0;
+      count = 0;
+    }
+
+    bool empty() const noexcept { return count == 0; }
+    size_t size() const noexcept { return count; }
+
+    std::unique_ptr<Item>& front() noexcept { return slots[head]; }
+    std::unique_ptr<Item>& back() noexcept {
+      return slots[(head + count - 1) % slots.size()];
+    }
+
+    void push_back(std::unique_ptr<Item> item) noexcept {
+      slots[(head + count) % slots.size()] = std::move(item);
+      ++count;
+    }
+
+    void pop_front() noexcept {
+      slots[head].reset();
+      head = (head + 1) % slots.size();
+      --count;
+    }
+
+    void drain_to(std::vector<std::unique_ptr<Item>>& out) {
+      out.reserve(out.size() + count);
+      while (count > 0) {
+        out.push_back(std::move(slots[head]));
+        head = (head + 1) % slots.size();
+        --count;
+      }
+      head = 0;
+    }
+  };
+
   std::atomic<bool> accepting_fast{true};
-  std::mutex mtx;
-  std::condition_variable cv;
-  std::deque<std::unique_ptr<Item>> queue;
-  std::mutex pool_mtx;
+  base::RtMutex mtx;
+  base::RtConditionVariable cv;
+  RingQueue queue;
+  base::RtMutex pool_mtx;
   std::vector<std::unique_ptr<Item>> free_items;
   // Only used by asynchronous Reader<RawMessage> subscriptions. Each
   // subscription has its own cache. Queued or externally held messages
@@ -232,6 +277,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
   int slow_score = 0;
   bool slow = false;
   std::vector<std::thread::id> active;
+  bool dedicated_active = false;
 
   ~State() override {
     // Last handle destroyed inside its own callback. RunDedicated's shared
@@ -269,7 +315,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
     }
     msg->timestamp = 0;
     msg->message.clear();
-    std::lock_guard<std::mutex> lk(pool_mtx);
+    std::lock_guard<base::RtMutex> lk(pool_mtx);
     if (pool_closed || raw_cached >= raw_cache.size() ||
         raw_cached >= opts.capacity || recycled_bytes + cap > CacheLimit()) {
       return;
@@ -285,7 +331,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
     try {
       std::unique_ptr<message::RawMessage> msg;
       {
-        std::lock_guard<std::mutex> lk(pool_mtx);
+        std::lock_guard<base::RtMutex> lk(pool_mtx);
         // An application may retain a tiny message indefinitely. Never let
         // it pin a large previous frame's allocation. Bounded best-fit search
         // also avoids growing a smaller buffer and counting it as a hit.
@@ -324,7 +370,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
 
   std::unique_ptr<Item> AcquireItem() noexcept {
     {
-      std::lock_guard<std::mutex> lk(pool_mtx);
+      std::lock_guard<base::RtMutex> lk(pool_mtx);
       if (!free_items.empty()) {
         auto item = std::move(free_items.back());
         free_items.pop_back();
@@ -352,7 +398,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
     const size_t max_items =
         std::min<size_t>(static_cast<size_t>(opts.capacity), kMaxRecycledItems);
     const size_t max_pool_bytes = CacheLimit();
-    std::lock_guard<std::mutex> lk(pool_mtx);
+    std::lock_guard<base::RtMutex> lk(pool_mtx);
     if (pool_closed || !accepting_fast.load(std::memory_order_acquire) ||
         free_items.size() >= max_items ||
         recycled_bytes + item->cap > max_pool_bytes) {
@@ -370,7 +416,7 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
     std::vector<std::unique_ptr<Item>> dropped;
     decltype(raw_cache) dropped_raw;
     {
-      std::lock_guard<std::mutex> lk(pool_mtx);
+      std::lock_guard<base::RtMutex> lk(pool_mtx);
       pool_closed = true;
       raw_cache.swap(dropped_raw);
       raw_cached = 0;
@@ -505,6 +551,9 @@ struct SubscriptionDelivery::State : DeliveryStateBase {
 
   bool StartDedicated(const std::shared_ptr<State>& self);
   void RunDedicated(const std::shared_ptr<State>& self);
+  void ExecuteItem(std::unique_ptr<Item> item, std::shared_ptr<Callback> cb,
+                   bool* invoked_out = nullptr,
+                   uint64_t* elapsed_out = nullptr) noexcept;
   void ProcessOne(const std::shared_ptr<DeliveryStateBase>& self) override;
   bool EnqueueReady(const std::shared_ptr<DeliveryStateBase>& self,
                     bool slow_queue);
@@ -782,7 +831,7 @@ class DeliveryPool {
 
 bool SubscriptionDelivery::State::StartDedicated(
     const std::shared_ptr<State>& self) {
-  std::unique_lock<std::mutex> lk(mtx);
+  std::unique_lock<base::RtMutex> lk(mtx);
   dedicated = StartCallbackThread([self] { self->RunDedicated(self); });
   worker_id = dedicated.get_id();
   worker_joined = false;
@@ -795,22 +844,87 @@ bool SubscriptionDelivery::State::StartDedicated(
   return true;
 }
 
+void SubscriptionDelivery::State::ExecuteItem(
+    std::unique_ptr<Item> item, std::shared_ptr<Callback> cb,
+    bool* invoked_out, uint64_t* elapsed_out) noexcept {
+  const DeliveryOptions& o = opts;
+  const int64_t dispatch_steady = SteadyNowNs();
+  int64_t queue_ns_signed = dispatch_steady - item->ingress_steady_ns;
+  if (queue_ns_signed < 0) {
+    queue_ns_signed = 0;
+  }
+  const uint64_t queue_ns = static_cast<uint64_t>(queue_ns_signed);
+  MaxField(&DeliveryStats::max_queue_ns, queue_ns);
+  bool deliver = true;
+  if (o.max_queue_age_ms > 0 && queue_ns >= MsToNs(o.max_queue_age_ms)) {
+    IncField(&DeliveryStats::expired);
+    deliver = false;
+  }
+  if (deliver && o.lifespan_ms > 0) {
+    const uint64_t life = MsToNs(o.lifespan_ms);
+    if (item->initial_age_ns >= life ||
+        queue_ns >= life - item->initial_age_ns) {
+      IncField(&DeliveryStats::expired);
+      deliver = false;
+    } else {
+      uint64_t age = 0;
+      const TtlStatus status =
+          CheckTtl(o, item->info.send_time(), WallNowNs(), &age);
+      if (status != TtlStatus::kOk) {
+        IncTimeFail(status == TtlStatus::kInvalid);
+        deliver = false;
+      }
+    }
+  }
+
+  bool invoked = false;
+  uint64_t callback_elapsed = 0;
+  if (deliver) {
+    invoked = cb && *cb;
+    callback_elapsed = Invoke(
+        cb, item->size == 0 ? nullptr : item->buf.get(),
+        item->size, item->info, item->ingress_steady_ns,
+        o.trace_timing ? &item->timing : nullptr, std::move(item->raw),
+        item->reused_raw);
+  }
+  cb.reset();
+  RecycleItem(std::move(item));
+  if (invoked_out) *invoked_out = invoked;
+  if (elapsed_out) *elapsed_out = callback_elapsed;
+}
+
 void SubscriptionDelivery::State::RunDedicated(
     const std::shared_ptr<State>& self) {
+  (void)self;
 #if defined(__linux__)
   (void)pthread_setname_np(pthread_self(), "cyber-dedicated");
 #endif
   const int error = ApplyCallbackThreadSettings(opts.worker_thread);
-  std::unique_lock<std::mutex> lk(mtx);
+  std::unique_lock<base::RtMutex> lk(mtx);
   worker_error = error;
   worker_ready = true;
   cv.notify_all();
   while (error == 0 && accepting) {
     cv.wait(lk, [this] { return !accepting || !queue.empty(); });
     if (!accepting) break;
+    // Drain directly under the already-held PI mutex: halves lock/unlock
+    // operations from 4 to 2 per message and avoids active vector churn.
+    std::unique_ptr<Item> item = std::move(queue.front());
+    queue.pop_front();
+    if (opts.trace_timing) item->timing.dequeued_ns = SteadyNowNs();
+    bytes -= item->size;
+    SyncPending();
+    dedicated_active = true;
+    std::shared_ptr<Callback> cb = callback;
     lk.unlock();
-    ProcessOne(self);
+
+    ExecuteItem(std::move(item), std::move(cb));
+
     lk.lock();
+    dedicated_active = false;
+    if (!accepting) {
+      cv.notify_all();
+    }
   }
 }
 
@@ -820,7 +934,7 @@ void SubscriptionDelivery::State::ProcessOne(
   std::unique_ptr<Item> item;
   std::shared_ptr<Callback> cb;
   {
-    std::lock_guard<std::mutex> lk(s.mtx);
+    std::lock_guard<base::RtMutex> lk(s.mtx);
     if (!s.accepting || s.queue.empty()) {
       s.scheduled = false;
       return;
@@ -834,57 +948,16 @@ void SubscriptionDelivery::State::ProcessOne(
     cb = s.callback;
   }
 
-  const DeliveryOptions& o = s.opts;
-  const int64_t dispatch_steady = SteadyNowNs();
-  int64_t queue_ns_signed = dispatch_steady - item->ingress_steady_ns;
-  if (queue_ns_signed < 0) {
-    queue_ns_signed = 0;
-  }
-  const uint64_t queue_ns = static_cast<uint64_t>(queue_ns_signed);
-  s.MaxField(&DeliveryStats::max_queue_ns, queue_ns);
-  bool deliver = true;
-  if (o.max_queue_age_ms > 0 && queue_ns >= MsToNs(o.max_queue_age_ms)) {
-    s.IncField(&DeliveryStats::expired);
-    deliver = false;
-  }
-  if (deliver && o.lifespan_ms > 0) {
-    const uint64_t life = MsToNs(o.lifespan_ms);
-    if (item->initial_age_ns >= life ||
-        queue_ns >= life - item->initial_age_ns) {
-      s.IncField(&DeliveryStats::expired);
-      deliver = false;
-    } else {
-      uint64_t age = 0;
-      const TtlStatus status =
-          CheckTtl(o, item->info.send_time(), WallNowNs(), &age);
-      if (status != TtlStatus::kOk) {
-        s.IncTimeFail(status == TtlStatus::kInvalid);
-        deliver = false;
-      }
-    }
-  }
-
   bool invoked = false;
   uint64_t callback_elapsed = 0;
-  if (deliver) {
-    invoked = cb && *cb;
-    callback_elapsed = s.Invoke(
-        cb, item->size == 0 ? nullptr : item->buf.get(),
-        item->size, item->info, item->ingress_steady_ns,
-        o.trace_timing ? &item->timing : nullptr, std::move(item->raw),
-        item->reused_raw);
-  }
-  cb.reset();
-  s.RecycleItem(std::move(item));
+  s.ExecuteItem(std::move(item), std::move(cb), &invoked, &callback_elapsed);
 
   bool requeue = false;
   bool slow_queue = false;
   {
-    std::lock_guard<std::mutex> lk(s.mtx);
+    std::lock_guard<base::RtMutex> lk(s.mtx);
     s.RemoveSelfActiveLocked();
-    if (o.mode == DeliveryMode::kDedicated) {
-      // The dedicated worker drains this queue directly. Never submit a
-      // second consumer to the shared pool, even when the callback is slow.
+    if (s.opts.mode == DeliveryMode::kDedicated) {
       if (!s.accepting) s.cv.notify_all();
       return;
     }
@@ -897,7 +970,9 @@ void SubscriptionDelivery::State::ProcessOne(
       requeue = true;
       slow_queue = s.slow;
     }
-    s.cv.notify_all();
+    if (!s.accepting) {
+      s.cv.notify_all();
+    }
   }
   if (requeue) {
     s.EnqueueReady(self, slow_queue);
@@ -909,9 +984,9 @@ bool SubscriptionDelivery::State::EnqueueReady(
   if (DeliveryPool::Instance().Enqueue(self, slow_queue)) {
     return true;
   }
-  std::deque<std::unique_ptr<Item>> dropped;
+  std::vector<std::unique_ptr<Item>> dropped;
   {
-    std::lock_guard<std::mutex> lk(mtx);
+    std::lock_guard<base::RtMutex> lk(mtx);
     scheduled = false;
     if (!queue.empty()) {
       GlobalDeliveryStats().cancelled.fetch_add(queue.size(),
@@ -919,7 +994,7 @@ bool SubscriptionDelivery::State::EnqueueReady(
       if (stats) {
         stats->cancelled.fetch_add(queue.size(), std::memory_order_relaxed);
       }
-      dropped.swap(queue);
+      queue.drain_to(dropped);
       bytes = 0;
       SyncPending();
     }
@@ -949,6 +1024,7 @@ std::shared_ptr<SubscriptionDelivery> SubscriptionDelivery::Create(
     state->owned_raw = callback.target<OwnedRawCallback>() != nullptr;
     if (state->owned_raw) state->recycle_owner = state;
     state->callback = std::make_shared<Callback>(std::move(callback));
+    state->queue.init(effective.capacity);
     state->active.reserve(4);
     auto result = std::shared_ptr<SubscriptionDelivery>(
         new SubscriptionDelivery(state));
@@ -972,7 +1048,7 @@ SubscriptionDelivery::~SubscriptionDelivery() {
     return;
   }
   {
-    std::unique_lock<std::mutex> lk(st->mtx);
+    std::unique_lock<base::RtMutex> lk(st->mtx);
     if (!st->accepting) {
       // Stop() already released queued work and callback; a running invocation
       // owns its own State/callback and must not be waited on from here.
@@ -1037,7 +1113,7 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
       const TtlStatus status =
           CheckTtl(o, info.send_time(), WallNowNs(), &age);
       if (status != TtlStatus::kOk) {
-        std::lock_guard<std::mutex> lk(s.mtx);
+        std::lock_guard<base::RtMutex> lk(s.mtx);
         if (!s.accepting) {
           s.IncField(&DeliveryStats::cancelled);
         } else {
@@ -1048,7 +1124,7 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
     }
     std::shared_ptr<Callback> cb;
     {
-      std::lock_guard<std::mutex> lk(s.mtx);
+      std::lock_guard<base::RtMutex> lk(s.mtx);
       if (!s.accepting) {
         s.IncField(&DeliveryStats::cancelled);
         return;
@@ -1071,15 +1147,17 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
                    o.trace_timing ? &timing : nullptr);
     cb.reset();
     {
-      std::lock_guard<std::mutex> lk(s.mtx);
+      std::lock_guard<base::RtMutex> lk(s.mtx);
       s.RemoveSelfActiveLocked();
-      s.cv.notify_all();
+      if (!s.accepting) {
+        s.cv.notify_all();
+      }
     }
     return;
   }
 
   if (size > o.max_bytes) {
-    std::lock_guard<std::mutex> lk(s.mtx);
+    std::lock_guard<base::RtMutex> lk(s.mtx);
     if (!s.accepting) {
       s.IncField(&DeliveryStats::cancelled);
     } else {
@@ -1092,7 +1170,7 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
     const TtlStatus status =
         CheckTtl(o, info.send_time(), WallNowNs(), &initial_age);
     if (status != TtlStatus::kOk) {
-      std::lock_guard<std::mutex> lk(s.mtx);
+      std::lock_guard<base::RtMutex> lk(s.mtx);
       if (!s.accepting) {
         s.IncField(&DeliveryStats::cancelled);
       } else {
@@ -1107,7 +1185,7 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
   const bool copy_raw = s.owned_raw && size != 0;
   if (!item || !(copy_raw ? s.CopyRaw(item.get(), data, size)
                           : item->CopyFrom(data, size))) {
-    std::lock_guard<std::mutex> lk(s.mtx);
+    std::lock_guard<base::RtMutex> lk(s.mtx);
     if (!s.accepting) {
       s.IncField(&DeliveryStats::cancelled);
     } else {
@@ -1131,7 +1209,7 @@ void SubscriptionDelivery::Submit(const void* data, size_t size,
   bool need_schedule = false;
   bool slow_queue = false;
   {
-    std::unique_lock<std::mutex> lk(s.mtx);
+    std::unique_lock<base::RtMutex> lk(s.mtx);
     if (!s.accepting) {
       s.IncField(&DeliveryStats::cancelled);
       return;
@@ -1203,11 +1281,11 @@ void SubscriptionDelivery::State::Stop() {
   if (InheritedDedicated()) return;
   State& s = *this;
   std::shared_ptr<Callback> released;
-  std::deque<std::unique_ptr<State::Item>> dropped;
+  std::vector<std::unique_ptr<State::Item>> dropped;
   bool owns_release = false;
   std::thread joiner;
   const auto caller = std::this_thread::get_id();
-  std::unique_lock<std::mutex> lk(s.mtx);
+  std::unique_lock<base::RtMutex> lk(s.mtx);
   if (s.releasing_id == caller) return;  // capture destructor re-entered Stop
   if (s.accepting) {
     s.accepting = false;
@@ -1219,7 +1297,7 @@ void SubscriptionDelivery::State::Stop() {
         s.stats->cancelled.fetch_add(s.queue.size(),
                                      std::memory_order_relaxed);
       }
-      dropped.swap(s.queue);
+      s.queue.drain_to(dropped);
       s.bytes = 0;
       s.SyncPending();
     }
@@ -1240,14 +1318,14 @@ void SubscriptionDelivery::State::Stop() {
   s.DrainPool();
   released.reset();
   if (owns_release) {
-    std::lock_guard<std::mutex> release_lock(s.mtx);
+    std::lock_guard<base::RtMutex> release_lock(s.mtx);
     s.releasing_id = {};
     s.callback_released = true;
     s.cv.notify_all();
   }
   if (joiner.joinable()) {
     joiner.join();
-    std::lock_guard<std::mutex> join_lock(s.mtx);
+    std::lock_guard<base::RtMutex> join_lock(s.mtx);
     s.worker_joined = true;
     s.worker_id = {};
     s.cv.notify_all();
@@ -1255,7 +1333,8 @@ void SubscriptionDelivery::State::Stop() {
   if (self_active) return;
   lk.lock();
   s.cv.wait(lk, [&s] {
-    return s.active.empty() && s.callback_released && s.worker_joined;
+    return s.active.empty() && !s.dedicated_active && s.callback_released &&
+           s.worker_joined;
   });
 }
 
