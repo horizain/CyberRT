@@ -1,4 +1,4 @@
-# CyberRT V11 运维与工业部署指南 (`v11.0.0-rc2` 候选)
+# CyberRT V11 运维与工业部署指南 (`v11.0.0`)
 
 从旧版升级前请先核对 [RC2 安装、协议迁移、回退和验收](RC2_ACCEPTANCE.md)。新版工具支持离线执行 `cyber_v11_ctl --json shm check`。
 
@@ -236,11 +236,13 @@ cyber_recorder play -f run.mcap --zero-dds -r 1.0 --clock --clock-hz 100 --clock
 
 ---
 
-## 7. Apollo v10 → `v11.0.0-rc2` 升级迁移要点
+## 7. Apollo v10 / RC → `v11.0.0` 升级迁移要点
 
 1. **构建基线升级**：最低要求 C++20 编译器与 CMake 3.22+；下游工程通过 `find_package(CyberRT 11.0 REQUIRED COMPONENTS core record proto)` 接入 `CyberRT::cyber`。
 2. **零 DDS 边缘模式**：显式配置 `CYBER_ENABLE_DDS=OFF` 构建时，跨进程通信需加载 `libcyber_transport_zenoh.so` 或 `libcyber_transport_iceoryx2.so`（通过 `--plugin` 或 `CYBER_ZENOH_PLUGIN_PATH`）。
 3. **默认运行时行为变更**：默认启用 `FutexNotifier` + `PosixSegment` 与 `CLOCK_MONOTONIC` `RtTimer`；默认关闭 1 GB `ProtobufArenaManager` 预分配；`CYBER_BUILD_PYTHON` 默认为 `OFF`，原 Python CLI（`cyber_channel`/`cyber_node`/`cyber_service`）在零 DDS 模式下由 `cyber_v11_ctl` 与 `cyber_monitor` 替代。
+4. **SHM 头部 `CYBRSHM2` v2 与 C++ 公共结构体 ABI 重编要求**：`v11.0.0` 已移除 `State`/`Block` 虚析构并引入 `CYBRSHM2` v2 校验，同时调整了 `ReaderConfig`/`DeliveryOptions`/`DeliveryStats` 布局。升级前须停止旧版进程并清理旧 `/dev/shm/cyber_shm_*`，核心、插件与业务应用须使用同一套头文件全量重编并成组切换。
+5. **治理控制面 ACL 与 MCAP 断电恢复**：启用 `enforce = true` 严格 ACL 时，需按需放行 `/cyber/health/heartbeat`（Topic pub/sub）与 `/cyber/lifecycle/**`（RPC serve/call）。MCAP 录制默认在 `Close()` 时执行 `fsync`（可选 `fsync_on_chunk = true`），对异常断电截断的 `.mcap` 文件可在 `McapReadOptions` 中启用 `allow_truncated_recovery = true` 顺序恢复完整 Chunk。
 
 ---
 

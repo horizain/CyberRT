@@ -2,7 +2,17 @@
 
 All notable changes to CyberRT V11 (`v11-dev`) are documented in this file.
 
-## [Unreleased] — v11.0.0-rc3 candidates
+## [v11.0.0] - 2026-12-22
+
+### GA Release Readiness, Security & Durability Hardening
+- **Packaging & CI release gate**: Cleared default `CYBER_PACKAGE_PRERELEASE` (`""` for `11.0.0` GA), added `-DCYBER_REQUIRE_NATIVE_PLUGINS=ON` hard-fail guard against silent Zenoh/iceoryx2 shim fallback, enabled `tags: ['v11.*']` CI triggers, and aligned subproject versions (`cyber/tools`, `cyber/examples`) to `11.0.0`.
+- **Control-plane ACL enforcement**: Enforced `HybridTransportRouter::Authorize()` across `HeartbeatEmitter::EmitOnce()`, `LifecycleNode::StartControlPlane()`, and `LifecycleClient::{GetState,ChangeState}` so strict `SecurityPolicy` governs heartbeat and lifecycle RPC traffic.
+- **MCAP crash durability & truncated recovery**: Added `McapWriterOptions::{fsync_on_close,fsync_on_chunk}` (`fsync`/`fdatasync` + parent directory sync) and `McapReadOptions::allow_truncated_recovery` sequential chunk recovery in `McapStreamReader` for power-loss-truncated bags.
+- **GA Upgrade & ABI Notice**:
+  - **SHM layout `CYBRSHM2` v2 (`5f0cf45`)**: Removed virtual destructors from `State`/`Block` and added cross-process magic/version checks. Stop pre-RC3 processes and clean `/dev/shm/cyber_shm_*` before starting `v11.0.0`.
+  - **C++ inline struct ABI**: `ReaderConfig`, `DeliveryOptions`, and `DeliveryStats` (including `alignas(64)`) changed layout relative to RC1/RC2 under unchanged `libcyber.so.11` SONAME and plugin ABI `6`. Rebuild and deploy core, plugins, components, and applications together.
+
+## [v11.0.0-rc3] - 2026-12-21
 
 ### RC3 hardening, runtime governance & hot-path convergence (#60–#64)
 

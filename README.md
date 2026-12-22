@@ -16,7 +16,7 @@ CyberRT v11 基于 Apollo CyberRT v10.0.0 演进，在保持核心 API 兼容的
 
 ## v11 核心升级
 
-RC2 候选包使用 `libcyber.so.11`、传输插件 ABI 6 和默认 v4 通知环。旧部署请先阅读[安装、协议迁移、回退和性能验收](docs/RC2_ACCEPTANCE.md)。下文 S1–S10 是历史测试结果。新版混跑基准从计划节拍统计控制时延，并单列借用后的传输时延。
+`v11.0.0` 发布包使用 `libcyber.so.11`、传输插件 ABI 6、`CYBRSHM2` v2 SHM 头部和默认 v4 通知环。从旧版/RC 升级请先阅读[安装、协议迁移、回退和性能验收](docs/RC2_ACCEPTANCE.md)与 [V11 运维手册](docs/V11_OPERATIONS_GUIDE.md)。下文 S1–S10 是历史测试结果。新版混跑基准从计划节拍统计控制时延，并单列借用后的传输时延。
 
 - **Phase 0 — 现代工程基建**：CMake 3.22+ / C++20、`CMakePresets.json`（`default`、`edge-no-dds`、`arm64-cross`）、Out-of-tree Protobuf 编译、无锁 3-bit HDR 延迟直方图（`cyber/statistics/metrics.h`）、`cyber_v11_bench` 与 `cyber/benchmark/ci_gate.py` 性能门禁。
 - **Phase 1 — 实时性与 SHM 内核重构**：
@@ -34,7 +34,7 @@ RC2 候选包使用 `libcyber.so.11`、传输插件 ABI 6 和默认 v4 通知环
 - **Phase 3 — 生态工具链**：
   - 原生 MCAP v0 读写器（`none`/`lz4`/`zstd` + IEEE CRC32 + `ProtoDesc` 转 `FileDescriptorSet`）与 `cyber_recorder convert --to-mcap`；
   - ROS 2 Jazzy `ros_bridge` 双向消息转换（`LaserScan`、`PointCloud2`、`Odometry`、`TFMessage`）。
-- **Phase 4 — 工业化与发布就绪（`v11.0.0-rc1`）**：
+- **Phase 4 — 工业化与发布就绪（`v11.0.0`）**：
   - **QoS 契约（自 ABI v4 引入）**：`QosReliability`、`QosDurability`（`kTransientLocal` 锁存）、`depth` 与 `deadline_ms`/`liveliness_lease_ms` 透传；
   - **生命周期与看门狗**：`LifecycleNode` 状态机、`V11Watchdog` 故障检测/退避重启与 `cyber_v11_ctl`（`lifecycle` / `health watch` / `security check`）；
   - **安全与可观测性**：`SecurityPolicy`（Topic/RPC/Parameter ACL + Zenoh TLS/mTLS）与 `V11MetricsExporter`（`/metrics`、`/healthz`、`/topology`）；
