@@ -31,6 +31,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cyber/base/rt_mutex.h"
+
 namespace apollo {
 namespace cyber {
 
@@ -64,10 +66,10 @@ class Worker {
   bool running() const {
     return state_.load(std::memory_order_acquire) == State::kRunning;
   }
-  bool PrepareStartLocked(std::unique_lock<std::mutex>& lock);
+  bool PrepareStartLocked(std::unique_lock<base::RtMutex>& lock);
   bool StartLocked(std::function<void()> loop);
   // Returns true to the caller responsible for descriptor cleanup.
-  bool StopLocked(std::unique_lock<std::mutex>& lock, int wake_fd);
+  bool StopLocked(std::unique_lock<base::RtMutex>& lock, int wake_fd);
 
  private:
   enum class State { kIdle, kRunning, kStopping };
@@ -77,7 +79,7 @@ class Worker {
   bool joinable_ = false;
   bool joining_ = false;
   uint64_t completed_joins_ = 0;
-  std::condition_variable joined_;
+  base::RtConditionVariable joined_;
 };
 
 }  // namespace timer_internal
@@ -122,7 +124,7 @@ class RtTimer {
   int stop_fd_ = -1;
   std::atomic<uint64_t> ticks_{0};
   std::atomic<uint64_t> overruns_{0};
-  std::mutex lifecycle_mtx_;
+  base::RtMutex lifecycle_mtx_;
   timer_internal::Worker worker_;
 };
 
@@ -186,9 +188,10 @@ class RtTimerGroup {
   int epoll_fd_ = -1;
   int wake_fd_ = -1;
   std::atomic<uint64_t> next_id_{1};
-  mutable std::mutex mtx_;
-  std::condition_variable callback_done_cv_;
-  TimerId in_flight_id_ = kInvalidTimerId;
+  mutable base::RtMutex mtx_;
+  base::RtConditionVariable callback_done_cv_;
+  std::atomic<TimerId> in_flight_id_{kInvalidTimerId};
+  std::atomic<uint32_t> remove_waiters_{0};
   std::thread::id worker_tid_{};
   std::unordered_map<TimerId, std::shared_ptr<TimerEntry>> entries_;
   timer_internal::Worker worker_;

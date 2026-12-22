@@ -386,17 +386,17 @@ TEST(RtTimerTest, RestartInsideSelfStopIsRejectedWithoutSelfJoin) {
 }
 
 TEST(RtTimerTest, StopWaiterDoesNotJoinTheNextWorker) {
-  std::mutex mutex;
+  base::RtMutex mutex;
   timer_internal::Worker worker;
   std::promise<void> release;
   auto gate = release.get_future();
-  std::unique_lock<std::mutex> lock(mutex);
+  std::unique_lock<base::RtMutex> lock(mutex);
   ASSERT_TRUE(worker.StartLocked([&] { gate.wait(); }));
 
   // Only the first join can unlock mutex. Its worker cannot exit until
   // the second stopper owns mutex and is about to wait for that join.
   auto waiter = std::async(std::launch::async, [&] {
-    std::unique_lock<std::mutex> other(mutex);
+    std::unique_lock<base::RtMutex> other(mutex);
     release.set_value();
     return worker.StopLocked(other, -1);
   });
@@ -601,6 +601,66 @@ TEST(RtThreadConfigAndMlockTest, InvalidConfigsAndMlockSmoke) {
   const bool locked = LockProcessMemory(/*prefault_stack=*/true);
   (void)locked;
   SUCCEED();
+}
+
+
+TEST(RtTimerTest, RtMutexPriorityInheritanceAndMonotonicCondVar) {
+  base::RtMutex mtx;
+  base::RtConditionVariable cv;
+#if defined(__linux__) && defined(PTHREAD_PRIO_INHERIT)
+  EXPECT_TRUE(mtx.prio_inherit_enabled());
+#endif
+  bool ready = false;
+  std::thread producer([&] {
+    std::this_thread::sleep_for(2ms);
+    {
+      std::lock_guard<base::RtMutex> lk(mtx);
+      ready = true;
+    }
+    cv.notify_one();
+  });
+  {
+    std::unique_lock<base::RtMutex> lk(mtx);
+    cv.wait(lk, [&] { return ready; });
+  }
+  EXPECT_TRUE(ready);
+  producer.join();
+}
+
+TEST(RtTimerGroupTest, OneKhzLocklessExitAndConcurrentRemove) {
+  RtTimerGroup group;
+  std::atomic<uint64_t> count{0};
+  std::promise<void> entered;
+  auto entered_fut = entered.get_future();
+  std::atomic<bool> hold_release{false};
+  std::atomic<bool> signaled{false};
+
+  const auto id = group.AddTimer(1000, [&] {
+    const uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (c == 5 && !signaled.exchange(true)) {
+      entered.set_value();
+      while (!hold_release.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+  });
+  ASSERT_NE(id, RtTimerGroup::kInvalidTimerId);
+  ASSERT_TRUE(group.Start());
+  ASSERT_EQ(entered_fut.wait_for(2s), std::future_status::ready);
+
+  // External RemoveTimer must block until the in-flight callback exits via the
+  // Dekker in_flight_id_ / remove_waiters_ handshake.
+  std::atomic<bool> removed{false};
+  std::thread remover([&] {
+    EXPECT_TRUE(group.RemoveTimer(id));
+    removed.store(true, std::memory_order_release);
+  });
+  std::this_thread::sleep_for(10ms);
+  EXPECT_FALSE(removed.load(std::memory_order_acquire));
+  hold_release.store(true, std::memory_order_release);
+  remover.join();
+  EXPECT_TRUE(removed.load(std::memory_order_acquire));
+  group.Stop();
 }
 
 }  // namespace cyber

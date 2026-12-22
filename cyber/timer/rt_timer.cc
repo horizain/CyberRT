@@ -140,7 +140,7 @@ bool ApplyRtThreadConfig(const RtThreadConfig& cfg) {
 }
 
 bool timer_internal::Worker::PrepareStartLocked(
-    std::unique_lock<std::mutex>& lock) {
+    std::unique_lock<base::RtMutex>& lock) {
   if (joining_ || state_.load(std::memory_order_acquire) != State::kIdle) {
     return false;
   }
@@ -180,7 +180,7 @@ bool timer_internal::Worker::StartLocked(std::function<void()> loop) {
   return true;
 }
 
-bool timer_internal::Worker::StopLocked(std::unique_lock<std::mutex>& lock,
+bool timer_internal::Worker::StopLocked(std::unique_lock<base::RtMutex>& lock,
                                         int wake_fd) {
   if (joining_) {
     // A callback must never wait for its own join to finish.
@@ -232,7 +232,7 @@ RtTimer::RtTimer(uint64_t period_us, std::function<void()> callback,
 RtTimer::~RtTimer() { Stop(); }
 
 void RtTimer::SetThreadConfig(const RtThreadConfig& cfg) {
-  std::lock_guard<std::mutex> lg(lifecycle_mtx_);
+  std::lock_guard<base::RtMutex> lg(lifecycle_mtx_);
   thread_cfg_ = cfg;
 }
 
@@ -255,7 +255,7 @@ bool RtTimer::Start() {
     return false;
   }
 
-  std::unique_lock<std::mutex> lock(lifecycle_mtx_);
+  std::unique_lock<base::RtMutex> lock(lifecycle_mtx_);
   if (worker_.running()) {
     return true;
   }
@@ -300,7 +300,7 @@ bool RtTimer::Start() {
 }
 
 void RtTimer::Stop() {
-  std::unique_lock<std::mutex> lock(lifecycle_mtx_);
+  std::unique_lock<base::RtMutex> lock(lifecycle_mtx_);
   if (worker_.StopLocked(lock, stop_fd_)) CloseFdsLocked();
 }
 
@@ -353,13 +353,13 @@ RtTimerGroup::~RtTimerGroup() {
   Stop();
   // Destroy captured objects outside the lock, just like RemoveTimer.
   decltype(entries_) retired;
-  std::lock_guard<std::mutex> lk(mtx_);
+  std::lock_guard<base::RtMutex> lk(mtx_);
   CloseAllLocked();
   retired.swap(entries_);
 }
 
 void RtTimerGroup::SetThreadConfig(const RtThreadConfig& cfg) {
-  std::lock_guard<std::mutex> lk(mtx_);
+  std::lock_guard<base::RtMutex> lk(mtx_);
   thread_cfg_ = cfg;
 }
 
@@ -450,7 +450,7 @@ RtTimerGroup::TimerId RtTimerGroup::AddTimer(uint64_t period_us,
            << ")";
     return kInvalidTimerId;
   }
-  std::lock_guard<std::mutex> lk(mtx_);
+  std::lock_guard<base::RtMutex> lk(mtx_);
   if (!EnsureInfraLocked()) {
     return kInvalidTimerId;
   }
@@ -496,7 +496,7 @@ bool RtTimerGroup::RemoveTimer(TimerId id) {
   }
   std::shared_ptr<TimerEntry> removed;
   {
-    std::unique_lock<std::mutex> lk(mtx_);
+    std::unique_lock<base::RtMutex> lk(mtx_);
     auto it = entries_.find(id);
     if (it == entries_.end()) {
       return false;
@@ -504,15 +504,20 @@ bool RtTimerGroup::RemoveTimer(TimerId id) {
     removed = std::move(it->second);
     entries_.erase(it);
     CloseTimerLocked(*removed);
-    if (in_flight_id_ == id && std::this_thread::get_id() != worker_tid_) {
-      callback_done_cv_.wait(lk, [this, id]() { return in_flight_id_ != id; });
+    if (in_flight_id_.load(std::memory_order_acquire) == id &&
+        std::this_thread::get_id() != worker_tid_) {
+      remove_waiters_.fetch_add(1, std::memory_order_seq_cst);
+      callback_done_cv_.wait(lk, [this, id]() {
+        return in_flight_id_.load(std::memory_order_seq_cst) != id;
+      });
+      remove_waiters_.fetch_sub(1, std::memory_order_acq_rel);
     }
   }
   return true;
 }
 
 bool RtTimerGroup::Start() {
-  std::unique_lock<std::mutex> lock(mtx_);
+  std::unique_lock<base::RtMutex> lock(mtx_);
   if (worker_.running()) {
     return true;
   }
@@ -548,13 +553,13 @@ bool RtTimerGroup::Start() {
 }
 
 void RtTimerGroup::Stop() {
-  std::unique_lock<std::mutex> lock(mtx_);
+  std::unique_lock<base::RtMutex> lock(mtx_);
   if (worker_.StopLocked(lock, wake_fd_)) DisarmAllLocked();
 }
 
 bool RtTimerGroup::GetStats(TimerId id, uint64_t* ticks,
                             uint64_t* overruns) const {
-  std::lock_guard<std::mutex> lk(mtx_);
+  std::lock_guard<base::RtMutex> lk(mtx_);
   auto it = entries_.find(id);
   if (it == entries_.end() || !it->second) {
     return false;
@@ -569,7 +574,7 @@ bool RtTimerGroup::GetStats(TimerId id, uint64_t* ticks,
 }
 
 size_t RtTimerGroup::Size() const {
-  std::lock_guard<std::mutex> lk(mtx_);
+  std::lock_guard<base::RtMutex> lk(mtx_);
   return entries_.size();
 }
 
@@ -579,15 +584,15 @@ void RtTimerGroup::RunLoop(int epfd, const RtThreadConfig& thread_cfg) {
     return;
   }
   {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<base::RtMutex> lk(mtx_);
     worker_tid_ = std::this_thread::get_id();
   }
   struct WorkerExitGuard {
     RtTimerGroup* self;
     ~WorkerExitGuard() {
-      std::lock_guard<std::mutex> lk(self->mtx_);
+      std::lock_guard<base::RtMutex> lk(self->mtx_);
       self->worker_tid_ = std::thread::id{};
-      self->in_flight_id_ = kInvalidTimerId;
+      self->in_flight_id_.store(kInvalidTimerId, std::memory_order_seq_cst);
       self->callback_done_cv_.notify_all();
     }
   } worker_exit_guard{this};
@@ -613,7 +618,7 @@ void RtTimerGroup::RunLoop(int epfd, const RtThreadConfig& thread_cfg) {
       // never consume timerfds or retain callbacks before dispatch.
       uint64_t periods[kMaxEvents];
       {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard<base::RtMutex> lk(mtx_);
         if (!worker_.running()) return;
         for (int i = 0; i < n; ++i) {
           const TimerId id = events[i].data.u64;
@@ -640,7 +645,7 @@ void RtTimerGroup::RunLoop(int epfd, const RtThreadConfig& thread_cfg) {
     // replace another ready timer. Leave undispatched oneshots restartable.
     for (int i = 0; i < n; ++i) {
       {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard<base::RtMutex> lk(mtx_);
         if (!worker_.running()) return;
         const uint64_t tag = events[i].data.u64;
         if (tag == kWakeEventTag) {
@@ -657,7 +662,7 @@ void RtTimerGroup::RunLoop(int epfd, const RtThreadConfig& thread_cfg) {
         if (r != sizeof(expirations) || expirations == 0) continue;
 
         entry = it->second;
-        in_flight_id_ = entry->id;
+        in_flight_id_.store(entry->id, std::memory_order_release);
         entry->ticks.fetch_add(1, std::memory_order_release);
         if (expirations > 1) {
           entry->overruns.fetch_add(expirations - 1, std::memory_order_relaxed);
@@ -668,13 +673,19 @@ void RtTimerGroup::RunLoop(int epfd, const RtThreadConfig& thread_cfg) {
         struct InFlightGuard {
           RtTimerGroup* self;
           ~InFlightGuard() {
-            std::lock_guard<std::mutex> lk(self->mtx_);
-            self->in_flight_id_ = kInvalidTimerId;
-            self->callback_done_cv_.notify_all();
+            // Dekker seq_cst pair with RemoveTimer's remove_waiters_++:
+            // skips mutex lock and cond_broadcast completely on steady-state
+            // 1 kHz ticks when no external thread is removing this timer.
+            self->in_flight_id_.store(kInvalidTimerId,
+                                      std::memory_order_seq_cst);
+            if (self->remove_waiters_.load(std::memory_order_seq_cst) > 0) {
+              std::lock_guard<base::RtMutex> lk(self->mtx_);
+              self->callback_done_cv_.notify_all();
+            }
           }
         } in_flight_guard{this};
         if (!InvokeTimerTask(entry->callback, entry->id) && !entry->oneshot) {
-          std::lock_guard<std::mutex> lk(mtx_);
+          std::lock_guard<base::RtMutex> lk(mtx_);
           // RemoveTimer may already have closed this fd and set it to -1.
           DisarmTimerFd(entry->fd);
         }
