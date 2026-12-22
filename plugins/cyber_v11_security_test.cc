@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "cyber/cyber.h"
+#include "cyber/node/lifecycle_node.h"
+#include "cyber/sysmo/watchdog.h"
 #include "cyber/message/raw_message.h"
 #include "cyber/node/node.h"
 #include "cyber/parameter/parameter.h"
@@ -600,6 +602,106 @@ TEST(SecurityPolicyTest, ConfusedDeputyPublisherHandleChannelMismatchDenied) {
   EXPECT_TRUE(router->PublishWithHandle(local, ok_handle, "/telemetry",
                                         payload.data(), payload.size(), info));
   EXPECT_EQ(ok_handle->publish_calls, 1);
+}
+
+TEST(SecurityPolicyTest, GovernanceHeartbeatAndLifecycleAclEnforced) {
+  auto policy = std::make_shared<transport::security::SecurityPolicy>();
+  std::string err;
+  ASSERT_TRUE(policy->LoadFromString(R"(
+    enforce = true
+    default_role = restricted
+    allow restricted topic pub /only/allowed
+  )", &err)) << err;
+
+  auto* router = transport::HybridTransportRouter::Global();
+  auto prev_policy = router->GetSecurityPolicy();
+  struct PolicyGuard {
+    transport::HybridTransportRouter* r;
+    std::shared_ptr<transport::security::SecurityPolicy> prev;
+    ~PolicyGuard() {
+      r->SetSecurityRole("");
+      r->SetSecurityPolicy(std::move(prev));
+    }
+  } guard{router, prev_policy};
+
+  router->SetSecurityPolicy(policy);
+  router->SetSecurityRole("restricted");
+  auto local = TransportRegistry::Instance()->GetBackend("local");
+  ASSERT_NE(local, nullptr);
+  auto rpc_backend = TransportRegistry::Instance()->GetBackend("zenoh");
+#ifdef CYBER_ZENOH_PLUGIN_PATH
+  if (!rpc_backend) {
+    std::string lerr;
+    (void)TransportRegistry::Instance()->LoadPlugin(CYBER_ZENOH_PLUGIN_PATH, &lerr);
+    rpc_backend = TransportRegistry::Instance()->GetBackend("zenoh");
+    if (rpc_backend) {
+      (void)rpc_backend->Init("mode=peer;multicast=0;shm=0");
+    }
+  }
+#endif
+
+  // 1. HeartbeatEmitter::EmitOnce() must be blocked by ACL.
+  std::atomic<int> hb_received{0};
+  ASSERT_TRUE(local->Subscribe(sysmo::watchdog_detail::kHeartbeatChannel,
+                               [&](const void*, size_t,
+                                   const transport::MessageInfo&) {
+                                 hb_received.fetch_add(1);
+                               }));
+  sysmo::HeartbeatEmitter emitter("acl_hb_node", 100, local);
+  const uint64_t denials_before_hb = policy->Counters().denied_total.load();
+  emitter.EmitOnce();
+  EXPECT_EQ(hb_received.load(), 0);
+  EXPECT_GT(policy->Counters().denied_total.load(), denials_before_hb);
+
+  // 2. LifecycleNode::StartControlPlane() and LifecycleClient must obey ACL.
+  if (rpc_backend && rpc_backend->SupportsRpc()) {
+    LifecycleNode lc_node("acl_lc_node", rpc_backend, false);
+    const uint64_t denials_before_lc = policy->Counters().denied_total.load();
+    lc_node.StartControlPlane();
+    EXPECT_GE(policy->Counters().denied_total.load(), denials_before_lc + 2);
+    LifecycleClient client(rpc_backend);
+    LifecycleState st = LifecycleState::kUnconfigured;
+    EXPECT_FALSE(client.GetState("acl_lc_node", &st, 200));
+    EXPECT_FALSE(client.ChangeState("acl_lc_node",
+                                    LifecycleTransition::kConfigure, &st, 200));
+    lc_node.StopControlPlane();
+
+    // 3. Explicit allow policy restores both HeartbeatEmitter and Lifecycle RPC.
+    auto allow_policy = std::make_shared<transport::security::SecurityPolicy>();
+    ASSERT_TRUE(allow_policy->LoadFromString(R"(
+      enforce = true
+      default_role = gov
+      allow gov topic pub /cyber/health/heartbeat
+      allow gov topic sub /cyber/health/heartbeat
+      allow gov rpc serve /cyber/lifecycle/**
+      allow gov rpc call /cyber/lifecycle/**
+    )", &err)) << err;
+    router->SetSecurityPolicy(allow_policy);
+    router->SetSecurityRole("gov");
+
+    emitter.EmitOnce();
+    EXPECT_EQ(hb_received.load(), 1);
+
+    lc_node.StartControlPlane();
+    EXPECT_TRUE(client.GetState("acl_lc_node", &st, 500));
+    EXPECT_EQ(st, LifecycleState::kUnconfigured);
+    EXPECT_TRUE(client.ChangeState("acl_lc_node",
+                                   LifecycleTransition::kConfigure, &st, 500));
+    EXPECT_EQ(st, LifecycleState::kInactive);
+    lc_node.StopControlPlane();
+  } else {
+    auto allow_policy = std::make_shared<transport::security::SecurityPolicy>();
+    ASSERT_TRUE(allow_policy->LoadFromString(R"(
+      enforce = true
+      default_role = gov
+      allow gov topic pub /cyber/health/heartbeat
+    )", &err)) << err;
+    router->SetSecurityPolicy(allow_policy);
+    router->SetSecurityRole("gov");
+    emitter.EmitOnce();
+    EXPECT_EQ(hb_received.load(), 1);
+  }
+  local->Unsubscribe(sysmo::watchdog_detail::kHeartbeatChannel);
 }
 
 }  // namespace

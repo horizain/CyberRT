@@ -295,6 +295,13 @@ class HeartbeatEmitter {
   }
 
   void EmitOnce() {
+    auto* router = transport::HybridTransportRouter::Global();
+    router->EnsureEnvLoaded();
+    if (!router->Authorize(transport::security::ResourceType::kTopic,
+                           transport::security::AccessAction::kPublish,
+                           watchdog_detail::kHeartbeatChannel)) {
+      return;
+    }
     transport::TransportBackendPtr b;
     uint64_t start_ms = 0;
     {

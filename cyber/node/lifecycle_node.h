@@ -648,9 +648,18 @@ class LifecycleNode {
     rpc_exec_worker_ = std::thread([this]() { RpcExecLoop(); });
 
     if (backend->SupportsRpc()) {
+      auto* router = transport::HybridTransportRouter::Global();
+      router->EnsureEnvLoaded();
+      const std::string get_svc =
+          lifecycle_detail::GetStateServiceName(node_name_);
+      const std::string chg_svc =
+          lifecycle_detail::ChangeStateServiceName(node_name_);
       auto gate = rpc_gate_;
-      registered_get_state_ = backend->RegisterService(
-          lifecycle_detail::GetStateServiceName(node_name_),
+      if (router->Authorize(transport::security::ResourceType::kRpc,
+                            transport::security::AccessAction::kServe,
+                            get_svc)) {
+        registered_get_state_ = backend->RegisterService(
+            get_svc,
           [this, gate](const void*, size_t, std::string* out_resp) {
             if (!out_resp || !gate->TryEnter()) return false;
             struct RpcGuard {
@@ -670,9 +679,15 @@ class LifecycleNode {
                                           lifecycle_detail::NowSysNs());
             return true;
           });
+      } else {
+        AWARN << "ACL denied lifecycle GetState RPC serve for '" << get_svc << "'";
+      }
 
-      registered_change_state_ = backend->RegisterService(
-          lifecycle_detail::ChangeStateServiceName(node_name_),
+      if (router->Authorize(transport::security::ResourceType::kRpc,
+                            transport::security::AccessAction::kServe,
+                            chg_svc)) {
+        registered_change_state_ = backend->RegisterService(
+            chg_svc,
           [this, gate](const void* req_data, size_t req_len,
                        std::string* out_resp) {
             if (!out_resp || !req_data || req_len != 8) return false;
@@ -719,6 +734,9 @@ class LifecycleNode {
                                           lifecycle_detail::NowSysNs());
             return true;
           });
+      } else {
+        AWARN << "ACL denied lifecycle ChangeState RPC serve for '" << chg_svc << "'";
+      }
     }
   }
 
@@ -988,8 +1006,16 @@ class LifecycleClient {
   bool GetState(const std::string& node_name, LifecycleState* out_state,
                 uint32_t timeout_ms = 500) const {
     if (!backend_ || !backend_->SupportsRpc() || !out_state) return false;
+    const std::string svc = lifecycle_detail::GetStateServiceName(node_name);
+    auto* router = transport::HybridTransportRouter::Global();
+    router->EnsureEnvLoaded();
+    if (!router->Authorize(transport::security::ResourceType::kRpc,
+                           transport::security::AccessAction::kCall, svc)) {
+      AWARN << "ACL denied lifecycle GetState RPC call for '" << svc << "'";
+      return false;
+    }
     std::string resp;
-    if (!backend_->CallService(lifecycle_detail::GetStateServiceName(node_name),
+    if (!backend_->CallService(svc,
                                nullptr, 0, timeout_ms, &resp)) {
       return false;
     }
@@ -1009,6 +1035,14 @@ class LifecycleClient {
                    uint32_t timeout_ms = 1000) const {
     if (!backend_ || !backend_->SupportsRpc() ||
         !IsValidLifecycleTransition(static_cast<uint8_t>(transition))) {
+      return false;
+    }
+    const std::string svc = lifecycle_detail::ChangeStateServiceName(node_name);
+    auto* router = transport::HybridTransportRouter::Global();
+    router->EnsureEnvLoaded();
+    if (!router->Authorize(transport::security::ResourceType::kRpc,
+                           transport::security::AccessAction::kCall, svc)) {
+      AWARN << "ACL denied lifecycle ChangeState RPC call for '" << svc << "'";
       return false;
     }
     std::string req;
