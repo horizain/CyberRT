@@ -24,6 +24,8 @@ option(CYBER_ENABLE_GPERFTOOLS "Enable gperftools CPU/Heap profiler support" OFF
 option(CYBER_ENABLE_DDS "Enable Fast-DDS/RTPS network transport and discovery" ON)
 option(CYBER_ENABLE_ZENOH "Build optional Zenoh transport backend plugin (.so)" OFF)
 option(CYBER_ENABLE_ICEORYX2 "Build optional iceoryx2 transport backend plugin (.so)" OFF)
+option(CYBER_REQUIRE_NATIVE_PLUGINS
+       "Fail configure if enabled Zenoh/iceoryx2 native SDKs are missing" OFF)
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -879,12 +881,14 @@ if(CYBER_BUILD_TOOLS)
   list(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS "python3")
 endif()
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
-set(CYBER_PACKAGE_PRERELEASE "rc2" CACHE STRING
+set(CYBER_PACKAGE_PRERELEASE "" CACHE STRING
     "Binary package prerelease label, empty for a final release")
 if(CYBER_PACKAGE_PRERELEASE)
   set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}-${CYBER_PACKAGE_PRERELEASE}")
-  # Debian sorts 11.0.0~rc2 before 11.0.0. Keep the ELF and CMake versions numeric.
+  # Debian sorts 11.0.0~rcN before 11.0.0. Keep the ELF and CMake versions numeric.
   set(CPACK_DEBIAN_PACKAGE_VERSION "${PROJECT_VERSION}~${CYBER_PACKAGE_PRERELEASE}")
+else()
+  set(CPACK_DEBIAN_PACKAGE_VERSION "${PROJECT_VERSION}")
 endif()
 set(CPACK_PACKAGE_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
 set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")

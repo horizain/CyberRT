@@ -1,4 +1,4 @@
-project(examples VERSION 1.0.0)
+project(examples VERSION 11.0.0)
 
 add_executable(cyber_example_talker talker.cc)
 target_link_libraries(cyber_example_talker

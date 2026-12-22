@@ -3,6 +3,7 @@ name: CyberRT V11 CI
 on:
   push:
     branches: [v11-dev]
+    tags: ['v11.*']
   pull_request:
     branches: [v11-dev]
 
@@ -224,9 +225,15 @@ jobs:
       - name: Configure & Build CyberRT with native zenoh-c + iceoryx2-cxx
         run: |
           set -euo pipefail
+          PRERELEASE=""
+          if [[ "${GITHUB_REF:-}" == refs/tags/v11.0.0-* ]]; then
+            PRERELEASE="${GITHUB_REF#refs/tags/v11.0.0-}"
+          fi
           cmake -G Ninja -S . -B build/native-plugins \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${SDK_DIR}/zenohc;${SDK_DIR}/iceoryx2" \
+            -DCYBER_PACKAGE_PRERELEASE="${PRERELEASE}" \
+            -DCYBER_REQUIRE_NATIVE_PLUGINS=ON \
             -DCYBER_ENABLE_DDS=OFF \
             -DCYBER_ENABLE_ZENOH=ON \
             -DCYBER_ENABLE_ICEORYX2=ON \

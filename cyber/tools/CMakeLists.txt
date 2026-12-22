@@ -1,4 +1,4 @@
-project(tools VERSION 1.0.0)
+project(tools VERSION 11.0.0)
 
 find_package(Curses REQUIRED)
 find_package(Threads REQUIRED)
