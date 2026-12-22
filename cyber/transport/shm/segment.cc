@@ -352,7 +352,7 @@ bool Segment::AcquireBlockToRead(ReadableBlock* readable_block) {
   }
 
   Block& blk = snap->blocks[index];
-  if (!blk.TryLockForRead()) {
+  if (!blk.TryLockForReadFast()) {
     return false;
   }
 
@@ -400,7 +400,7 @@ bool Segment::AcquireArenaBlockToRead(ReadableBlock* readable_block) {
   }
 
   Block& blk = snap->arena_blocks[index];
-  if (!blk.TryLockForRead()) {
+  if (!blk.TryLockForReadFast()) {
     return false;
   }
 

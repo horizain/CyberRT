@@ -1415,6 +1415,38 @@ TEST(FutexNotifierTest, PerChannelCursorsDoNotDiscardOtherChannels) {
   ::shm_unlink(shm_name.c_str());
 }
 
+
+TEST(BlockRecoveryTest, TryLockForReadFastSkipsRecoveryAndO1Release) {
+  Block block;
+  // Dead writer PID: TryLockForReadFast() must fail fast without /proc recovery
+  // (leaving writer_pid intact), whereas TryLockForRead(true) recovers it.
+  block.SimulateDeadWriterLockForTest(999999);
+  EXPECT_FALSE(block.TryLockForReadFast());
+  EXPECT_EQ(block.writer_pid(), 999999);
+
+  EXPECT_FALSE(block.TryLockForRead(true));
+  EXPECT_EQ(block.writer_pid(), 0);
+
+  // Verify O(1) TLS slot-hint cache + fallback beyond 8 nested read locks.
+  for (uint32_t i = 0; i < 16; ++i) {
+    ASSERT_TRUE(block.TryLockForReadFast());
+  }
+  for (uint32_t i = 0; i < 16; ++i) {
+    block.ReleaseReadLock();
+  }
+  ASSERT_TRUE(block.TryLockForWriteFast());
+  block.ReleaseWriteLock();
+}
+
+TEST(FutexNotifierTest, IndicatorHeaderCacheLineIsolated) {
+  EXPECT_EQ(offsetof(FutexNotifier::Indicator, magic), 0u);
+  EXPECT_EQ(offsetof(FutexNotifier::Indicator, futex_word) % 64u, 0u);
+  EXPECT_EQ(offsetof(FutexNotifier::Indicator, next_seq) % 64u, 0u);
+  EXPECT_EQ(offsetof(FutexNotifier::Indicator, shards) % 64u, 0u);
+  EXPECT_NE(offsetof(FutexNotifier::Indicator, next_seq),
+            offsetof(FutexNotifier::Indicator, futex_word));
+}
+
 }  // namespace transport
 }  // namespace cyber
 }  // namespace apollo

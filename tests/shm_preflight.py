@@ -29,7 +29,7 @@ def main():
     with tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="cyber_check_") as f:
         path = Path(f.name)
         name = "/" + path.name
-        for version, size in [(3, 196632), (4, 266304)]:
+        for version, size in [(3, 196632), (4, 266432)]:
             check(name, version, 1, "incompatible")
             f.seek(0)
             f.write(struct.pack("=II", 0x43594654, version))

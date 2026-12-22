@@ -54,8 +54,11 @@ struct LegacyIndicator {
 };
 static_assert(offsetof(LegacyIndicator, slots) == 24 &&
               sizeof(LegacyIndicator) == 196632);
-static_assert(offsetof(FutexNotifier::Indicator, slots) == 4160 &&
-              sizeof(FutexNotifier::Indicator) == 266304);
+static_assert(offsetof(FutexNotifier::Indicator, futex_word) == 64 &&
+              offsetof(FutexNotifier::Indicator, next_seq) == 128 &&
+              offsetof(FutexNotifier::Indicator, shards) == 192 &&
+              offsetof(FutexNotifier::Indicator, slots) == 4288 &&
+              sizeof(FutexNotifier::Indicator) == 266432);
 
 template <typename Fn>
 decltype(auto) WithRing(void* mapping, uint32_t version, Fn fn) {

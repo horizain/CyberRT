@@ -212,6 +212,40 @@ bool IsProcessDeadOrZombie(int32_t pid, uint64_t expected_start_time_ticks = 0) 
   return false;
 }
 
+// Small per-thread LIFO hint cache for O(1) ReleaseReadLock() without linear
+// scanning or dirtying other readers' cache lines via failed CAS.
+struct ThreadReadSlotCache {
+  static constexpr uint32_t kCapacity = 8;
+  struct Entry {
+    const Block* block = nullptr;
+    uint32_t slot = 0;
+  };
+  Entry entries[kCapacity]{};
+  uint32_t next_idx = 0;
+
+  void Push(const Block* blk, uint32_t slot) noexcept {
+    entries[next_idx & (kCapacity - 1)] = Entry{blk, slot};
+    ++next_idx;
+  }
+
+  bool Pop(const Block* blk, uint32_t* slot_out) noexcept {
+    for (uint32_t step = 1; step <= kCapacity; ++step) {
+      Entry& e = entries[(next_idx - step) & (kCapacity - 1)];
+      if (e.block == blk) {
+        *slot_out = e.slot;
+        e.block = nullptr;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+inline ThreadReadSlotCache& ReadSlotCache() noexcept {
+  thread_local ThreadReadSlotCache cache;
+  return cache;
+}
+
 }  // namespace
 
 const int32_t Block::kRWLockFree = 0;
@@ -379,11 +413,13 @@ bool Block::TryLockForWriteImpl(bool allow_recovery, int32_t self_pid) {
   return true;
 }
 
-bool Block::TryLockForRead() {
+bool Block::TryLockForReadFast() { return TryLockForRead(false); }
+
+bool Block::TryLockForRead(bool allow_recovery) {
   // Fast reject if a writer currently holds the block.
   uint64_t cur = lock_state_.load(std::memory_order_acquire);
   if (UnpackLockNum(cur) == kWriteExclusive) {
-    if (TryRecoverDeadWriter()) {
+    if (allow_recovery && TryRecoverDeadWriter()) {
       // Dirty block recovered from crashed writer: do NOT expose partial data
       // to readers; return false so future writers can reuse the block cleanly.
       return false;
@@ -419,11 +455,12 @@ bool Block::TryLockForRead() {
                 std::memory_order_relaxed)) {
           return false;
         }
+        ReadSlotCache().Push(this, idx);
         return true;
       }
     }
-    // All 64 slots full: attempt dead-reader recovery once before failing closed.
-    if (pass == 0 && TryRecoverDeadReaders() > 0) {
+    // All 64 slots full: attempt dead-reader recovery once when permitted.
+    if (allow_recovery && pass == 0 && TryRecoverDeadReaders() > 0) {
       continue;
     }
     break;
@@ -453,7 +490,22 @@ void Block::ReleaseWriteLock() {
 
 void Block::ReleaseReadLock() {
   const int32_t self_pid = SelfPid();
+  uint32_t hint = 0;
+  if (ReadSlotCache().Pop(this, &hint) && hint < kMaxTrackedReaders &&
+      reader_pids_[hint].load(std::memory_order_relaxed) == self_pid) {
+    int32_t expected = self_pid;
+    if (reader_pids_[hint].compare_exchange_strong(expected, 0,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+      return;
+    }
+  }
   for (uint32_t i = 0; i < kMaxTrackedReaders; ++i) {
+    // Relaxed pre-check avoids exclusive cache-line steals on other readers'
+    // slots when multiple processes hold concurrent read leases.
+    if (reader_pids_[i].load(std::memory_order_relaxed) != self_pid) {
+      continue;
+    }
     int32_t expected = self_pid;
     if (reader_pids_[i].compare_exchange_strong(expected, 0,
                                                 std::memory_order_acq_rel,

@@ -65,12 +65,15 @@ class FutexNotifier : public NotifierBase {
   };
 
   struct Indicator {
+    // Cache line 0: immutable after initialization.
     std::atomic<uint32_t> magic{0};
     std::atomic<uint32_t> version{0};
-    std::atomic<uint32_t> futex_word{0};
+    // Cache line 1: global futex word & waiter count (cold under v4 sharding).
+    alignas(64) std::atomic<uint32_t> futex_word{0};
     std::atomic<uint32_t> global_waiters{0};
-    std::atomic<uint64_t> next_seq{0};
-    ChannelShard shards[kChannelShards];
+    // Cache line 2: hot publish sequence counter, isolated from header & futex.
+    alignas(64) std::atomic<uint64_t> next_seq{0};
+    alignas(64) ChannelShard shards[kChannelShards];
     Slot slots[kBufLength];
   };
 

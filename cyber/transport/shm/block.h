@@ -64,7 +64,9 @@ class Block {
   bool TryLockForWriteFast();
   // Write lock attempt with optional dead-writer / dead-reader recovery.
   bool TryLockForWrite(bool allow_recovery = true);
-  bool TryLockForRead();
+  // Fast read lock attempt without /proc dead-process recovery I/O.
+  bool TryLockForReadFast();
+  bool TryLockForRead(bool allow_recovery = true);
   void ReleaseWriteLock();
   void ReleaseReadLock();
   void SimulateDeadWriterLockForTest(int32_t dead_pid);
